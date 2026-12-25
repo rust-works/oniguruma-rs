@@ -116,6 +116,34 @@ def pattern(r):
     return p
 
 
+# What the random patterns reach too rarely: recursion, levels, empty repeats and the optimizer.
+AIMED = [p.encode() for p in (
+    r'\A(?<n>a|\((?<m>\g<n>)*\))\z', r'\A(?<a>|.|(?:(?<b>.)\g<a>\k<b+0>))\z', r'(?<n>a\g<n>?b)',
+    r'(?<n>(?:\g<n>x|y)*)', r'(?<n>(a)(?:\g<n>)?\k<n+1>)', r'(?<n>(?<m>.)(?:\g<n>|)\k<m-0>)',
+    r'(?<n>[ab](?:\g<n>)?\k<n+1>)', r'(?<n>(?<m>[ab])(?(<m+0>)x|y)\g<n>?)', r'(?<n>(?<m>a)?(?(<m+1>)b)\g<n>?c)',
+    r'(?<n>x(?<m>a|b|)*\g<n>?y)', r'(?<n>(?<m>a*)*\g<n>?\k<m>)', r'(?<n>(?<m>|a)*?b\g<n>??\k<m+1>)',
+    r'(?<n>(?:(?<m>)|(?<o>a))*\k<m>x\g<n>?)', r'(?<n>(?<m>\g<n>?)*z)\k<m>', r'(?<n>(?:a|\g<n>b){0,3}c)',
+    r'(?<n>(?:a(?=\g<n>)|b){2,4}?)', r'(?<n>(?>a\g<n>?)b?)', r'(?<n>(?<=a)b|a\g<n>)', r'(?<n>(?~ab)c\g<n>?)',
+    r'(a*)*\1', r'(a*|b)*\1', r'(?:()|())*\1\2', r'(?:(a)|())*?\2', r'((a)*)*\2', r'(a|()){2,}\2',
+    r'(?:(a)|(b)|())*\1\2\3x', r'((?:(a)|b|)*?)\2c', r'(?:(a*)|(b*))+\1\2', r'(?:x()|y()){2,5}\1\2',
+    r'(?<n>a)(?<n>b)?\k<n>+', r'(?i)(?<n>a)(?<n>s)\k<n>', r'(?<n>a)|(?<n>b)c\k<n>',
+    r'abc', r'abcab', r'a.cab', r'[ab]abc', r'.{0,3}abc', r'.{3}abc', r'\w+@\w+', r'abc$', r'abc\z',
+    r'abc\Z', r'a.*c$', r'[ab]c\Z', r'^abc', r'\Aabc', r'\Gabc', r'(?m)^abc$', r'(?:^|x)abc',
+    r'\d*abc', r'[ab]*\d', r'x?y?abc', r'(?:ab){2,}c', r'ab(?=c)', r'.*abc', r'.*abc.*', r'(?m).*abc',
+    r'(?i)abc', r'(?i)ss', r'(?i)\xc3\x9fx', r'(?i)st', r'あい', r'x*あい', r'[^a]あ', r'.é',
+    r'$', r'\z', r'\Z', r'a?$', r'\n?\z', r'(?:abc)?$', r'[xy]$', r'ab.{2}$', r'(?<=ab)$', r'\b$',
+    r'(?<=abc)d', r'(?<!abc)d', r'(?<=a|bc)x', r'(?<=(a)\1)x', r'\y\X\y', r'(?y{w})\y\w+\y', r'\X\X',
+    r'\K|a', r'ab\Kc', r'(?=a\Kb)ab', r'a*', r'a*?', r'', r'(?=)', r'.*', r'\G\w', r'(?~abc)d',
+    r'(?~|abc|\w*)', r'x(?~|y)z', r'(?~|a)bcd(?<=cd)', r'(?~|abc)\w+', r'(?~|)', r'(*FAIL)|a',
+    r'(?:a(*MAX{2})|b)*c', r'(?:(*COUNT[t]{X})a)*(*CMP{t,<,3})', r'(?:(*TOTAL_COUNT[t]{<})a)*?(*CMP{t,==,1})b',
+    r'(?:a(*MAX[u]{3,<}))*\w(*MAX{u})', r'(?:ab)*(*ERROR{-3})', r'a(*MISMATCH)|b', r'(?:(*ERROR{-1})a|b)',
+)]
+AIMED_SUBJECTS = ['', 'a', 'b', 'ab', 'aab', 'aabb', 'abab', 'abba', 'aaabbbccc', '((a)a)', '(()(a))',
+                  'xaxbyy', 'aaaa', 'xyxy', 'abcabcabc', 'ababc\n', 'zabc\n', 'abc\nabc', 'aaaxbbbbx',
+                  'abccba', 'level', 'xxxabcd@abc', 'ss ß st ﬆ', 'xxあいい', 'ééé', 'aaaaaaaaaaaaaaaaaaaaaaaab',
+                  'cccczzzz', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbabc']
+
+
 def subject(r, pat):
     lits = [c for c in pat.decode('utf-8', 'replace') if c.isalnum() or c in ' .-']
     pool = CHARS + lits * 12
@@ -147,7 +175,10 @@ def cases(count, seed):
     pool = None
     for i in range(count):
         enc, copt, sopt = 'utf8', CAPTURE_GROUP, 0
-        if r.random() < 0.08:
+        aimed = r.random() < 0.06
+        if aimed:
+            pat = r.choice(AIMED)
+        elif r.random() < 0.08:
             if pool is None:
                 pool = list(compile_cases(20000, seed))
             enc, copt, _, pat = r.choice(pool)
@@ -168,6 +199,10 @@ def cases(count, seed):
         for _ in range(3):
             retm, rets, stack = limits(r)
             s = subject(r, pat)
+            if aimed and r.random() < 0.7:
+                s = r.choice(AIMED_SUBJECTS).encode()
+                if r.random() < 0.3:
+                    s = s + r.choice(AIMED_SUBJECTS).encode()
             # Long subjects and no limit can take the C for ever.
             if len(s) > 60:
                 retm = min(retm, 2000)
