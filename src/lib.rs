@@ -1,3 +1,9 @@
-//! A pure Rust port of Oniguruma.
+//! A pure Rust port of Oniguruma, at the commit jq 1.7.1 bundles. See `PORTING.md`.
 #![no_std]
+#![forbid(unsafe_code)]
 extern crate alloc;
+
+pub mod enc;
+pub mod error;
+pub mod syntax;
+pub mod types;

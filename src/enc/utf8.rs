@@ -1,0 +1,131 @@
+//! `utf8.c`, with `USE_RFC3629_RANGE`.
+
+use super::{ascii_code_to_lower_case, byte_at, unicode, Encoding};
+use crate::types::{
+    OnigCaseFoldType, OnigCodePoint, ONIGERR_INVALID_CODE_POINT_VALUE,
+    ONIGERR_TOO_BIG_WIDE_CHAR_VALUE,
+};
+
+/// `EncLen_UTF8`: continuation bytes and `0xf5..` count as one.
+static ENC_LEN_UTF8: [u8; 256] = {
+    let mut t = [1u8; 256];
+    let mut c = 0xc0;
+    while c <= 0xf4 {
+        t[c] = if c < 0xe0 {
+            2
+        } else if c < 0xf0 {
+            3
+        } else {
+            4
+        };
+        c += 1;
+    }
+    t
+};
+
+fn is_lead(c: u8) -> bool {
+    c & 0xc0 != 0x80
+}
+
+#[inline]
+pub(super) fn mbc_enc_len(c: u8) -> usize {
+    usize::from(ENC_LEN_UTF8[usize::from(c)])
+}
+
+pub(super) fn is_valid_mbc_string(s: &[u8], mut p: usize, end: usize) -> bool {
+    while p < end {
+        let c = byte_at(s, p);
+        if !is_lead(c) {
+            return false;
+        }
+        p += 1;
+        for _ in 1..mbc_enc_len(c) {
+            if p == end || is_lead(byte_at(s, p)) {
+                return false;
+            }
+            p += 1;
+        }
+    }
+    true
+}
+
+/// A character cut off by `end` decodes from the bytes there are.
+pub(super) fn mbc_to_code(s: &[u8], p: usize, end: usize) -> OnigCodePoint {
+    let c = byte_at(s, p);
+    let len = mbc_enc_len(c).min(end.saturating_sub(p));
+    let mut n = OnigCodePoint::from(c);
+    if len > 1 {
+        n &= (1 << (7 - len)) - 1;
+        for i in 1..len {
+            n = (n << 6) | OnigCodePoint::from(byte_at(s, p + i) & 0x3f);
+        }
+    }
+    n
+}
+
+pub(super) fn code_to_mbclen(code: OnigCodePoint) -> i32 {
+    if code & 0xffff_ff80 == 0 {
+        1
+    } else if code & 0xffff_f800 == 0 {
+        2
+    } else if code & 0xffff_0000 == 0 {
+        3
+    } else if code & 0xffe0_0000 == 0 {
+        4
+    } else {
+        ONIGERR_INVALID_CODE_POINT_VALUE
+    }
+}
+
+pub(super) fn code_to_mbc(code: OnigCodePoint, buf: &mut [u8]) -> i32 {
+    let trail = |shift: u32| (((code >> shift) & 0x3f) | 0x80) as u8;
+    if code & 0xffff_ff80 == 0 {
+        buf[0] = code as u8;
+        1
+    } else if code & 0xffff_f800 == 0 {
+        buf[0] = (((code >> 6) & 0x1f) | 0xc0) as u8;
+        buf[1] = trail(0);
+        2
+    } else if code & 0xffff_0000 == 0 {
+        buf[0] = (((code >> 12) & 0x0f) | 0xe0) as u8;
+        buf[1] = trail(6);
+        buf[2] = trail(0);
+        3
+    } else if code & 0xffe0_0000 == 0 {
+        buf[0] = (((code >> 18) & 0x07) | 0xf0) as u8;
+        buf[1] = trail(12);
+        buf[2] = trail(6);
+        buf[3] = trail(0);
+        4
+    } else {
+        ONIGERR_TOO_BIG_WIDE_CHAR_VALUE
+    }
+}
+
+pub(super) fn mbc_case_fold(
+    flag: OnigCaseFoldType,
+    s: &[u8],
+    pp: &mut usize,
+    end: usize,
+    fold: &mut [u8],
+) -> usize {
+    let c = byte_at(s, *pp);
+    if c < 128 {
+        fold[0] = ascii_code_to_lower_case(c);
+        *pp += 1;
+        1
+    } else {
+        unicode::onigenc_unicode_mbc_case_fold(Encoding::Utf8, flag, s, pp, end, fold)
+    }
+}
+
+pub(super) fn left_adjust_char_head(s: &[u8], start: usize, p: usize) -> usize {
+    if p <= start {
+        return p;
+    }
+    let mut p = p;
+    while !is_lead(byte_at(s, p)) && p > start {
+        p -= 1;
+    }
+    p
+}

@@ -1,0 +1,316 @@
+//! Error codes (`oniguruma.h`) and their messages (`regerror.c`).
+//!
+//! `onig_snprintf_with_pattern` is left out: it words warnings only, and Perl_NG raises none.
+
+use alloc::vec::Vec;
+
+use crate::enc::Encoding;
+
+/// The return codes, also re-exported by [`crate::types`].
+pub mod codes {
+    pub const ONIG_NORMAL: i32 = 0;
+    pub const ONIG_VALUE_IS_NOT_SET: i32 = 1;
+    pub const ONIG_MISMATCH: i32 = -1;
+    pub const ONIG_NO_SUPPORT_CONFIG: i32 = -2;
+    pub const ONIG_ABORT: i32 = -3;
+    pub const ONIGERR_MEMORY: i32 = -5;
+    pub const ONIGERR_TYPE_BUG: i32 = -6;
+    pub const ONIGERR_PARSER_BUG: i32 = -11;
+    pub const ONIGERR_STACK_BUG: i32 = -12;
+    pub const ONIGERR_UNDEFINED_BYTECODE: i32 = -13;
+    pub const ONIGERR_UNEXPECTED_BYTECODE: i32 = -14;
+    pub const ONIGERR_MATCH_STACK_LIMIT_OVER: i32 = -15;
+    pub const ONIGERR_PARSE_DEPTH_LIMIT_OVER: i32 = -16;
+    pub const ONIGERR_RETRY_LIMIT_IN_MATCH_OVER: i32 = -17;
+    pub const ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER: i32 = -18;
+    pub const ONIGERR_SUBEXP_CALL_LIMIT_IN_SEARCH_OVER: i32 = -19;
+    pub const ONIGERR_DEFAULT_ENCODING_IS_NOT_SET: i32 = -21;
+    pub const ONIGERR_SPECIFIED_ENCODING_CANT_CONVERT_TO_WIDE_CHAR: i32 = -22;
+    pub const ONIGERR_FAIL_TO_INITIALIZE: i32 = -23;
+    pub const ONIGERR_INVALID_ARGUMENT: i32 = -30;
+    pub const ONIGERR_END_PATTERN_AT_LEFT_BRACE: i32 = -100;
+    pub const ONIGERR_END_PATTERN_AT_LEFT_BRACKET: i32 = -101;
+    pub const ONIGERR_EMPTY_CHAR_CLASS: i32 = -102;
+    pub const ONIGERR_PREMATURE_END_OF_CHAR_CLASS: i32 = -103;
+    pub const ONIGERR_END_PATTERN_AT_ESCAPE: i32 = -104;
+    pub const ONIGERR_END_PATTERN_AT_META: i32 = -105;
+    pub const ONIGERR_END_PATTERN_AT_CONTROL: i32 = -106;
+    pub const ONIGERR_META_CODE_SYNTAX: i32 = -108;
+    pub const ONIGERR_CONTROL_CODE_SYNTAX: i32 = -109;
+    pub const ONIGERR_CHAR_CLASS_VALUE_AT_END_OF_RANGE: i32 = -110;
+    pub const ONIGERR_CHAR_CLASS_VALUE_AT_START_OF_RANGE: i32 = -111;
+    pub const ONIGERR_UNMATCHED_RANGE_SPECIFIER_IN_CHAR_CLASS: i32 = -112;
+    pub const ONIGERR_TARGET_OF_REPEAT_OPERATOR_NOT_SPECIFIED: i32 = -113;
+    pub const ONIGERR_TARGET_OF_REPEAT_OPERATOR_INVALID: i32 = -114;
+    pub const ONIGERR_NESTED_REPEAT_OPERATOR: i32 = -115;
+    pub const ONIGERR_UNMATCHED_CLOSE_PARENTHESIS: i32 = -116;
+    pub const ONIGERR_END_PATTERN_WITH_UNMATCHED_PARENTHESIS: i32 = -117;
+    pub const ONIGERR_END_PATTERN_IN_GROUP: i32 = -118;
+    pub const ONIGERR_UNDEFINED_GROUP_OPTION: i32 = -119;
+    pub const ONIGERR_INVALID_GROUP_OPTION: i32 = -120;
+    pub const ONIGERR_INVALID_POSIX_BRACKET_TYPE: i32 = -121;
+    pub const ONIGERR_INVALID_LOOK_BEHIND_PATTERN: i32 = -122;
+    pub const ONIGERR_INVALID_REPEAT_RANGE_PATTERN: i32 = -123;
+    pub const ONIGERR_TOO_BIG_NUMBER: i32 = -200;
+    pub const ONIGERR_TOO_BIG_NUMBER_FOR_REPEAT_RANGE: i32 = -201;
+    pub const ONIGERR_UPPER_SMALLER_THAN_LOWER_IN_REPEAT_RANGE: i32 = -202;
+    pub const ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS: i32 = -203;
+    pub const ONIGERR_MISMATCH_CODE_LENGTH_IN_CLASS_RANGE: i32 = -204;
+    pub const ONIGERR_TOO_MANY_MULTI_BYTE_RANGES: i32 = -205;
+    pub const ONIGERR_TOO_SHORT_MULTI_BYTE_STRING: i32 = -206;
+    pub const ONIGERR_TOO_BIG_BACKREF_NUMBER: i32 = -207;
+    pub const ONIGERR_INVALID_BACKREF: i32 = -208;
+    pub const ONIGERR_NUMBERED_BACKREF_OR_CALL_NOT_ALLOWED: i32 = -209;
+    pub const ONIGERR_TOO_MANY_CAPTURES: i32 = -210;
+    pub const ONIGERR_TOO_LONG_WIDE_CHAR_VALUE: i32 = -212;
+    pub const ONIGERR_UNDEFINED_OPERATOR: i32 = -213;
+    pub const ONIGERR_EMPTY_GROUP_NAME: i32 = -214;
+    pub const ONIGERR_INVALID_GROUP_NAME: i32 = -215;
+    pub const ONIGERR_INVALID_CHAR_IN_GROUP_NAME: i32 = -216;
+    pub const ONIGERR_UNDEFINED_NAME_REFERENCE: i32 = -217;
+    pub const ONIGERR_UNDEFINED_GROUP_REFERENCE: i32 = -218;
+    pub const ONIGERR_MULTIPLEX_DEFINED_NAME: i32 = -219;
+    pub const ONIGERR_MULTIPLEX_DEFINITION_NAME_CALL: i32 = -220;
+    pub const ONIGERR_NEVER_ENDING_RECURSION: i32 = -221;
+    pub const ONIGERR_GROUP_NUMBER_OVER_FOR_CAPTURE_HISTORY: i32 = -222;
+    pub const ONIGERR_INVALID_CHAR_PROPERTY_NAME: i32 = -223;
+    pub const ONIGERR_INVALID_IF_ELSE_SYNTAX: i32 = -224;
+    pub const ONIGERR_INVALID_ABSENT_GROUP_PATTERN: i32 = -225;
+    pub const ONIGERR_INVALID_ABSENT_GROUP_GENERATOR_PATTERN: i32 = -226;
+    pub const ONIGERR_INVALID_CALLOUT_PATTERN: i32 = -227;
+    pub const ONIGERR_INVALID_CALLOUT_NAME: i32 = -228;
+    pub const ONIGERR_UNDEFINED_CALLOUT_NAME: i32 = -229;
+    pub const ONIGERR_INVALID_CALLOUT_BODY: i32 = -230;
+    pub const ONIGERR_INVALID_CALLOUT_TAG_NAME: i32 = -231;
+    pub const ONIGERR_INVALID_CALLOUT_ARG: i32 = -232;
+    pub const ONIGERR_INVALID_CODE_POINT_VALUE: i32 = -400;
+    pub const ONIGERR_INVALID_WIDE_CHAR_VALUE: i32 = -400;
+    pub const ONIGERR_TOO_BIG_WIDE_CHAR_VALUE: i32 = -401;
+    pub const ONIGERR_NOT_SUPPORTED_ENCODING_COMBINATION: i32 = -402;
+    pub const ONIGERR_INVALID_COMBINATION_OF_OPTIONS: i32 = -403;
+    pub const ONIGERR_TOO_MANY_USER_DEFINED_OBJECTS: i32 = -404;
+    pub const ONIGERR_TOO_LONG_PROPERTY_NAME: i32 = -405;
+    pub const ONIGERR_VERY_INEFFICIENT_PATTERN: i32 = -406;
+    pub const ONIGERR_LIBRARY_IS_NOT_INITIALIZED: i32 = -500;
+}
+pub use codes::*;
+
+/// The size of the buffer C callers give `onig_error_code_to_str`.
+pub const ONIG_MAX_ERROR_MESSAGE_LEN: usize = 90;
+/// The bytes of a name a message keeps room for.
+const MAX_ERROR_PAR_LEN: usize = 30;
+
+/// `OnigErrorInfo`: the name a message such as `undefined name <n> reference` quotes. The default
+/// is the empty name, as C's null `par` is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnigErrorInfo {
+    pub enc: Encoding,
+    pub par: Vec<u8>,
+}
+
+impl Default for OnigErrorInfo {
+    fn default() -> Self {
+        Self {
+            enc: Encoding::Utf8,
+            par: Vec::new(),
+        }
+    }
+}
+
+/// `ONIG_IS_PATTERN_ERROR`.
+pub fn onig_is_pattern_error(code: i32) -> bool {
+    code <= -100 && code > -1000
+}
+
+/// The message template of `code`; `%n` stands for the name.
+pub fn onig_error_code_to_format(code: i32) -> &'static str {
+    match code {
+        ONIG_MISMATCH => "mismatch",
+        ONIG_NO_SUPPORT_CONFIG => "no support in this configuration",
+        ONIG_ABORT => "abort",
+        ONIGERR_MEMORY => "fail to memory allocation",
+        ONIGERR_MATCH_STACK_LIMIT_OVER => "match-stack limit over",
+        ONIGERR_PARSE_DEPTH_LIMIT_OVER => "parse depth limit over",
+        ONIGERR_RETRY_LIMIT_IN_MATCH_OVER => "retry-limit-in-match over",
+        ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER => "retry-limit-in-search over",
+        ONIGERR_SUBEXP_CALL_LIMIT_IN_SEARCH_OVER => "subexp-call-limit-in-search over",
+        ONIGERR_TYPE_BUG => "undefined type (bug)",
+        ONIGERR_PARSER_BUG => "internal parser error (bug)",
+        ONIGERR_STACK_BUG => "stack error (bug)",
+        ONIGERR_UNDEFINED_BYTECODE => "undefined bytecode (bug)",
+        ONIGERR_UNEXPECTED_BYTECODE => "unexpected bytecode (bug)",
+        ONIGERR_DEFAULT_ENCODING_IS_NOT_SET => "default multibyte-encoding is not set",
+        ONIGERR_SPECIFIED_ENCODING_CANT_CONVERT_TO_WIDE_CHAR => {
+            "can't convert to wide-char on specified multibyte-encoding"
+        }
+        ONIGERR_FAIL_TO_INITIALIZE => "fail to initialize",
+        ONIGERR_INVALID_ARGUMENT => "invalid argument",
+        ONIGERR_END_PATTERN_AT_LEFT_BRACE => "end pattern at left brace",
+        ONIGERR_END_PATTERN_AT_LEFT_BRACKET => "end pattern at left bracket",
+        ONIGERR_EMPTY_CHAR_CLASS => "empty char-class",
+        ONIGERR_PREMATURE_END_OF_CHAR_CLASS => "premature end of char-class",
+        ONIGERR_END_PATTERN_AT_ESCAPE => "end pattern at escape",
+        ONIGERR_END_PATTERN_AT_META => "end pattern at meta",
+        ONIGERR_END_PATTERN_AT_CONTROL => "end pattern at control",
+        ONIGERR_META_CODE_SYNTAX => "invalid meta-code syntax",
+        ONIGERR_CONTROL_CODE_SYNTAX => "invalid control-code syntax",
+        ONIGERR_CHAR_CLASS_VALUE_AT_END_OF_RANGE => "char-class value at end of range",
+        ONIGERR_CHAR_CLASS_VALUE_AT_START_OF_RANGE => "char-class value at start of range",
+        ONIGERR_UNMATCHED_RANGE_SPECIFIER_IN_CHAR_CLASS => {
+            "unmatched range specifier in char-class"
+        }
+        ONIGERR_TARGET_OF_REPEAT_OPERATOR_NOT_SPECIFIED => {
+            "target of repeat operator is not specified"
+        }
+        ONIGERR_TARGET_OF_REPEAT_OPERATOR_INVALID => "target of repeat operator is invalid",
+        ONIGERR_NESTED_REPEAT_OPERATOR => "nested repeat operator",
+        ONIGERR_UNMATCHED_CLOSE_PARENTHESIS => "unmatched close parenthesis",
+        ONIGERR_END_PATTERN_WITH_UNMATCHED_PARENTHESIS => "end pattern with unmatched parenthesis",
+        ONIGERR_END_PATTERN_IN_GROUP => "end pattern in group",
+        ONIGERR_UNDEFINED_GROUP_OPTION => "undefined group option",
+        ONIGERR_INVALID_GROUP_OPTION => "invalid group option",
+        ONIGERR_INVALID_POSIX_BRACKET_TYPE => "invalid POSIX bracket type",
+        ONIGERR_INVALID_LOOK_BEHIND_PATTERN => "invalid pattern in look-behind",
+        ONIGERR_INVALID_REPEAT_RANGE_PATTERN => "invalid repeat range {lower,upper}",
+        ONIGERR_TOO_BIG_NUMBER => "too big number",
+        ONIGERR_TOO_BIG_NUMBER_FOR_REPEAT_RANGE => "too big number for repeat range",
+        ONIGERR_UPPER_SMALLER_THAN_LOWER_IN_REPEAT_RANGE => {
+            "upper is smaller than lower in repeat range"
+        }
+        ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS => "empty range in char class",
+        ONIGERR_MISMATCH_CODE_LENGTH_IN_CLASS_RANGE => {
+            "mismatch multibyte code length in char-class range"
+        }
+        ONIGERR_TOO_MANY_MULTI_BYTE_RANGES => "too many multibyte code ranges are specified",
+        ONIGERR_TOO_SHORT_MULTI_BYTE_STRING => "too short multibyte code string",
+        ONIGERR_TOO_BIG_BACKREF_NUMBER => "too big backref number",
+        ONIGERR_INVALID_BACKREF => "invalid backref number/name",
+        ONIGERR_NUMBERED_BACKREF_OR_CALL_NOT_ALLOWED => {
+            "numbered backref/call is not allowed. (use name)"
+        }
+        ONIGERR_TOO_MANY_CAPTURES => "too many captures",
+        ONIGERR_TOO_BIG_WIDE_CHAR_VALUE => "too big wide-char value",
+        ONIGERR_TOO_LONG_WIDE_CHAR_VALUE => "too long wide-char value",
+        ONIGERR_UNDEFINED_OPERATOR => "undefined operator",
+        ONIGERR_INVALID_CODE_POINT_VALUE => "invalid code point value",
+        ONIGERR_EMPTY_GROUP_NAME => "group name is empty",
+        ONIGERR_INVALID_GROUP_NAME => "invalid group name <%n>",
+        ONIGERR_INVALID_CHAR_IN_GROUP_NAME => "invalid char in group name <%n>",
+        ONIGERR_UNDEFINED_NAME_REFERENCE => "undefined name <%n> reference",
+        ONIGERR_UNDEFINED_GROUP_REFERENCE => "undefined group <%n> reference",
+        ONIGERR_MULTIPLEX_DEFINED_NAME => "multiplex defined name <%n>",
+        ONIGERR_MULTIPLEX_DEFINITION_NAME_CALL => "multiplex definition name <%n> call",
+        ONIGERR_NEVER_ENDING_RECURSION => "never ending recursion",
+        ONIGERR_GROUP_NUMBER_OVER_FOR_CAPTURE_HISTORY => {
+            "group number is too big for capture history"
+        }
+        ONIGERR_INVALID_CHAR_PROPERTY_NAME => "invalid character property name {%n}",
+        ONIGERR_INVALID_IF_ELSE_SYNTAX => "invalid if-else syntax",
+        ONIGERR_INVALID_ABSENT_GROUP_PATTERN => "invalid absent group pattern",
+        ONIGERR_INVALID_ABSENT_GROUP_GENERATOR_PATTERN => "invalid absent group generator pattern",
+        ONIGERR_INVALID_CALLOUT_PATTERN => "invalid callout pattern",
+        ONIGERR_INVALID_CALLOUT_NAME => "invalid callout name",
+        ONIGERR_UNDEFINED_CALLOUT_NAME => "undefined callout name",
+        ONIGERR_INVALID_CALLOUT_BODY => "invalid callout body",
+        ONIGERR_INVALID_CALLOUT_TAG_NAME => "invalid callout tag name",
+        ONIGERR_INVALID_CALLOUT_ARG => "invalid callout arg",
+        ONIGERR_NOT_SUPPORTED_ENCODING_COMBINATION => "not supported encoding combination",
+        ONIGERR_INVALID_COMBINATION_OF_OPTIONS => "invalid combination of options",
+        ONIGERR_VERY_INEFFICIENT_PATTERN => "very inefficient pattern",
+        ONIGERR_LIBRARY_IS_NOT_INITIALIZED => "library is not initialized",
+        _ => "undefined error code",
+    }
+}
+
+pub fn onig_is_error_code_needs_param(code: i32) -> bool {
+    matches!(
+        code,
+        ONIGERR_UNDEFINED_NAME_REFERENCE
+            | ONIGERR_UNDEFINED_GROUP_REFERENCE
+            | ONIGERR_MULTIPLEX_DEFINED_NAME
+            | ONIGERR_MULTIPLEX_DEFINITION_NAME_CALL
+            | ONIGERR_INVALID_GROUP_NAME
+            | ONIGERR_INVALID_CHAR_IN_GROUP_NAME
+            | ONIGERR_INVALID_CHAR_PROPERTY_NAME
+    )
+}
+
+/// The message of `code`, byte for byte as `onig_error_code_to_str` writes it: a long name is cut
+/// at 27 bytes, which may split a UTF-8 character, and marked with `...`. `einfo` is used only
+/// by the codes that quote a name. The result may hold NUL bytes from the name.
+pub fn onig_error_code_to_str(code: i32, einfo: Option<&OnigErrorInfo>) -> Vec<u8> {
+    let format = onig_error_code_to_format(code).as_bytes();
+    if !onig_is_error_code_needs_param(code) {
+        return format.to_vec();
+    }
+    // to_ascii, for an encoding whose minimum character length is one.
+    let par = einfo.map_or(&[][..], |e| &e.par[..]);
+    let len = par.len().min(MAX_ERROR_PAR_LEN - 3);
+
+    let mut out = Vec::with_capacity(ONIG_MAX_ERROR_MESSAGE_LEN);
+    let mut i = 0;
+    while i < format.len() {
+        if format[i] == b'%' {
+            i += 1;
+            if format.get(i) == Some(&b'n') {
+                out.extend_from_slice(&par[..len]);
+                if len < par.len() {
+                    out.extend_from_slice(b"...");
+                }
+                i += 1;
+                continue;
+            }
+        }
+        out.push(format[i]);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with(code: i32, name: &[u8]) -> Vec<u8> {
+        let info = OnigErrorInfo {
+            enc: Encoding::Utf8,
+            par: name.to_vec(),
+        };
+        onig_error_code_to_str(code, Some(&info))
+    }
+
+    #[test]
+    fn plain_messages() {
+        assert_eq!(
+            onig_error_code_to_str(ONIGERR_EMPTY_CHAR_CLASS, None),
+            b"empty char-class"
+        );
+        assert_eq!(
+            onig_error_code_to_str(ONIGERR_TOO_LONG_PROPERTY_NAME, None),
+            b"undefined error code"
+        );
+    }
+
+    #[test]
+    fn a_name_is_quoted_and_cut_by_bytes() {
+        let code = ONIGERR_UNDEFINED_NAME_REFERENCE;
+        assert_eq!(with(code, b"x"), b"undefined name <x> reference");
+        assert_eq!(
+            onig_error_code_to_str(code, None),
+            b"undefined name <> reference"
+        );
+        let exact = [b'a'; 27];
+        let mut want = b"undefined name <".to_vec();
+        want.extend_from_slice(&exact);
+        want.extend_from_slice(b"> reference");
+        assert_eq!(with(code, &exact), want);
+
+        // 26 bytes and a two-byte character: only its first byte fits.
+        let mut name = [b'a'; 26].to_vec();
+        name.extend_from_slice("\u{e9}z".as_bytes());
+        let mut want = b"invalid character property name {".to_vec();
+        want.extend_from_slice(&[b'a'; 26]);
+        want.extend_from_slice(b"\xc3...}");
+        assert_eq!(with(ONIGERR_INVALID_CHAR_PROPERTY_NAME, &name), want);
+    }
+}

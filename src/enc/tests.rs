@@ -1,0 +1,212 @@
+use super::*;
+use crate::types::*;
+use alloc::vec::Vec;
+
+const U: Encoding = Encoding::Utf8;
+const A: Encoding = Encoding::Ascii;
+const DEFAULT: OnigCaseFoldType = ONIGENC_CASE_FOLD_MIN;
+
+fn prop(enc: Encoding, name: &[u8]) -> i32 {
+    enc.property_name_to_ctype(name, 0, name.len())
+}
+
+fn fold(flag: OnigCaseFoldType, s: &str) -> Vec<u8> {
+    let mut buf = [0; ONIGENC_MBC_CASE_FOLD_MAXLEN];
+    let mut p = 0;
+    let n = U.mbc_case_fold(flag, s.as_bytes(), &mut p, s.len(), &mut buf);
+    assert_eq!(p, s.chars().next().unwrap().len_utf8());
+    buf[..n].to_vec()
+}
+
+/// The other spellings of the start of `s`, as `(bytes consumed, code points)`.
+fn codes(enc: Encoding, flag: OnigCaseFoldType, s: &str) -> Vec<(usize, Vec<u32>)> {
+    let mut items = CaseFoldCodeItems::default();
+    let n = enc.get_case_fold_codes_by_str(flag, s.as_bytes(), 0, s.len(), &mut items);
+    items[..n]
+        .iter()
+        .map(|i| (i.byte_len, i.code[..i.code_len].to_vec()))
+        .collect()
+}
+
+#[test]
+fn utf8_round_trips_every_scalar_value() {
+    for c in (0..=0x10ffffu32).filter_map(char::from_u32) {
+        let mut buf = [0; 7];
+        let n = U.code_to_mbc(c.into(), &mut buf) as usize;
+        assert_eq!(n, c.len_utf8());
+        assert_eq!(U.code_to_mbclen(c.into()) as usize, n);
+        assert_eq!(U.mbc_enc_len(&buf, 0), n);
+        assert_eq!(U.mbc_to_code(&buf, 0, n), u32::from(c));
+    }
+    assert_eq!(
+        U.code_to_mbclen(0x20_0000),
+        ONIGERR_INVALID_CODE_POINT_VALUE
+    );
+    assert_eq!(
+        U.code_to_mbc(0x20_0000, &mut [0; 7]),
+        ONIGERR_TOO_BIG_WIDE_CHAR_VALUE
+    );
+}
+
+#[test]
+fn malformed_utf8_is_read_as_c_reads_it() {
+    // A stray continuation byte or an impossible lead is one character, its own value.
+    for b in [0x80, 0xbf, 0xf5, 0xff] {
+        assert_eq!(U.mbc_enc_len(&[b], 0), 1);
+        assert_eq!(U.mbc_to_code(&[b], 0, 1), u32::from(b));
+    }
+    // Cut off by `end`: the mask follows the bytes there are.
+    let s = "€".as_bytes(); // e2 82 ac
+    assert_eq!(U.mbc_enc_len(s, 0), 3);
+    assert_eq!(U.mbc_to_code(s, 0, 2), (0x02 << 6) | 0x02);
+    assert_eq!(U.mbc_to_code(s, 0, 1), 0xe2);
+    assert!(!U.is_valid_mbc_string(s, 0, 2));
+    assert!(U.is_valid_mbc_string(s, 0, 3));
+    assert_eq!(onigenc_strlen(U, s, 0, 2), 1);
+    assert_eq!(onigenc_step(U, s, 0, 2, 1), None);
+    assert_eq!(U.left_adjust_char_head(s, 0, 2), 0);
+    assert_eq!(U.left_adjust_char_head(s, 1, 2), 1);
+}
+
+#[test]
+fn character_types() {
+    assert!(U.is_code_ctype(0x41, ONIGENC_CTYPE_UPPER));
+    assert!(A.is_code_ctype(0x41, ONIGENC_CTYPE_UPPER));
+    // Below 256 the standard types come from the ISO 8859-1 table.
+    assert!(U.is_code_ctype(0xe9, ONIGENC_CTYPE_ALPHA));
+    assert!(!A.is_code_ctype(0xe9, ONIGENC_CTYPE_ALPHA));
+    assert!(U.is_code_word(0x3042));
+    assert!(!U.is_code_word(0x3000));
+    assert!(U.is_code_ctype(0x3000, ONIGENC_CTYPE_SPACE));
+    assert!(U.is_code_ctype(0x0663, ONIGENC_CTYPE_DIGIT));
+    let (sb_out, ranges) = U.get_ctype_code_range(ONIGENC_CTYPE_DIGIT).unwrap();
+    assert_eq!(sb_out, 0x80);
+    assert_eq!(&ranges[..3], &[64, 0x30, 0x39]);
+    assert_eq!(
+        A.get_ctype_code_range(ONIGENC_CTYPE_DIGIT),
+        Err(ONIGERR_NO_SUPPORT_CONFIG)
+    );
+}
+
+#[test]
+fn every_property_name_in_the_table_is_found() {
+    use super::tables::property_names::{POOL, WORDLIST};
+    let mut n = 0;
+    for &(offset, ctype) in &WORDLIST {
+        if offset < 0 {
+            continue;
+        }
+        let name = POOL[offset as usize..].split(|&b| b == 0).next().unwrap();
+        assert_eq!(prop(U, name), i32::from(ctype), "{name:?}");
+        assert_eq!(prop(U, &name.to_ascii_uppercase()), i32::from(ctype));
+        n += 1;
+    }
+    assert_eq!(n, 854);
+}
+
+#[test]
+fn property_names() {
+    assert_eq!(prop(U, b"Alpha"), ONIGENC_CTYPE_ALPHA as i32);
+    // Spaces, hyphens and underscores are dropped, and case is ignored.
+    assert_eq!(prop(U, b"-x d_IGIT"), ONIGENC_CTYPE_XDIGIT as i32);
+    assert!(prop(U, b"Hiragana") > ONIGENC_MAX_STD_CTYPE as i32);
+    for bad in [&b""[..], b"_", b"Nope", "Alphá".as_bytes(), &[b'a'; 200]] {
+        assert_eq!(prop(U, bad), ONIGERR_INVALID_CHAR_PROPERTY_NAME, "{bad:?}");
+    }
+    // ASCII has only the POSIX names, spelled exactly.
+    assert_eq!(prop(A, b"Alpha"), ONIGENC_CTYPE_ALPHA as i32);
+    assert_eq!(prop(A, b"alpha"), ONIGERR_INVALID_CHAR_PROPERTY_NAME);
+}
+
+#[test]
+fn case_fold_of_a_character() {
+    assert_eq!(fold(DEFAULT, "A"), b"a");
+    assert_eq!(fold(DEFAULT, "É"), "é".as_bytes());
+    assert_eq!(fold(DEFAULT, "ß"), b"ss");
+    assert_eq!(fold(DEFAULT, "ﬃ"), b"ffi");
+    assert_eq!(fold(DEFAULT, "\u{212a}"), b"k");
+    assert_eq!(fold(DEFAULT, "あ"), "あ".as_bytes());
+    let ascii = DEFAULT | ONIGENC_CASE_FOLD_ASCII_ONLY;
+    assert_eq!(fold(ascii, "É"), "É".as_bytes());
+    assert_eq!(fold(ascii, "\u{212a}"), "\u{212a}".as_bytes());
+}
+
+#[test]
+fn case_fold_codes() {
+    // k also stands for the Kelvin sign.
+    assert_eq!(
+        codes(U, DEFAULT, "k"),
+        [(1, [0x4b].to_vec()), (1, [0x212a].to_vec())]
+    );
+    // Two characters can stand for one.
+    assert_eq!(
+        codes(U, DEFAULT, "ss"),
+        [
+            (2, [0x1e9e].to_vec()),
+            (2, [0xdf].to_vec()),
+            (2, [0x73, 0x53].to_vec()),
+            (2, [0x73, 0x17f].to_vec()),
+            (2, [0x53, 0x73].to_vec()),
+            (2, [0x53, 0x53].to_vec()),
+            (2, [0x53, 0x17f].to_vec()),
+            (2, [0x17f, 0x73].to_vec()),
+            (2, [0x17f, 0x53].to_vec()),
+            (2, [0x17f, 0x17f].to_vec()),
+        ]
+    );
+    assert_eq!(codes(U, 0, "ss")[0], (1, [0x53].to_vec()));
+    assert_eq!(codes(A, DEFAULT, "ss"), [(1, [0x53].to_vec())]);
+    assert_eq!(codes(U, ONIGENC_CASE_FOLD_ASCII_ONLY, "é"), []);
+}
+
+#[test]
+fn case_fold_codes_fit_their_array() {
+    // Every code point, and every multi-character folding as a string; the array is indexed
+    // directly, so an overflow would panic.
+    let mut strings: Vec<Vec<u32>> = Vec::new();
+    U.apply_all_case_fold(DEFAULT, &mut |from, to| {
+        strings.push([from].to_vec());
+        strings.push(to.to_vec());
+        0
+    });
+    assert!(strings.len() > 3000);
+    for codes_in in strings {
+        let s: alloc::string::String = codes_in
+            .iter()
+            .map(|&c| char::from_u32(c).unwrap())
+            .collect();
+        let _ = codes(U, DEFAULT, &s);
+    }
+}
+
+#[test]
+fn apply_all_case_fold_stops_on_request() {
+    let mut n = 0;
+    let r = U.apply_all_case_fold(DEFAULT, &mut |_, _| {
+        n += 1;
+        if n == 3 {
+            7
+        } else {
+            0
+        }
+    });
+    assert_eq!((r, n), (7, 3));
+}
+
+#[test]
+fn segment_boundaries() {
+    let breaks = |f: fn(Encoding, &[u8], usize, Option<usize>, usize, usize) -> bool, s: &str| {
+        (0..=s.len())
+            .filter(|&p| s.is_char_boundary(p) && f(U, s.as_bytes(), p, None, 0, s.len()))
+            .collect::<Vec<_>>()
+    };
+    let egcb = onigenc_egcb_is_break_position;
+    let wb = onigenc_wb_is_break_position;
+    assert_eq!(breaks(egcb, "e\u{301}x"), [0, 3, 4]);
+    assert_eq!(breaks(egcb, "\r\n"), [0, 2]);
+    // Flags pair up.
+    assert_eq!(breaks(egcb, "\u{1f1e6}\u{1f1fa}\u{1f1e6}"), [0, 8, 12]);
+    // A ZWJ sequence of pictographs.
+    assert_eq!(breaks(egcb, "\u{1f468}\u{200d}\u{1f469}"), [0, 11]);
+    assert_eq!(breaks(wb, "can't 3.14"), [0, 5, 6, 10]);
+}
