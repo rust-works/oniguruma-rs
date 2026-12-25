@@ -1416,18 +1416,42 @@ fn run(
 
                 Op::RepeatInc { id } => {
                     let range = reg.repeat_range[*id as usize];
-                    let n = stack!().repeat_count(*id as u32) + 1;
-                    if n as i64 >= i64::from(range.upper) {
-                        // end of repeat
-                        pc = pc.wrapping_add(1);
-                    } else if n as i64 >= i64::from(range.lower) {
-                        push_alt!(pc.wrapping_add(1) as usize, s);
-                        pc = at(range.pcode);
+                    let zid = *id as u32;
+                    let this = pc;
+                    // as a rule the count is the entry at the top
+                    let e = entry!(top - 1);
+                    let mut n = if e.kind == STK_REPEAT_INC && e.zid == zid {
+                        e.a
                     } else {
-                        pc = at(range.pcode);
+                        stack!().repeat_count(zid)
+                    };
+                    loop {
+                        n += 1;
+                        if n as i64 >= i64::from(range.upper) {
+                            // end of repeat
+                            pc = this.wrapping_add(1);
+                        } else if n as i64 >= i64::from(range.lower) {
+                            push_alt!(this.wrapping_add(1) as usize, s);
+                            pc = at(range.pcode);
+                        } else {
+                            pc = at(range.pcode);
+                        }
+                        push!(STK_REPEAT_INC, zid, n, 0, 0);
+                        // A body of one byte that leads straight back here is matched
+                        // without dispatching; it fails as it would.
+                        if pc.wrapping_add(1) == this {
+                            debug_assert!(ops.as_ptr_range().contains(&pc));
+                            // SAFETY: `pc` is `range.pcode`, which `verify` checked.
+                            if let Op::Str1 { c } = unsafe { &*pc } {
+                                match step_byte(str, s, right_range, *c) {
+                                    Some(next) => s = next,
+                                    None => break 'fail,
+                                }
+                                continue;
+                            }
+                        }
+                        continue 'vm;
                     }
-                    push!(STK_REPEAT_INC, *id as u32, n, 0, 0);
-                    continue 'vm;
                 }
 
                 Op::RepeatIncNg { id } => {
