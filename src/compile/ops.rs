@@ -67,6 +67,16 @@ pub enum Op {
         n: u32,
         s: Box<[u8]>,
     },
+    /// A `Str` of one byte, and one of two, which `Regex::specialize` makes so that the
+    /// matcher need not look at the length. `mb_len` is that of the `Str`.
+    Str1 {
+        c: u8,
+    },
+    Str2 {
+        c: u8,
+        d: u8,
+        mb_len: u8,
+    },
     CClass {
         bs: BitSet,
     },

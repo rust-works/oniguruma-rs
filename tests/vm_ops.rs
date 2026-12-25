@@ -1,0 +1,119 @@
+//! Patterns that between them reach the operations of the matcher, which reads its program, its
+//! stack and its captures without bounds checks. Small enough to run under Miri:
+//!
+//!     MIRIFLAGS=-Zmiri-permissive-provenance cargo +nightly miri test --test vm_ops
+
+use oniguruma_rs::types::*;
+use oniguruma_rs::{Regex, Scratch};
+
+const PATTERNS: &[&str] = &[
+    "a",
+    "ab",
+    "é",
+    "abc+d",
+    "a|b|cd",
+    "[a-c]+x",
+    "[^a-c]+",
+    "[a-cあ-う]+",
+    "[^a-cあ-う]+",
+    ".*b",
+    "(?m).*b",
+    ".*?b",
+    "\\w+\\W\\d\\s",
+    "\\ba\\B\\b",
+    "\\y.\\Y",
+    "\\X\\X",
+    "^a$",
+    "\\Aa\\z",
+    "a\\Z",
+    "\\Ga",
+    "(a)(b)?\\1",
+    "(?i)(a)\\1",
+    "(?<n>a)(?<n>b)\\k<n>",
+    "(?i)(?<n>a)(?<n>b)\\k<n>",
+    "((a)b)\\k<2+0>",
+    "(a)?(?(1)b|c)",
+    "(?<p>\\((\\g<p>)*\\))",
+    "(?<a>x\\g<a>?y)\\k<a+1>",
+    "^(a|aa)+$",
+    "^(a+)+$",
+    "(?:a*)*c",
+    "((a*)*)*b",
+    "(a|b*)*c",
+    "(?:(a)|b){2,5}c",
+    "(?:ab){3}",
+    "a{2,}?b",
+    "(?:a{2,3}b){2}",
+    "(a++)+b",
+    "(?>a|ab)c",
+    "a(?=b)",
+    "a(?!b)",
+    "(?<=a)b",
+    "(?<!a)b",
+    "(?<=a|bb|c+)d",
+    "(?<!a{2,4})b",
+    "(?<=(?<x>a))\\k<x>",
+    "a\\Kb",
+    "(?~ab)c",
+    "(?~|ab|.*)",
+    "a(*FAIL)|b",
+    "a+(*MAX{2})",
+    "(*COUNT[x]{X})a",
+    "(?{foo})a",
+    "(?@<h>a+)+",
+    "(?y{g})..",
+    "(?I)\\w",
+    "(?W:\\w\\b)",
+    "a.b?c*d+e{1,2}",
+];
+
+const SUBJECTS: &[&str] = &[
+    "",
+    "a",
+    "b",
+    "ab",
+    "aaaaaaab",
+    "abababc",
+    "xyz ab_1 2 ",
+    "(()(()))",
+    "xxyyxy",
+    "aAabBé",
+    "あいうabc\n",
+    "cabbbdaabcd",
+];
+
+#[test]
+fn every_operation_runs() {
+    let mut scratch = Scratch::new();
+    let mut matched = 0;
+    let mut compiled = 0;
+    for p in PATTERNS {
+        for options in [
+            ONIG_OPTION_CAPTURE_GROUP,
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_FIND_LONGEST,
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_FIND_NOT_EMPTY,
+        ] {
+            let Ok(re) = Regex::new(p.as_bytes(), options) else {
+                continue;
+            };
+            compiled += 1;
+            for s in SUBJECTS {
+                for start in [0, 1] {
+                    matched +=
+                        usize::from(re.search_in(&mut scratch, s.as_bytes(), start) == Ok(true));
+                }
+            }
+        }
+    }
+    assert!(compiled > 100, "{compiled}");
+    assert!(matched > 500, "{matched}");
+}
+
+/// A stack that grows past what was first filled and reserved, so that the matcher's pointers
+/// into it move.
+#[test]
+fn a_stack_that_moves() {
+    let re = Regex::new(b"^(?:(a)|b)*$", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let n = if cfg!(miri) { 3_000 } else { 100_000 };
+    assert!(re.search(&b"ab".repeat(n), 0).unwrap().is_some());
+}

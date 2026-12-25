@@ -53,6 +53,14 @@ fn op(out: &mut String, op: &Op) {
             p!("str {mb_len} {n} ");
             hex(out, s);
         }
+        Op::Str1 { c } => {
+            p!("str 1 1 ");
+            hex(out, &[*c]);
+        }
+        Op::Str2 { c, d, mb_len } => {
+            p!("str {mb_len} {} ", 2 / u32::from(*mb_len));
+            hex(out, &[*c, *d]);
+        }
         Op::CClass { bs } => {
             p!("cc");
             bits(out, bs);
@@ -203,7 +211,7 @@ fn run(out: &mut String, enc: Encoding, options: u32, depth: u32, pattern: &[u8]
     write!(
         out,
         "T mem={}/{} rep={} empty={} call={} hist={} push={}/{} pop={} opt={} cf={}",
-        re.num_mem,
+        re.num_mem(),
         onig_number_of_captures(&re),
         re.num_repeat,
         re.num_empty_check,
@@ -256,12 +264,12 @@ fn run(out: &mut String, enc: Encoding, options: u32, depth: u32, pattern: &[u8]
     }
 
     out.push_str(" ranges:");
-    for r in &re.repeat_range {
+    for r in re.repeat_range() {
         write!(out, " {},{},{}", r.lower, r.upper, r.pcode).unwrap();
     }
 
     out.push_str(" ops:");
-    for o in &re.ops {
+    for o in re.ops() {
         out.push_str(" (");
         op(out, o);
         out.push(')');

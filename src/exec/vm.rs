@@ -115,15 +115,8 @@ impl Stack {
 
     /// The index of the topmost entry below `top` that `f` accepts, or 0, the bottom.
     #[inline]
-    fn find_down(&self, mut f: impl FnMut(&Entry) -> bool) -> usize {
-        let mut k = self.top;
-        while k > 0 {
-            k -= 1;
-            if f(&self.buf[k]) {
-                break;
-            }
-        }
-        k
+    fn find_down(&self, f: impl FnMut(&Entry) -> bool) -> usize {
+        self.buf[..self.top].iter().rposition(f).unwrap_or(0)
     }
 
     /// `STACK_GET_MEM_START`.
@@ -163,24 +156,22 @@ impl Stack {
     /// `STACK_GET_REPEAT_COUNT`: the count of the innermost repeat `sid` of this call level.
     #[inline]
     fn repeat_count(&self, sid: u32) -> usize {
-        let mut k = self.top;
-        while k > 0 {
-            k -= 1;
-            let e = &self.buf[k];
+        let mut down = self.buf[..self.top].iter().rev();
+        while let Some(e) = down.next() {
             if e.kind == STK_REPEAT_INC {
                 if e.zid == sid {
                     return e.a;
                 }
             } else if e.kind == STK_RETURN {
+                // skip what that call left, down to its frame
                 let mut level = -1;
-                while k > 0 {
-                    k -= 1;
-                    if self.buf[k].kind == STK_CALL_FRAME {
+                for e in down.by_ref() {
+                    if e.kind == STK_CALL_FRAME {
                         level += 1;
                         if level == 0 {
                             break;
                         }
-                    } else if self.buf[k].kind == STK_RETURN {
+                    } else if e.kind == STK_RETURN {
                         level -= 1;
                     }
                 }
@@ -416,7 +407,24 @@ pub(super) fn match_at(msa: &mut MatchArg<'_>, in_right_range: usize, sstart: us
 
 /// The interpreter. An operation that succeeds goes on with `continue`; leaving the `match` is
 /// failure, which pops the last alternative.
-#[allow(clippy::too_many_lines)]
+///
+/// # Safety of the unchecked accesses
+///
+/// The loop keeps the stack's base, top and fill limit and the two capture arrays in locals, and
+/// reads and writes through them without bounds checks. That rests on:
+///
+/// * `pc` points into `ops` at every fetch: [`Regex::verify`] has checked every jump, call and repeat
+///   target and every fall through of the program, a position popped off the stack was pushed
+///   from one of those (or is `FINISH`, which ends the match before the fetch), and `Return`
+///   asserts what it reads.
+/// * `top < lim <= buf.len()` at every write: `push!` calls `Stack::grow` when `top >= lim`,
+///   which leaves `buf[top]` writable, and `buf` never shrinks.
+/// * `1 <= top <= buf.len()` otherwise: the bottom entry is the `ALT` of `FINISH`, which no
+///   operation can void or pop (`Pop`, `PopToMark` and `CutToMark` stop above it), so the
+///   popping after a failure ends at it at the latest.
+/// * group numbers below `num_mem + 1`, the length of both capture arrays: checked by
+///   `verify` for the operations, and the numbers on the stack are those of operations.
+#[allow(unsafe_code, clippy::too_many_lines)]
 fn run(
     msa: &mut MatchArg<'_>,
     in_right_range: usize,
@@ -433,16 +441,24 @@ fn run(
     let pop_level = reg.stack_pop_level;
     let match_stack_limit = msa.match_stack_limit;
     let stk: &mut Stack = msa.stack;
+    let n_mem = reg.num_mem as usize + 1;
+    assert!(msa.mem_start.len() >= n_mem && msa.mem_end.len() >= n_mem);
+    let mem_start = msa.mem_start.as_mut_ptr();
+    let mem_end = msa.mem_end.as_mut_ptr();
+    let mut base = stk.buf.as_mut_ptr();
+    let mut top = stk.top;
+    let mut lim = stk.lim;
     let has = |o: OnigOptionType| options & o != 0;
 
     let mut best_len: isize = ONIG_MISMATCH as isize;
     let mut keep = sstart;
     let mut s = sstart;
     let mut right_range = in_right_range;
-    let mut pc = 0usize;
+    // The program is walked by pointer, and the stack holds positions in it as addresses.
+    let first = ops.as_ptr();
+    let at = |i: usize| first.wrapping_add(i);
+    let mut pc = first;
     let mut nest: u32 = 0;
-    // `zid` of the entry last popped, which `StepBackNext` reads.
-    let mut popped_zid = 0u32;
     let mut retries = 0u64;
 
     macro_rules! ret {
@@ -460,13 +476,66 @@ fn run(
                 b: $b,
                 c: $c,
             };
-            if stk.top >= stk.lim {
+            if top >= lim {
+                stk.top = top;
                 if let Err(err) = stk.grow(match_stack_limit) {
                     ret!(err);
                 }
+                base = stk.buf.as_mut_ptr();
+                lim = stk.lim;
             }
-            stk.buf[stk.top] = e;
-            stk.top += 1;
+            // SAFETY: `top < lim <= buf.len()`, or `grow` has just made `buf[top]` writable.
+            unsafe { base.add(top).write(e) };
+            top += 1;
+        }};
+    }
+    // The entry at `$k`, which is below the top.
+    macro_rules! entry {
+        ($k:expr) => {{
+            let k = $k;
+            debug_assert!(k < stk.buf.len());
+            // SAFETY: `k <= top <= buf.len()` and `k` is an index of a written entry.
+            unsafe { *base.add(k) }
+        }};
+    }
+    // The stack with its top written back, for the searches down it.
+    macro_rules! stack {
+        () => {{
+            stk.top = top;
+            &*stk
+        }};
+    }
+    // `mem_start_stk[i]` and `mem_end_stk[i]`.
+    macro_rules! start_of {
+        ($i:expr) => {{
+            let i: usize = $i;
+            debug_assert!(i < n_mem);
+            // SAFETY: `i < n_mem <= mem_start.len()`.
+            unsafe { *mem_start.add(i) }
+        }};
+    }
+    macro_rules! end_of {
+        ($i:expr) => {{
+            let i: usize = $i;
+            debug_assert!(i < n_mem);
+            // SAFETY: `i < n_mem <= mem_end.len()`.
+            unsafe { *mem_end.add(i) }
+        }};
+    }
+    macro_rules! set_start {
+        ($i:expr, $v:expr) => {{
+            let (i, v): (usize, usize) = ($i, $v);
+            debug_assert!(i < n_mem);
+            // SAFETY: `i < n_mem <= mem_start.len()`.
+            unsafe { *mem_start.add(i) = v }
+        }};
+    }
+    macro_rules! set_end {
+        ($i:expr, $v:expr) => {{
+            let (i, v): (usize, usize) = ($i, $v);
+            debug_assert!(i < n_mem);
+            // SAFETY: `i < n_mem <= mem_end.len()`.
+            unsafe { *mem_end.add(i) = v }
         }};
     }
     macro_rules! push_alt {
@@ -477,13 +546,13 @@ fn run(
     macro_rules! push_mem {
         ($kind:expr, $mnum:expr, $s:expr) => {{
             let m = $mnum as usize;
-            push!($kind, $mnum as u32, $s, msa.mem_start[m], msa.mem_end[m]);
+            push!($kind, $mnum as u32, $s, start_of!(m), end_of!(m));
         }};
     }
     macro_rules! restore_mem {
         ($e:expr) => {{
-            msa.mem_start[$e.zid as usize] = $e.b;
-            msa.mem_end[$e.zid as usize] = $e.c;
+            set_start!($e.zid as usize, $e.b);
+            set_end!($e.zid as usize, $e.c);
         }};
     }
     // `STACK_MEM_START` and `STACK_MEM_END`.
@@ -491,9 +560,9 @@ fn run(
         ($i:expr) => {{
             let i = $i as usize;
             if mem_status_at(reg.push_mem_start, i as i32) {
-                stk.pstr_at(msa.mem_start[i])
+                stk.pstr_at(start_of!(i))
             } else {
-                msa.mem_start[i]
+                start_of!(i)
             }
         }};
     }
@@ -501,16 +570,16 @@ fn run(
         ($i:expr) => {{
             let i = $i as usize;
             if mem_status_at(reg.push_mem_end, i as i32) {
-                stk.pstr_at(msa.mem_end[i])
+                stk.pstr_at(end_of!(i))
             } else {
-                msa.mem_end[i]
+                end_of!(i)
             }
         }};
     }
     // Whether group `mem` has both ends.
     macro_rules! mem_is_set {
         ($mem:expr) => {
-            msa.mem_end[$mem] != INVALID && msa.mem_start[$mem] != INVALID
+            end_of!($mem) != INVALID && start_of!($mem) != INVALID
         };
     }
 
@@ -518,7 +587,9 @@ fn run(
 
     'vm: loop {
         'fail: {
-            match &ops[pc] {
+            debug_assert!(ops.as_ptr_range().contains(&pc));
+            // SAFETY: `pc` points into `ops`, see above.
+            match unsafe { &*pc } {
                 Op::End => {
                     if has(ONIG_OPTION_MATCH_WHOLE_STRING) && s != end {
                         break 'fail;
@@ -553,7 +624,7 @@ fn run(
                         region.beg[0] = keep as isize;
                         region.end[0] = s as isize;
                         for i in 1..=reg.num_mem as usize {
-                            if msa.mem_end[i] != INVALID {
+                            if end_of!(i) != INVALID {
                                 region.beg[i] = mem_start_pos!(i) as isize;
                                 region.end[i] = mem_end_pos!(i) as isize;
                             } else {
@@ -570,28 +641,40 @@ fn run(
                     ret!(best_len);
                 }
 
+                Op::Str1 { c } => {
+                    if s >= right_range || byte(str, s) != *c {
+                        break 'fail;
+                    }
+                    s += 1;
+                    pc = pc.wrapping_add(1);
+                    continue 'vm;
+                }
+
+                Op::Str2 { c, d, .. } => {
+                    if s + 2 > right_range || byte(str, s) != *c || byte(str, s + 1) != *d {
+                        break 'fail;
+                    }
+                    s += 2;
+                    pc = pc.wrapping_add(1);
+                    continue 'vm;
+                }
+
                 Op::Str { s: lit, .. } => {
                     let n = lit.len();
                     if s + n > right_range {
                         break 'fail;
                     }
-                    if n == 1 {
-                        if byte(str, s) != lit[0] {
-                            break 'fail;
-                        }
-                    } else {
-                        match str.get(s..s + n) {
-                            Some(t) if t == &lit[..] => {}
-                            Some(_) => break 'fail,
-                            None => {
-                                if (0..n).any(|i| byte(str, s + i) != lit[i]) {
-                                    break 'fail;
-                                }
+                    match str.get(s..s + n) {
+                        Some(t) if t == &lit[..] => {}
+                        Some(_) => break 'fail,
+                        None => {
+                            if (0..n).any(|i| byte(str, s + i) != lit[i]) {
+                                break 'fail;
                             }
                         }
                     }
                     s += n;
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -603,7 +686,7 @@ fn run(
                         break 'fail;
                     }
                     s += 1;
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -620,7 +703,7 @@ fn run(
                     if !onig_is_in_code_range(mb, enc.mbc_to_code(str, ss, s)) {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -644,7 +727,7 @@ fn run(
                         }
                         s += 1;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -653,7 +736,7 @@ fn run(
                         break 'fail;
                     }
                     s += enc.mbc_enc_len(str, s);
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -675,7 +758,7 @@ fn run(
                             }
                         }
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -700,7 +783,7 @@ fn run(
                         }
                         s += 1;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -713,7 +796,7 @@ fn run(
                         break 'fail;
                     }
                     s += n;
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -726,14 +809,14 @@ fn run(
                         break 'fail;
                     }
                     s += n;
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::AnyCharStar => {
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     while s < right_range {
-                        push_alt!(pc, s);
+                        push_alt!(pc as usize, s);
                         let n = enc.mbc_enc_len(str, s);
                         if s + n > right_range || enc.is_mbc_newline(str, s, end) {
                             break 'fail;
@@ -744,9 +827,9 @@ fn run(
                 }
 
                 Op::AnyCharMlStar => {
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     while s < right_range {
-                        push_alt!(pc, s);
+                        push_alt!(pc as usize, s);
                         let n = enc.mbc_enc_len(str, s);
                         if n > 1 && s + n > right_range {
                             break 'fail;
@@ -758,10 +841,10 @@ fn run(
 
                 Op::AnyCharStarPeekNext { c } => {
                     let c = *c;
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     while s < right_range {
                         if c == byte(str, s) {
-                            push_alt!(pc, s);
+                            push_alt!(pc as usize, s);
                         }
                         let n = enc.mbc_enc_len(str, s);
                         if s + n > right_range || enc.is_mbc_newline(str, s, end) {
@@ -774,10 +857,10 @@ fn run(
 
                 Op::AnyCharMlStarPeekNext { c } => {
                     let c = *c;
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     while s < right_range {
                         if c == byte(str, s) {
-                            push_alt!(pc, s);
+                            push_alt!(pc as usize, s);
                         }
                         let n = enc.mbc_enc_len(str, s);
                         if n > 1 && s + n > right_range {
@@ -793,7 +876,7 @@ fn run(
                         break 'fail;
                     }
                     s += enc.mbc_enc_len(str, s);
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -802,7 +885,7 @@ fn run(
                         break 'fail;
                     }
                     s += enc.mbc_enc_len(str, s);
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -811,7 +894,7 @@ fn run(
                         break 'fail;
                     }
                     s += enc.mbc_enc_len(str, s);
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -820,7 +903,7 @@ fn run(
                         break 'fail;
                     }
                     s += enc.mbc_enc_len(str, s);
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -842,7 +925,7 @@ fn run(
                             }
                         }
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -864,7 +947,7 @@ fn run(
                             }
                         }
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -876,7 +959,7 @@ fn run(
                     {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -887,7 +970,7 @@ fn run(
                     {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -904,7 +987,7 @@ fn run(
                     if is_break == *not {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -912,7 +995,7 @@ fn run(
                     if s != 0 || has(ONIG_OPTION_NOTBOL | ONIG_OPTION_NOT_BEGIN_STRING) {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -920,7 +1003,7 @@ fn run(
                     if s != end || has(ONIG_OPTION_NOTEOL | ONIG_OPTION_NOT_END_STRING) {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -935,7 +1018,7 @@ fn run(
                     {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -947,7 +1030,7 @@ fn run(
                     } else if !enc.is_mbc_newline(str, s, end) {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -960,7 +1043,7 @@ fn run(
                     if has(ONIG_OPTION_NOTEOL | ONIG_OPTION_NOT_END_STRING) {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -977,60 +1060,61 @@ fn run(
                             }
                         }
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::MemStartPush { num } => {
                     let m = *num as usize;
                     push_mem!(STK_MEM_START, *num, s);
-                    msa.mem_start[m] = stk.top - 1;
-                    msa.mem_end[m] = INVALID;
-                    pc += 1;
+                    set_start!(m, top - 1);
+                    set_end!(m, INVALID);
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::MemStart { num } => {
-                    msa.mem_start[*num as usize] = s;
-                    pc += 1;
+                    set_start!(*num as usize, s);
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::MemEndPush { num } => {
                     push_mem!(STK_MEM_END, *num, s);
-                    msa.mem_end[*num as usize] = stk.top - 1;
-                    pc += 1;
+                    set_end!(*num as usize, top - 1);
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::MemEnd { num } => {
-                    msa.mem_end[*num as usize] = s;
-                    pc += 1;
+                    set_end!(*num as usize, s);
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::MemEndPushRec { num } => {
                     let m = *num as usize;
                     // before the mem-end is pushed
-                    let si = stk.get_mem_start(*num as u32);
+                    let si = stack!().get_mem_start(*num as u32);
                     push_mem!(STK_MEM_END, *num, s);
-                    msa.mem_end[m] = stk.top - 1;
-                    msa.mem_start[m] = si;
-                    pc += 1;
+                    set_end!(m, top - 1);
+                    set_start!(m, si);
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::MemEndRec { num } => {
                     let m = *num as usize;
-                    msa.mem_end[m] = s;
-                    let k = stk.get_mem_start(*num as u32);
-                    msa.mem_start[m] = if mem_status_at(reg.push_mem_start, *num) {
+                    set_end!(m, s);
+                    let k = stack!().get_mem_start(*num as u32);
+                    let start = if mem_status_at(reg.push_mem_start, *num) {
                         k
                     } else {
-                        stk.at(k).a
+                        entry!(k).a
                     };
+                    set_start!(m, start);
                     push!(STK_MEM_END_MARK, *num as u32, 0, 0, 0);
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -1052,7 +1136,7 @@ fn run(
                         }
                         s += n.max(0) as usize;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -1069,7 +1153,7 @@ fn run(
                     {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -1113,17 +1197,17 @@ fn run(
                     if !found {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 op
                 @ (Op::BackrefWithLevel { ns, level } | Op::BackrefWithLevelIc { ns, level }) => {
                     let ic = matches!(op, Op::BackrefWithLevelIc { .. });
-                    if !stk.backref_match_at_nested_level(reg, str, ic, *level, ns, &mut s) {
+                    if !stack!().backref_match_at_nested_level(reg, str, ic, *level, ns, &mut s) {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -1131,28 +1215,28 @@ fn run(
                     if !ns.iter().any(|&mem| mem_is_set!(mem as usize)) {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::BackrefCheckWithLevel { ns, level } => {
-                    if !stk.backref_check_at_nested_level(*level, ns) {
+                    if !stack!().backref_check_at_nested_level(*level, ns) {
                         break 'fail;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::EmptyCheckStart { mem } => {
                     push!(STK_EMPTY_CHECK_START, *mem as u32, s, 0, 0);
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 // An empty loop skips the next instruction.
                 Op::EmptyCheckEnd { mem } => {
-                    let k = stk.empty_check_start(*mem as u32);
-                    pc += if stk.at(k).a == s { 2 } else { 1 };
+                    let k = stack!().empty_check_start(*mem as u32);
+                    pc = pc.wrapping_add(if entry!(k).a == s { 2 } else { 1 });
                     continue 'vm;
                 }
 
@@ -1160,8 +1244,8 @@ fn run(
                     mem,
                     empty_status_mem,
                 } => {
-                    let empty = stk.empty_check_mem(*mem as u32, *empty_status_mem, s);
-                    pc += if empty { 2 } else { 1 };
+                    let empty = stack!().empty_check_mem(*mem as u32, *empty_status_mem, s);
+                    pc = pc.wrapping_add(if empty { 2 } else { 1 });
                     continue 'vm;
                 }
 
@@ -1169,11 +1253,11 @@ fn run(
                     mem,
                     empty_status_mem,
                 } => {
-                    if stk.empty_check_mem_rec(*mem as u32, *empty_status_mem, s) {
-                        pc += 2;
+                    if stack!().empty_check_mem_rec(*mem as u32, *empty_status_mem, s) {
+                        pc = pc.wrapping_add(2);
                     } else {
                         push!(STK_EMPTY_CHECK_END, *mem as u32, 0, 0, 0);
-                        pc += 1;
+                        pc = pc.wrapping_add(1);
                     }
                     continue 'vm;
                 }
@@ -1184,28 +1268,30 @@ fn run(
                 }
 
                 Op::Push { addr } => {
-                    push_alt!(rel(pc, *addr), s);
-                    pc += 1;
+                    push_alt!(rel(pc, *addr) as usize, s);
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::PushSuper { addr } => {
-                    push!(STK_SUPER_ALT, 0, rel(pc, *addr), s, 0);
-                    pc += 1;
+                    push!(STK_SUPER_ALT, 0, rel(pc, *addr) as usize, s, 0);
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::Pop => {
-                    stk.top -= 1;
-                    pc += 1;
+                    // never the bottom entry
+                    assert!(top > 1);
+                    top -= 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::PopToMark { id } => {
                     let id = *id as u32;
-                    while stk.top > 0 {
-                        stk.top -= 1;
-                        let e = stk.at(stk.top);
+                    while top > 1 {
+                        top -= 1;
+                        let e = entry!(top);
                         if e.kind & STK_MASK_POP_HANDLED_TIL != 0 {
                             if e.kind == STK_MARK {
                                 if e.zid == id {
@@ -1221,14 +1307,14 @@ fn run(
                             // No callout: this is the success of a negative assertion.
                         }
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::PushOrJumpExact1 { addr, c } => {
                     if s < right_range && *c == byte(str, s) {
-                        push_alt!(rel(pc, *addr), s);
-                        pc += 1;
+                        push_alt!(rel(pc, *addr) as usize, s);
+                        pc = pc.wrapping_add(1);
                     } else {
                         pc = rel(pc, *addr);
                     }
@@ -1237,43 +1323,43 @@ fn run(
 
                 Op::PushIfPeekNext { addr, c } => {
                     if s < right_range && *c == byte(str, s) {
-                        push_alt!(rel(pc, *addr), s);
+                        push_alt!(rel(pc, *addr) as usize, s);
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::Repeat { id, addr } => {
                     push!(STK_REPEAT_INC, *id as u32, 0, 0, 0);
                     if reg.repeat_range[*id as usize].lower == 0 {
-                        push_alt!(rel(pc, *addr), s);
+                        push_alt!(rel(pc, *addr) as usize, s);
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::RepeatNg { id, addr } => {
                     push!(STK_REPEAT_INC, *id as u32, 0, 0, 0);
                     if reg.repeat_range[*id as usize].lower == 0 {
-                        push_alt!(pc + 1, s);
+                        push_alt!(pc.wrapping_add(1) as usize, s);
                         pc = rel(pc, *addr);
                     } else {
-                        pc += 1;
+                        pc = pc.wrapping_add(1);
                     }
                     continue 'vm;
                 }
 
                 Op::RepeatInc { id } => {
                     let range = reg.repeat_range[*id as usize];
-                    let n = stk.repeat_count(*id as u32) + 1;
+                    let n = stack!().repeat_count(*id as u32) + 1;
                     if n as i64 >= i64::from(range.upper) {
                         // end of repeat
-                        pc += 1;
+                        pc = pc.wrapping_add(1);
                     } else if n as i64 >= i64::from(range.lower) {
-                        push_alt!(pc + 1, s);
-                        pc = range.pcode;
+                        push_alt!(pc.wrapping_add(1) as usize, s);
+                        pc = at(range.pcode);
                     } else {
-                        pc = range.pcode;
+                        pc = at(range.pcode);
                     }
                     push!(STK_REPEAT_INC, *id as u32, n, 0, 0);
                     continue 'vm;
@@ -1281,15 +1367,15 @@ fn run(
 
                 Op::RepeatIncNg { id } => {
                     let range = reg.repeat_range[*id as usize];
-                    let n = stk.repeat_count(*id as u32) + 1;
+                    let n = stack!().repeat_count(*id as u32) + 1;
                     push!(STK_REPEAT_INC, *id as u32, n, 0, 0);
                     if n as i64 == i64::from(range.upper) {
-                        pc += 1;
+                        pc = pc.wrapping_add(1);
                     } else if n as i64 >= i64::from(range.lower) {
-                        push_alt!(range.pcode, s);
-                        pc += 1;
+                        push_alt!(at(range.pcode) as usize, s);
+                        pc = pc.wrapping_add(1);
                     } else {
-                        pc = range.pcode;
+                        pc = at(range.pcode);
                     }
                     continue 'vm;
                 }
@@ -1299,14 +1385,14 @@ fn run(
                         break 'fail;
                     }
                     nest += 1;
-                    push!(STK_CALL_FRAME, 0, pc + 1, 0, 0);
-                    pc = *addr;
+                    push!(STK_CALL_FRAME, 0, pc.wrapping_add(1) as usize, 0, 0);
+                    pc = at(*addr);
                     continue 'vm;
                 }
 
                 Op::Return => {
                     let mut level = 0;
-                    let k = stk.find_down(|e| {
+                    let k = stack!().find_down(|e| {
                         if e.kind == STK_CALL_FRAME {
                             if level == 0 {
                                 return true;
@@ -1317,7 +1403,10 @@ fn run(
                         }
                         false
                     });
-                    pc = stk.at(k).a;
+                    let ret = entry!(k).a;
+                    // no frame would be `FINISH`, at the bottom
+                    assert!(ret != FINISH);
+                    pc = ret as *const Op;
                     push!(STK_RETURN, 0, 0, 0, 0);
                     nest = nest.wrapping_sub(1);
                     continue 'vm;
@@ -1340,7 +1429,7 @@ fn run(
                             left -= 1;
                         }
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -1356,16 +1445,18 @@ fn run(
                         }
                     }
                     if *remaining != 0 {
-                        push!(STK_ALT, *remaining, pc + 1, s, 0);
+                        push!(STK_ALT, *remaining, pc.wrapping_add(1) as usize, s, 0);
                         pc = rel(pc, *addr);
                     } else {
-                        pc += 1;
+                        pc = pc.wrapping_add(1);
                     }
                     continue 'vm;
                 }
 
                 Op::StepBackNext => {
-                    let mut left = popped_zid; // remaining count
+                    // the remaining count, in the entry just popped, which is where the top
+                    // is now (C reads `stk->zid`)
+                    let mut left = stk.buf.get(top).map_or(0, |e| e.zid);
                     if left != INFINITE_LEN {
                         left = left.wrapping_sub(1);
                     }
@@ -1374,18 +1465,20 @@ fn run(
                         None => break 'fail,
                     }
                     if left != 0 {
-                        push!(STK_ALT, left, pc, s, 0);
+                        push!(STK_ALT, left, pc as usize, s, 0);
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::CutToMark { id, restore_pos } => {
                     let id = *id as u32;
-                    let mut k = stk.top;
-                    while k > 0 {
+                    let mut k = top;
+                    // the bottom entry is never a mark, and is not to be voided
+                    while k > 1 {
                         k -= 1;
-                        let e = &mut stk.buf[k];
+                        // SAFETY: `k < top <= buf.len()`.
+                        let e = unsafe { &mut *base.add(k) };
                         if e.kind & STK_MASK_TO_VOID_TARGET != 0 {
                             if e.kind != STK_MARK {
                                 e.kind = STK_VOID;
@@ -1396,16 +1489,16 @@ fn run(
                         }
                     }
                     if *restore_pos {
-                        s = stk.at(k).b;
+                        s = entry!(k).b;
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::Mark { id, save_pos } => {
                     let pos = if *save_pos { s } else { 0 };
                     push!(STK_MARK, *id as u32, 0, pos, 0);
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -1423,7 +1516,7 @@ fn run(
                         }
                         _ => {}
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -1431,17 +1524,17 @@ fn run(
                     match *kind {
                         UPDATE_VAR_KEEP_FROM_STACK_LAST => {
                             let mut found = false;
-                            let k = stk.find_down(|e| {
+                            let k = stack!().find_down(|e| {
                                 found = e.kind == STK_SAVE_VAL && e.a == SAVE_KEEP as usize;
                                 found
                             });
                             if found {
-                                keep = stk.at(k).b;
+                                keep = entry!(k).b;
                             }
                         }
                         UPDATE_VAR_S_FROM_STACK => {
-                            if let Some(k) = stk.get_save_val(SAVE_S, *id as u32) {
-                                s = stk.at(k).b;
+                            if let Some(k) = stack!().get_save_val(SAVE_S, *id as u32) {
+                                s = entry!(k).b;
                             }
                         }
                         UPDATE_VAR_RIGHT_RANGE_FROM_S_STACK | UPDATE_VAR_RIGHT_RANGE_FROM_STACK => {
@@ -1450,10 +1543,11 @@ fn run(
                             } else {
                                 SAVE_RIGHT_RANGE
                             };
-                            if let Some(k) = stk.get_save_val(save_type, *id as u32) {
-                                right_range = stk.at(k).b;
+                            if let Some(k) = stack!().get_save_val(save_type, *id as u32) {
+                                right_range = entry!(k).b;
                                 if *clear {
-                                    stk.buf[k].kind = STK_VOID;
+                                    // SAFETY: `k < top <= buf.len()`.
+                                    unsafe { (*base.add(k)).kind = STK_VOID };
                                 }
                             }
                         }
@@ -1461,13 +1555,13 @@ fn run(
                         UPDATE_VAR_RIGHT_RANGE_INIT => right_range = in_right_range,
                         _ => {}
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 // Callouts of contents have no function here.
                 Op::CalloutContents { .. } => {
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -1486,7 +1580,7 @@ fn run(
                     if in_ & ONIG_CALLOUT_IN_RETRACTION != 0 {
                         push!(STK_CALLOUT, *id as u32, *num as usize, 0, 0);
                     }
-                    pc += 1;
+                    pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
@@ -1499,14 +1593,14 @@ fn run(
         // fail
         match pop_level {
             StackPopLevel::Free => loop {
-                stk.top -= 1;
-                if stk.buf[stk.top].kind & STK_ALT_FLAG != 0 {
+                top -= 1;
+                if entry!(top).kind & STK_ALT_FLAG != 0 {
                     break;
                 }
             },
             StackPopLevel::MemStart => loop {
-                stk.top -= 1;
-                let e = &stk.buf[stk.top];
+                top -= 1;
+                let e = entry!(top);
                 if e.kind & STK_ALT_FLAG != 0 {
                     break;
                 } else if e.kind == STK_MEM_START {
@@ -1514,8 +1608,8 @@ fn run(
                 }
             },
             StackPopLevel::All => loop {
-                stk.top -= 1;
-                let e = &stk.buf[stk.top];
+                top -= 1;
+                let e = entry!(top);
                 if e.kind & STK_ALT_FLAG != 0 {
                     break;
                 } else if e.kind & STK_MASK_POP_HANDLED != 0 {
@@ -1536,10 +1630,9 @@ fn run(
                 }
             },
         }
-        let e = &stk.buf[stk.top];
-        pc = e.a;
+        let e = entry!(top);
+        let next = e.a;
         s = e.b;
-        popped_zid = e.zid;
         retries += 1;
         if retries > retry_limit_in_match {
             ret!(if retries > msa.retry_limit_in_match {
@@ -1548,12 +1641,13 @@ fn run(
                 ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER
             });
         }
-        if pc == FINISH {
+        if next == FINISH {
             if has(ONIG_OPTION_FIND_LONGEST) {
                 best_len = ONIG_MISMATCH as isize;
             }
             break 'vm;
         }
+        pc = next as *const Op;
     }
 
     ret!(best_len)
@@ -1564,8 +1658,8 @@ fn callouts<'a>(reg: &'a Regex, data: &'a mut [CalloutData], counter: u64) -> Ca
 }
 
 #[inline]
-fn rel(pc: usize, addr: i32) -> usize {
-    pc.wrapping_add_signed(addr as isize)
+fn rel(pc: *const Op, addr: i32) -> *const Op {
+    pc.wrapping_offset(addr as isize)
 }
 
 /// `IS_MBC_WORD_ASCII_MODE`.
