@@ -3,9 +3,13 @@
 #![forbid(unsafe_code)]
 extern crate alloc;
 
+mod api;
 pub mod compile;
 pub mod enc;
 pub mod error;
+pub mod exec;
 pub mod parse;
 pub mod syntax;
 pub mod types;
+
+pub use api::{Error, Regex, Scratch, Span};
