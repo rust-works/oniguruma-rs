@@ -52,6 +52,17 @@ pub(super) fn add_code_range_to_buf(
     let bbuf = pbuf.get_or_insert_with(|| alloc::vec![0]);
     let n = bbuf[0] as usize;
 
+    // A range past the last one is appended, which is what the searches below would come to:
+    // the ctype tables are added in order, thousands of ranges at a time.
+    if n != 0 && from > bbuf[2 * n] {
+        if n >= ONIG_MAX_MULTI_BYTE_RANGES_NUM as usize {
+            return Err(ONIGERR_TOO_MANY_MULTI_BYTE_RANGES);
+        }
+        bbuf.extend_from_slice(&[from, to]);
+        bbuf[0] += 1;
+        return Ok(());
+    }
+
     // data[x*2] is bbuf[1 + x*2].
     let mut low = 0;
     let mut bound = n;
