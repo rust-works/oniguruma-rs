@@ -25,7 +25,9 @@ pub use ops::*;
 /// `regex_t` (`struct re_pattern_buffer`) with `extp`.
 #[derive(Debug, Clone)]
 pub struct Regex {
-    pub ops: Vec<Op>,
+    /// The byte code. Private to the crate, as `repeat_range` is: the matcher does not check
+    /// where its jumps go, having had [`Regex::jumps_stay_inside`] do so once.
+    pub(crate) ops: Vec<Op>,
     /// Capture groups, counted from 1.
     pub num_mem: i32,
     /// `OP_REPEAT` ids.
@@ -39,7 +41,7 @@ pub struct Regex {
     pub push_mem_start: MemStatusType,
     pub push_mem_end: MemStatusType,
     pub stack_pop_level: StackPopLevel,
-    pub repeat_range: Vec<RepeatRange>,
+    pub(crate) repeat_range: Vec<RepeatRange>,
 
     pub enc: Encoding,
     pub options: OnigOptionType,
@@ -151,6 +153,15 @@ pub fn onig_compile(
             re.names = core::mem::take(&mut reg.names);
             re.callouts = core::mem::take(&mut reg.callouts);
             re.callout_tags = core::mem::take(&mut reg.callout_tags);
+            if !re.jumps_stay_inside() {
+                return Err(OnigError {
+                    code: ONIGERR_PARSER_BUG,
+                    info: OnigErrorInfo {
+                        enc,
+                        par: Vec::new(),
+                    },
+                });
+            }
             Ok(re)
         }
         // C does not fill in the error string for these.
@@ -201,6 +212,42 @@ impl Regex {
             callouts: Vec::new(),
             callout_tags: Vec::new(),
         }
+    }
+
+    /// The byte code.
+    pub fn ops(&self) -> &[Op] {
+        &self.ops
+    }
+
+    /// The ranges of the `OP_REPEAT` ids.
+    pub fn repeat_range(&self) -> &[RepeatRange] {
+        &self.repeat_range
+    }
+
+    /// Whether every operation the matcher can go to from another is one of `ops`: the next
+    /// one (the last is `End`, so there always is one after any other), the one after that
+    /// where an empty loop skips, and the targets of jumps, calls and repeats. The matcher's
+    /// unchecked fetch rests on this.
+    fn jumps_stay_inside(&self) -> bool {
+        let len = self.ops.len();
+        let inside = |i: usize, addr: i32| i.wrapping_add_signed(addr as isize) < len;
+        matches!(self.ops.last(), Some(Op::End))
+            && self.repeat_range.iter().all(|r| r.pcode < len)
+            && self.ops.iter().enumerate().all(|(i, op)| match *op {
+                Op::Jump { addr }
+                | Op::Push { addr }
+                | Op::PushSuper { addr }
+                | Op::PushOrJumpExact1 { addr, .. }
+                | Op::PushIfPeekNext { addr, .. }
+                | Op::Repeat { addr, .. }
+                | Op::RepeatNg { addr, .. }
+                | Op::StepBackStart { addr, .. } => inside(i, addr),
+                Op::Call { addr } => addr < len,
+                Op::EmptyCheckEnd { .. }
+                | Op::EmptyCheckEndMemst { .. }
+                | Op::EmptyCheckEndMemstPush { .. } => i + 2 < len,
+                _ => true,
+            })
     }
 
     /// `onig_number_of_captures`.

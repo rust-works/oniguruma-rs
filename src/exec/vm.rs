@@ -416,7 +416,7 @@ pub(super) fn match_at(msa: &mut MatchArg<'_>, in_right_range: usize, sstart: us
 
 /// The interpreter. An operation that succeeds goes on with `continue`; leaving the `match` is
 /// failure, which pops the last alternative.
-#[allow(clippy::too_many_lines)]
+#[allow(unsafe_code, clippy::too_many_lines)]
 fn run(
     msa: &mut MatchArg<'_>,
     in_right_range: usize,
@@ -518,7 +518,13 @@ fn run(
 
     'vm: loop {
         'fail: {
-            match &ops[pc] {
+            debug_assert!(pc < ops.len());
+            // SAFETY: `pc < ops.len()`. It starts at 0, and `ops` ends with `End`. From one
+            // operation it goes to the next, the one after, or a jump, call or repeat target,
+            // all of which `Regex::jumps_stay_inside` checked when the regex was compiled;
+            // what is pushed to be popped here is one of those or `FINISH`, which ends the
+            // match before the fetch; and `Return` asserts what it reads off the stack.
+            match unsafe { ops.get_unchecked(pc) } {
                 Op::End => {
                     if has(ONIG_OPTION_MATCH_WHOLE_STRING) && s != end {
                         break 'fail;
@@ -1318,6 +1324,8 @@ fn run(
                         false
                     });
                     pc = stk.at(k).a;
+                    // no frame would be `FINISH`, at the bottom
+                    assert!(pc < ops.len());
                     push!(STK_RETURN, 0, 0, 0, 0);
                     nest = nest.wrapping_sub(1);
                     continue 'vm;
