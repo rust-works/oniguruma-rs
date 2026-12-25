@@ -143,12 +143,26 @@ struct OptNode {
 }
 
 impl OptNode {
+    /// A new one on the heap. Like the two functions below, never inlined: the value passes
+    /// through the stack, which the recursion over the tree cannot spare.
+    #[inline(never)]
+    fn boxed() -> Box<OptNode> {
+        Box::default()
+    }
+
     /// `clear_node_opt_info` and `set_bound_node_opt_info`.
+    #[inline(never)]
     fn reset(&mut self, mm: MinMaxLen) {
         *self = OptNode::default();
         self.sb.mm = mm;
         self.spr.mm = mm;
         self.map.mm = mm;
+    }
+
+    /// `copy_node_opt_info`.
+    #[inline(never)]
+    fn copy_from(&mut self, from: &OptNode) {
+        *self = *from;
     }
 }
 
@@ -660,7 +674,7 @@ impl Compiler<'_> {
 
     fn optimize_list(&mut self, node: NodeId, opt: &mut OptNode, mm: MinMaxLen) -> Result<(), i32> {
         let mut pos = mm;
-        let mut xo = Box::new(OptNode::default());
+        let mut xo = OptNode::boxed();
         let mut next = Some(node);
         while let Some(n) = next {
             let c = self.env.tree[n].cons();
@@ -673,13 +687,13 @@ impl Compiler<'_> {
     }
 
     fn optimize_alt(&mut self, node: NodeId, opt: &mut OptNode, mm: MinMaxLen) -> Result<(), i32> {
-        let mut xo = Box::new(OptNode::default());
+        let mut xo = OptNode::boxed();
         let mut next = Some(node);
         while let Some(n) = next {
             let c = self.env.tree[n].cons();
             self.optimize_nodes(c.car, &mut xo, mm)?;
             if n == node {
-                *opt = *xo;
+                opt.copy_from(&xo);
             } else {
                 alt_merge_node_opt_info(opt, &xo, self.reg.enc);
             }
@@ -735,7 +749,7 @@ impl Compiler<'_> {
             }
             ANCR_PREC_READ => {
                 let body = self.body(node)?;
-                let mut xo = Box::new(OptNode::default());
+                let mut xo = OptNode::boxed();
                 self.optimize_nodes(body, &mut xo, mm)?;
                 if xo.sb.len > 0 {
                     opt.spr = xo.sb;
@@ -770,11 +784,11 @@ impl Compiler<'_> {
         }
 
         let body = self.body(node)?;
-        let mut xo = Box::new(OptNode::default());
+        let mut xo = OptNode::boxed();
         self.optimize_nodes(body, &mut xo, mm)?;
 
         if lower > 0 {
-            *opt = *xo;
+            opt.copy_from(&xo);
             if xo.sb.len > 0 && xo.sb.reach_end {
                 let mut i = 2;
                 while i <= lower && opt.sb.len < OPT_EXACT_MAXLEN {
@@ -860,7 +874,7 @@ impl Compiler<'_> {
                     return Ok(());
                 };
                 let mut pos = mm;
-                let mut xo = Box::new(OptNode::default());
+                let mut xo = OptNode::boxed();
                 self.optimize_nodes(body, &mut xo, pos)?;
                 pos.add(&xo.len);
                 concat_left_node_opt_info(self.reg.enc, opt, &mut xo);
@@ -924,7 +938,7 @@ impl Compiler<'_> {
 
     /// `set_optimize_info_from_tree`.
     pub(super) fn set_optimize_info_from_tree(&mut self, root: NodeId) -> Result<(), i32> {
-        let mut opt = Box::new(OptNode::default());
+        let mut opt = OptNode::boxed();
         self.optimize_nodes(root, &mut opt, MinMaxLen::default())?;
 
         self.re.anchor = opt.anc.left
