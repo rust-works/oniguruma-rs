@@ -59,9 +59,12 @@ one(const UChar* str, const UChar* end, int start, int range, unsigned int optio
   printf("/%d", r);
 }
 
+/* With the argument "shared", one match parameter serves every line, as one does the searches
+ * of different patterns in a caller that keeps it: what its kept stack allows carries over. */
 int
-main(void)
+main(int argc, char** argv)
 {
+  OnigMatchParam* shared = 0;
   static char line[1 << 17];
   static char phex[1 << 16], shex[1 << 16];
   static UChar pat[1 << 15], sub[1 << 15];
@@ -69,6 +72,7 @@ main(void)
 
   onig_initialize(encs, 2);
   Region = onig_region_new();
+  if (argc > 1) shared = onig_new_match_param();
 
   while (fgets(line, sizeof(line), stdin) != 0) {
     char enc[8];
@@ -100,7 +104,7 @@ main(void)
     memcpy(str, sub, slen);
     len = (int )slen;
 
-    mp = onig_new_match_param();
+    mp = shared != 0 ? shared : onig_new_match_param();
     onig_set_retry_limit_in_match_of_match_param(mp, retm);
     onig_set_retry_limit_in_search_of_match_param(mp, rets);
     onig_set_match_stack_limit_size_of_match_param(mp, stack);
@@ -119,7 +123,7 @@ main(void)
     printf("\n");
     fflush(stdout);
 
-    onig_free_match_param(mp);
+    if (shared == 0) onig_free_match_param(mp);
     onig_free(Reg);
     free(str);
   }

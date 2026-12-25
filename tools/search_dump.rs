@@ -75,6 +75,8 @@ fn main() {
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
     let mut region = Region::new();
+    let shared = std::env::args().nth(1).is_some();
+    let mut mp = MatchParam::new();
     for line in stdin.lock().lines() {
         let line = line.unwrap();
         let f: Vec<&str> = line.split(' ').collect();
@@ -90,7 +92,9 @@ fn main() {
             writeln!(stdout, "E").unwrap();
             continue;
         };
-        let mut mp = MatchParam::new();
+        if !shared {
+            mp = MatchParam::new();
+        }
         mp.retry_limit_in_match = num(3);
         mp.retry_limit_in_search = num(4);
         mp.match_stack_limit = num(5) as u32;

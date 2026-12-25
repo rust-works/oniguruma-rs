@@ -213,13 +213,13 @@ def cases(count, seed):
             yield enc, copt, sopt, retm, rets, stack, mode, pat, s
 
 
-def run(program, lines, timeout):
+def run(program, lines, timeout, args=()):
     """One output line per input line; a crashed or hung line is reported as CRASH."""
     out = []
     while len(out) < len(lines):
         rest = lines[len(out):len(out) + 2000]
         try:
-            p = subprocess.run([program], input=''.join(rest).encode(), capture_output=True,
+            p = subprocess.run([program, *args], input=''.join(rest).encode(), capture_output=True,
                                timeout=timeout)
             stdout, status = p.stdout, p.returncode
         except subprocess.TimeoutExpired as e:
@@ -238,14 +238,22 @@ def main():
     ap.add_argument('--count', type=int, default=100000, help='patterns; 3 subjects each')
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--show', type=int, default=12)
+    ap.add_argument('--shared', action='store_true',
+                    help='one match parameter for all the cases, mostly with small stack limits')
     args = ap.parse_args()
     build('search_dump')
 
     all_cases = list(cases(args.count, args.seed))
+    extra = []
+    if args.shared:
+        extra = ['shared']
+        r = random.Random(args.seed)
+        all_cases = [c[:5] + (r.choice([0, 0, 50, 200, 320, 321, 400, 640, 1000, 2000]),) + c[6:]
+                     for c in all_cases]
     lines = ['%s %d %d %d %d %d %d %s %s\n' % (c[:7] + (c[7].hex() or '-', c[8].hex() or '-'))
              for c in all_cases]
-    c = run(os.path.join(OUT, 'search_dump'), lines, 120)
-    rs = run(os.path.join(ROOT, 'target', 'release', 'examples', 'search_dump'), lines, 300)
+    c = run(os.path.join(OUT, 'search_dump'), lines, 120, extra)
+    rs = run(os.path.join(ROOT, 'target', 'release', 'examples', 'search_dump'), lines, 300, extra)
 
     crashes, diffs, refused, searches, matches, errors = [], [], 0, 0, 0, {}
     for case, a, b in zip(all_cases, c, rs):

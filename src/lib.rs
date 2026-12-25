@@ -12,4 +12,4 @@ pub mod parse;
 pub mod syntax;
 pub mod types;
 
-pub use api::{Error, Regex, Scratch, Span};
+pub use api::{Error, Regex, Scratch, Span, ONIGURUMA_VERSION};

@@ -12,6 +12,9 @@ use crate::exec::{onig_name_to_backref_number, onig_search_with_param, MatchPara
 use crate::syntax::ONIG_SYNTAX_PERL_NG;
 use crate::types::*;
 
+/// The version of the C library this is a port of, as `onig_version` reports it.
+pub const ONIGURUMA_VERSION: &str = "6.9.8";
+
 /// The span of a group as byte offsets into the subject; `None` for one that took no part.
 pub type Span = Option<(usize, usize)>;
 
