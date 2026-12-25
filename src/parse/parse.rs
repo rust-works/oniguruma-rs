@@ -489,9 +489,6 @@ impl Parser<'_> {
                         name_end: tok.call.name_end,
                         entry_count: 1,
                     }));
-                    if tok.call.by_number {
-                        self.env.tree[np].status |= ND_ST_BY_NUMBER;
-                    }
                     self.env.num_call += 1;
                     if tok.call.by_number && gnum == 0 {
                         self.env.flags |= PE_FLAG_HAS_CALL_ZERO;
