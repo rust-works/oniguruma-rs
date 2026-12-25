@@ -80,6 +80,16 @@ pub enum Op {
     CClass {
         bs: BitSet,
     },
+    /// A `Push` whose next operation takes one character and whose next but one jumps back
+    /// to it: the greedy loop of `x*`, which `Regex::specialize` makes so that the matcher
+    /// goes round without dispatching. The two operations stay where they are.
+    PushLoop {
+        addr: i32,
+    },
+    /// The same with a `Pop` before the jump, the loop of `x*+`.
+    PushPopLoop {
+        addr: i32,
+    },
     CClassNot {
         bs: BitSet,
     },

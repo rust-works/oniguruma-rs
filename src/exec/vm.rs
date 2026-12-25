@@ -650,14 +650,14 @@ fn run(
                     ret!(best_len);
                 }
 
-                Op::Str1 { c } => {
-                    if s >= right_range || byte(str, s) != *c {
-                        break 'fail;
+                Op::Str1 { c } => match step_byte(str, s, right_range, *c) {
+                    Some(next) => {
+                        s = next;
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
                     }
-                    s += 1;
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
+                    None => break 'fail,
+                },
 
                 Op::Str2 { c, d, .. } => {
                     if s + 2 > right_range || byte(str, s) != *c || byte(str, s + 1) != *d {
@@ -687,17 +687,14 @@ fn run(
                     continue 'vm;
                 }
 
-                Op::CClass { bs } => {
-                    if s >= right_range {
-                        break 'fail;
+                Op::CClass { bs } => match step_cclass(enc, str, s, right_range, bs) {
+                    Some(next) => {
+                        s = next;
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
                     }
-                    if !bitset_at(bs, u32::from(byte(str, s))) || enc.is_mbc_head(str, s) {
-                        break 'fail;
-                    }
-                    s += 1;
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
+                    None => break 'fail,
+                },
 
                 Op::CClassMb { mb } => {
                     if s >= right_range || !enc.is_mbc_head(str, s) {
@@ -716,38 +713,23 @@ fn run(
                     continue 'vm;
                 }
 
-                Op::CClassMix { bs, mb } => {
-                    if s >= right_range {
-                        break 'fail;
+                Op::CClassMix { bs, mb } => match step_mix(enc, str, s, right_range, bs, mb) {
+                    Some(next) => {
+                        s = next;
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
                     }
-                    if enc.is_mbc_head(str, s) {
-                        let len = enc.mbc_enc_len(str, s);
-                        if s + len > right_range {
-                            break 'fail;
-                        }
-                        let ss = s;
-                        s += len;
-                        if !onig_is_in_code_range(mb, enc.mbc_to_code(str, ss, s)) {
-                            break 'fail;
-                        }
-                    } else {
-                        if !bitset_at(bs, u32::from(byte(str, s))) {
-                            break 'fail;
-                        }
-                        s += 1;
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
+                    None => break 'fail,
+                },
 
-                Op::CClassNot { bs } => {
-                    if s >= right_range || bitset_at(bs, u32::from(byte(str, s))) {
-                        break 'fail;
+                Op::CClassNot { bs } => match step_cclass_not(enc, str, s, right_range, bs) {
+                    Some(next) => {
+                        s = next;
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
                     }
-                    s += enc.mbc_enc_len(str, s);
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
+                    None => break 'fail,
+                },
 
                 Op::CClassMbNot { mb } => {
                     if s >= right_range {
@@ -880,14 +862,14 @@ fn run(
                     continue 'vm;
                 }
 
-                Op::Word => {
-                    if s >= right_range || !enc.is_mbc_word(str, s, end) {
-                        break 'fail;
+                Op::Word => match step_word(enc, str, s, right_range) {
+                    Some(next) => {
+                        s = next;
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
                     }
-                    s += enc.mbc_enc_len(str, s);
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
+                    None => break 'fail,
+                },
 
                 Op::WordAscii => {
                     if s >= right_range || !enc.is_mbc_word_ascii(str, s, end) {
@@ -1274,6 +1256,80 @@ fn run(
                 Op::Jump { addr } => {
                     pc = rel(pc, *addr);
                     continue 'vm;
+                }
+
+                // A greedy loop: each time round, the `ALT` that `Push` would leave and the
+                // operation that follows it. It fails out of the loop as that would, with
+                // the last `ALT` for the pop to take.
+                Op::PushLoop { addr } => {
+                    let exit = rel(pc, *addr) as usize;
+                    macro_rules! go_round {
+                        ($step:expr) => {
+                            loop {
+                                push_alt!(exit, s);
+                                match $step {
+                                    Some(next) => s = next,
+                                    None => break,
+                                }
+                            }
+                        };
+                    }
+                    debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
+                    // SAFETY: `verify` checked that there is an operation after this one.
+                    match unsafe { &*pc.wrapping_add(1) } {
+                        Op::Str1 { c } => go_round!(step_byte(str, s, right_range, *c)),
+                        Op::CClass { bs } => go_round!(step_cclass(enc, str, s, right_range, bs)),
+                        Op::CClassMix { bs, mb } => {
+                            go_round!(step_mix(enc, str, s, right_range, bs, mb))
+                        }
+                        Op::Word => go_round!(step_word(enc, str, s, right_range)),
+                        Op::CClassNot { bs } => {
+                            go_round!(step_cclass_not(enc, str, s, right_range, bs))
+                        }
+                        // as a `Push`
+                        _ => {
+                            push_alt!(exit, s);
+                            pc = pc.wrapping_add(1);
+                            continue 'vm;
+                        }
+                    }
+                    break 'fail;
+                }
+
+                Op::PushPopLoop { addr } => {
+                    let exit = rel(pc, *addr) as usize;
+                    macro_rules! go_round {
+                        ($step:expr) => {
+                            loop {
+                                push_alt!(exit, s);
+                                match $step {
+                                    Some(next) => s = next,
+                                    None => break,
+                                }
+                                // the `Pop`: never the bottom entry, the one just pushed
+                                top -= 1;
+                            }
+                        };
+                    }
+                    debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
+                    // SAFETY: `verify` checked that there is an operation after this one.
+                    match unsafe { &*pc.wrapping_add(1) } {
+                        Op::Str1 { c } => go_round!(step_byte(str, s, right_range, *c)),
+                        Op::CClass { bs } => go_round!(step_cclass(enc, str, s, right_range, bs)),
+                        Op::CClassMix { bs, mb } => {
+                            go_round!(step_mix(enc, str, s, right_range, bs, mb))
+                        }
+                        Op::Word => go_round!(step_word(enc, str, s, right_range)),
+                        Op::CClassNot { bs } => {
+                            go_round!(step_cclass_not(enc, str, s, right_range, bs))
+                        }
+                        _ => {
+                            push_alt!(exit, s);
+                            pc = pc.wrapping_add(1);
+                            continue 'vm;
+                        }
+                    }
+                    break 'fail;
                 }
 
                 Op::Push { addr } => {
@@ -1664,6 +1720,62 @@ fn run(
 
 fn callouts<'a>(reg: &'a Regex, data: &'a mut [CalloutData], counter: u64) -> Callouts<'a> {
     Callouts { reg, data, counter }
+}
+
+// The operations that take one character: where they leave off, or `None` for failure.
+
+#[inline(always)]
+fn step_byte(str: &[u8], s: usize, right_range: usize, c: u8) -> Option<usize> {
+    (s < right_range && byte(str, s) == c).then(|| s + 1)
+}
+
+#[inline(always)]
+fn step_cclass(
+    enc: Encoding,
+    str: &[u8],
+    s: usize,
+    right_range: usize,
+    bs: &BitSet,
+) -> Option<usize> {
+    let ok = s < right_range && bitset_at(bs, u32::from(byte(str, s))) && !enc.is_mbc_head(str, s);
+    ok.then(|| s + 1)
+}
+
+#[inline(always)]
+fn step_cclass_not(
+    enc: Encoding,
+    str: &[u8],
+    s: usize,
+    right_range: usize,
+    bs: &BitSet,
+) -> Option<usize> {
+    let ok = s < right_range && !bitset_at(bs, u32::from(byte(str, s)));
+    ok.then(|| s + enc.mbc_enc_len(str, s))
+}
+
+#[inline]
+fn step_mix(
+    enc: Encoding,
+    str: &[u8],
+    s: usize,
+    right_range: usize,
+    bs: &BitSet,
+    mb: &[u32],
+) -> Option<usize> {
+    if s >= right_range {
+        None
+    } else if enc.is_mbc_head(str, s) {
+        let next = s + enc.mbc_enc_len(str, s);
+        (next <= right_range && onig_is_in_code_range(mb, enc.mbc_to_code(str, s, next)))
+            .then_some(next)
+    } else {
+        bitset_at(bs, u32::from(byte(str, s))).then(|| s + 1)
+    }
+}
+
+#[inline]
+fn step_word(enc: Encoding, str: &[u8], s: usize, right_range: usize) -> Option<usize> {
+    (s < right_range && enc.is_mbc_word(str, s, str.len())).then(|| s + enc.mbc_enc_len(str, s))
 }
 
 #[inline]

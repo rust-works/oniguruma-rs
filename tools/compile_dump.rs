@@ -53,6 +53,7 @@ fn op(out: &mut String, op: &Op) {
             p!("str {mb_len} {n} ");
             hex(out, s);
         }
+        Op::PushLoop { addr } | Op::PushPopLoop { addr } => p!("push {addr}"),
         Op::Str1 { c } => {
             p!("str 1 1 ");
             hex(out, &[*c]);

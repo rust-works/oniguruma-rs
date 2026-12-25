@@ -233,6 +233,16 @@ impl Regex {
     /// Puts the operations that the matcher has a shorter way with in place of the general
     /// ones. It changes no jump and no behaviour.
     fn specialize(&mut self) {
+        let takes_one = |op: &Op| {
+            matches!(
+                op,
+                Op::Str1 { .. }
+                    | Op::CClass { .. }
+                    | Op::CClassNot { .. }
+                    | Op::CClassMix { .. }
+                    | Op::Word
+            )
+        };
         for op in &mut self.ops {
             if let Op::Str { mb_len, ref s, .. } = *op {
                 match **s {
@@ -247,6 +257,21 @@ impl Regex {
                     }
                     _ => {}
                 }
+            }
+        }
+        for i in 0..self.ops.len() {
+            let Op::Push { addr } = self.ops[i] else {
+                continue;
+            };
+            if !self.ops.get(i + 1).is_some_and(takes_one) {
+                continue;
+            }
+            match self.ops.get(i + 2..) {
+                Some([Op::Jump { addr: -2 }, ..]) => self.ops[i] = Op::PushLoop { addr },
+                Some([Op::Pop, Op::Jump { addr: -3 }, ..]) => {
+                    self.ops[i] = Op::PushPopLoop { addr };
+                }
+                _ => {}
             }
         }
     }
@@ -264,6 +289,8 @@ impl Regex {
             && matches!(self.ops.last(), Some(Op::End))
             && self.repeat_range.iter().all(|r| r.pcode < len)
             && self.ops.iter().enumerate().all(|(i, op)| match *op {
+                // and the operation that the loop reads is there
+                Op::PushLoop { addr } | Op::PushPopLoop { addr } => inside(i, addr) && i + 1 < len,
                 Op::Jump { addr }
                 | Op::Push { addr }
                 | Op::PushSuper { addr }
