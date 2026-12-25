@@ -1,0 +1,12 @@
+[package]
+name = "oniguruma-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89.0"
+description = "A pure Rust port of Oniguruma, matching the commit jq 1.7.1 bundles"
+license = "BSD-2-Clause"
+repository = "https://github.com/rust-works/oniguruma-rs"
+publish = false
+include = ["/src/**/*", "/Cargo.toml", "/LICENSE", "/README.md"]
+
+[dependencies]
