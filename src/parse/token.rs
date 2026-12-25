@@ -3,6 +3,9 @@
 //! `PFETCH(c)` is [`Parser::fetch`] with the previous position saved in `prev`; `PUNFETCH` is
 //! `p = prev`; `PINC` is [`Parser::inc`].
 
+// The nesting is C's.
+#![allow(clippy::collapsible_if, clippy::collapsible_match)]
+
 use alloc::vec::Vec;
 
 use super::Parser;

@@ -10,3 +10,8 @@ publish = false
 include = ["/src/**/*", "/Cargo.toml", "/LICENSE", "/README.md"]
 
 [dependencies]
+
+# The port's side of tools/parse_diff.py.
+[[example]]
+name = "parse_dump"
+path = "tools/parse_dump.rs"
