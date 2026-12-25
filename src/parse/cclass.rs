@@ -130,10 +130,10 @@ fn not_code_range_buf(bbuf: &CodeRanges, pbuf: &mut CodeRanges) -> Result<(), i3
     Ok(())
 }
 
-fn or_code_range_buf(
-    mut bbuf1: &CodeRanges,
+fn or_code_range_buf<'a>(
+    mut bbuf1: &'a CodeRanges,
     mut not1: bool,
-    mut bbuf2: &CodeRanges,
+    mut bbuf2: &'a CodeRanges,
     mut not2: bool,
     pbuf: &mut CodeRanges,
 ) -> Result<(), i32> {
@@ -224,10 +224,10 @@ fn ranges_of(bbuf: &[OnigCodePoint]) -> &[OnigCodePoint] {
     &bbuf[1..1 + bbuf[0] as usize * 2]
 }
 
-fn and_code_range_buf(
-    mut bbuf1: &CodeRanges,
+fn and_code_range_buf<'a>(
+    mut bbuf1: &'a CodeRanges,
     mut not1: bool,
-    mut bbuf2: &CodeRanges,
+    mut bbuf2: &'a CodeRanges,
     mut not2: bool,
     pbuf: &mut CodeRanges,
 ) -> Result<(), i32> {

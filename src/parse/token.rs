@@ -643,7 +643,7 @@ impl Parser<'_> {
     ) -> Result<(usize, i32, Option<i32>, RefNum), i32> {
         let end = self.s.len();
         let mut p = *src;
-        let mut c = 0;
+        let mut c;
         let mut back_num = 0;
         let mut level = None;
         let mut num_type = RefNum::IsNotNum;
@@ -815,13 +815,12 @@ impl Parser<'_> {
         }
 
         if r == 0 {
+            // C also records errors here and never reads them: `c != end_code` sets its own,
+            // and a number without digits fails the `back_num` checks below.
             while !self.pend(p) {
                 name_end = p;
                 c = self.fetch(&mut p);
                 if c == end_code || c == u(b')') {
-                    if num_type != RefNum::IsNotNum && digit_count == 0 {
-                        r = ONIGERR_INVALID_GROUP_NAME;
-                    }
                     break;
                 }
 
@@ -829,15 +828,8 @@ impl Parser<'_> {
                     if self.is_code_digit_ascii(c) {
                         digit_count += 1;
                     } else {
-                        r = if !self.is_code_word(c) {
-                            ONIGERR_INVALID_CHAR_IN_GROUP_NAME
-                        } else {
-                            ONIGERR_INVALID_GROUP_NAME
-                        };
                         num_type = RefNum::IsNotNum;
                     }
-                } else if !self.is_code_word(c) {
-                    r = ONIGERR_INVALID_CHAR_IN_GROUP_NAME;
                 }
             }
 
@@ -1135,7 +1127,6 @@ impl Parser<'_> {
             return Ok(tok.typ);
         }
 
-        let mut prev = p;
         let mut c = self.fetch(&mut p);
         tok.typ = TokenSyms::Char;
         tok.base_num = 0;
@@ -1152,7 +1143,7 @@ impl Parser<'_> {
                     return Err(ONIGERR_END_PATTERN_AT_ESCAPE);
                 }
 
-                prev = p;
+                let prev = p;
                 c = self.fetch(&mut p);
                 tok.escaped = true;
                 tok.code = c;
