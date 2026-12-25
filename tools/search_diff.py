@@ -139,7 +139,7 @@ AIMED = [p.encode() for p in (
     r'(?:a(*MAX[u]{3,<}))*\w(*MAX{u})', r'(?:ab)*(*ERROR{-3})', r'a(*MISMATCH)|b', r'(?:(*ERROR{-1})a|b)',
 )]
 AIMED_SUBJECTS = ['', 'a', 'b', 'ab', 'aab', 'aabb', 'abab', 'abba', 'aaabbbccc', '((a)a)', '(()(a))',
-                  'xaxbyy', 'aaaa', 'xyxy', 'abcabcabc', 'ababc\n', 'zabc\n', 'abc\nabc', 'aaaxbbbbx',
+                  'xaxbyy', 'aaaa', 'aaabc', 'bbc', 'abbbc', 'aaxy', 'ccd', 'ab\\nabc', '(xax)', 'ssSſ', 'sssß', 'xyxy', 'abcabcabc', 'ababc\n', 'zabc\n', 'abc\nabc', 'aaaxbbbbx',
                   'abccba', 'level', 'xxxabcd@abc', 'ss ß st ﬆ', 'xxあいい', 'ééé', 'aaaaaaaaaaaaaaaaaaaaaaaab',
                   'cccczzzz', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbabc']
 
