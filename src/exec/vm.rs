@@ -2,7 +2,7 @@
 
 use super::callout::{CalloutData, Callouts, ONIG_CALLOUT_FAIL, ONIG_CALLOUT_SUCCESS};
 use super::stack::*;
-use super::{MatchParam, Region};
+use super::Region;
 use crate::compile::{CheckPositionType, Op, Regex, StackPopLevel, TextSegmentBoundaryType};
 use crate::enc::{
     onigenc_egcb_is_break_position, onigenc_get_prev_char_head, onigenc_step_back,
@@ -29,7 +29,12 @@ pub(super) struct MatchArg<'a> {
     pub(super) region: Option<&'a mut Region>,
     /// The search start position, for `\G`.
     pub(super) start: usize,
-    pub(super) mp: &'a mut MatchParam,
+    pub(super) stack: &'a mut Stack,
+    pub(super) callout_data: &'a mut [CalloutData],
+    pub(super) match_at_call_counter: u64,
+    pub(super) match_stack_limit: u32,
+    pub(super) retry_limit_in_match: u64,
+    pub(super) retry_limit_in_search: u64,
     pub(super) retry_limit_in_search_counter: u64,
     /// For `ONIG_OPTION_FIND_LONGEST`.
     pub(super) best_len: isize,
@@ -370,12 +375,11 @@ impl Stack {
 /// `match_at`: tries the pattern at `sstart`. Returns the length matched, `ONIG_MISMATCH` or an
 /// error code.
 pub(super) fn match_at(msa: &mut MatchArg<'_>, in_right_range: usize, sstart: usize) -> isize {
-    msa.mp.match_at_call_counter += 1;
+    msa.match_at_call_counter += 1;
 
-    let mut retry_limit_in_match = msa.mp.retry_limit_in_match;
-    if msa.mp.retry_limit_in_search != 0 {
+    let mut retry_limit_in_match = msa.retry_limit_in_match;
+    if msa.retry_limit_in_search != 0 {
         let rem = msa
-            .mp
             .retry_limit_in_search
             .wrapping_sub(msa.retry_limit_in_search_counter);
         if rem < retry_limit_in_match {
@@ -383,32 +387,30 @@ pub(super) fn match_at(msa: &mut MatchArg<'_>, in_right_range: usize, sstart: us
         }
     }
 
-    if let Err(e) = msa.mp.stack.match_start(ptr_num(msa.reg)) {
+    if let Err(e) = msa.stack.match_start(ptr_num(msa.reg)) {
         return e as isize;
     }
     let num_mem = msa.reg.num_mem as usize;
-    msa.mem_start[1..=num_mem].fill(INVALID);
-    msa.mem_end[1..=num_mem].fill(INVALID);
+    if num_mem != 0 {
+        msa.mem_start[1..=num_mem].fill(INVALID);
+        msa.mem_end[1..=num_mem].fill(INVALID);
+    }
 
-    // The stack is taken out of `mp` for the attempt, so that its fields can live in registers.
-    let mut stack = core::mem::take(&mut msa.mp.stack);
     let mut retry_in_match_counter = 0u64;
     let r = run(
         msa,
-        &mut stack,
         in_right_range,
         sstart,
         retry_limit_in_match,
         &mut retry_in_match_counter,
     );
     // An overflowing `stack_double` has saved the stack already, at the same size.
-    if msa.mp.retry_limit_in_search != 0 {
+    if msa.retry_limit_in_search != 0 {
         msa.retry_limit_in_search_counter = msa
             .retry_limit_in_search_counter
             .wrapping_add(retry_in_match_counter);
     }
-    stack.match_end();
-    msa.mp.stack = stack;
+    msa.stack.match_end();
     r
 }
 
@@ -417,7 +419,6 @@ pub(super) fn match_at(msa: &mut MatchArg<'_>, in_right_range: usize, sstart: us
 #[allow(clippy::too_many_lines)]
 fn run(
     msa: &mut MatchArg<'_>,
-    stk: &mut Stack,
     in_right_range: usize,
     sstart: usize,
     retry_limit_in_match: u64,
@@ -430,7 +431,8 @@ fn run(
     let ops: &[Op] = &reg.ops;
     let options = msa.options;
     let pop_level = reg.stack_pop_level;
-    let match_stack_limit = msa.mp.match_stack_limit;
+    let match_stack_limit = msa.match_stack_limit;
+    let stk: &mut Stack = msa.stack;
     let has = |o: OnigOptionType| options & o != 0;
 
     let mut best_len: isize = ONIG_MISMATCH as isize;
@@ -1473,7 +1475,7 @@ fn run(
                     let e = &reg.callouts[*num as usize - 1];
                     let in_ = e.in_;
                     if in_ & ONIG_CALLOUT_IN_PROGRESS != 0 {
-                        let r = callouts(reg, msa.mp).call(*id, *num, false);
+                        let r = callouts(reg, msa.callout_data, msa.match_at_call_counter).call(*id, *num, false);
                         match r {
                             ONIG_CALLOUT_FAIL => break 'fail,
                             ONIG_CALLOUT_SUCCESS => {}
@@ -1526,7 +1528,7 @@ fn run(
                         STK_CALL_FRAME => nest = nest.wrapping_sub(1),
                         STK_CALLOUT => {
                             let (id, num) = (e.zid as i32, e.a as i32);
-                            let r = callouts(reg, msa.mp).call(id, num, true);
+                            let r = callouts(reg, msa.callout_data, msa.match_at_call_counter).call(id, num, true);
                             if r != ONIG_CALLOUT_FAIL && r != ONIG_CALLOUT_SUCCESS {
                                 ret!(if r > 0 { ONIGERR_INVALID_ARGUMENT } else { r });
                             }
@@ -1542,7 +1544,7 @@ fn run(
         popped_zid = e.zid;
         retries += 1;
         if retries > retry_limit_in_match {
-            ret!(if retries > msa.mp.retry_limit_in_match {
+            ret!(if retries > msa.retry_limit_in_match {
                 ONIGERR_RETRY_LIMIT_IN_MATCH_OVER
             } else {
                 ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER
@@ -1559,13 +1561,8 @@ fn run(
     ret!(best_len)
 }
 
-fn callouts<'a>(reg: &'a Regex, mp: &'a mut MatchParam) -> Callouts<'a> {
-    let data: &'a mut [CalloutData] = &mut mp.callout_data;
-    Callouts {
-        reg,
-        data,
-        counter: mp.match_at_call_counter,
-    }
+fn callouts<'a>(reg: &'a Regex, data: &'a mut [CalloutData], counter: u64) -> Callouts<'a> {
+    Callouts { reg, data, counter }
 }
 
 #[inline]

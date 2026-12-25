@@ -66,7 +66,6 @@ pub struct MatchParam {
     /// Backtracks in one search; 0 is unlimited.
     pub retry_limit_in_search: u64,
     pub(crate) callout_data: Vec<CalloutData>,
-    pub(crate) match_at_call_counter: u64,
     pub(crate) stack: Stack,
 }
 
@@ -77,7 +76,6 @@ impl Default for MatchParam {
             retry_limit_in_match: DEFAULT_RETRY_LIMIT_IN_MATCH,
             retry_limit_in_search: DEFAULT_RETRY_LIMIT_IN_SEARCH,
             callout_data: Vec::new(),
-            match_at_call_counter: 0,
             stack: Stack::default(),
         }
     }
@@ -90,7 +88,6 @@ impl MatchParam {
 
     /// `adjust_match_param`: the callout data starts each search empty.
     pub(crate) fn adjust(&mut self, reg: &Regex) {
-        self.match_at_call_counter = 0;
         self.callout_data.clear();
         self.callout_data
             .resize(reg.callouts.len(), CalloutData::default());

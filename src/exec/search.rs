@@ -365,7 +365,12 @@ pub fn onig_search_with_param(
         options: option | reg.options,
         region,
         start,
-        mp,
+        stack: &mut mp.stack,
+        callout_data: &mut mp.callout_data,
+        match_at_call_counter: 0,
+        match_stack_limit: mp.match_stack_limit,
+        retry_limit_in_match: mp.retry_limit_in_match,
+        retry_limit_in_search: mp.retry_limit_in_search,
         retry_limit_in_search_counter: 0,
         best_len: ONIG_MISMATCH as isize,
         best_s: 0,
@@ -381,18 +386,18 @@ pub fn onig_search_with_param(
             }
             msa.str = &[];
             msa.start = 0;
-            msa.mp.stack.search_start(ptr_num(reg));
+            msa.stack.search_start(ptr_num(reg));
             let r = match_at(&mut msa, 0, 0);
             finish(&mut msa, r, 0)
         }
         Anchored::Range(start, range) => {
-            msa.mp.stack.search_start(ptr_num(reg));
+            msa.stack.search_start(ptr_num(reg));
             let (r, s) = search_loop(&mut msa, start, range, data_range);
             finish(&mut msa, r, s)
         }
     };
 
-    msa.mp.stack.search_end(ptr_num(reg));
+    msa.stack.search_end(ptr_num(reg));
     match found {
         Ok(Some(s)) => Ok(Some(s)),
         other => {
