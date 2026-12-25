@@ -460,8 +460,8 @@ fn run(
                 b: $b,
                 c: $c,
             };
-            if stk.top >= stk.cap {
-                if let Err(err) = stk.double(match_stack_limit) {
+            if stk.top >= stk.lim {
+                if let Err(err) = stk.grow(match_stack_limit) {
                     ret!(err);
                 }
             }

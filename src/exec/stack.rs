@@ -57,12 +57,17 @@ pub(crate) struct Entry {
 /// heap stack is doubled, so what it allows depends on what the stack did before.
 ///
 /// Entries above `top` keep what they held, as in C.
+///
+/// `buf` is only reserved to the size C would allocate and is filled as the stack gets there,
+/// so that, as with C's `realloc`, pages that are never reached are never written.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Stack {
     pub(super) buf: Vec<Entry>,
     pub(super) top: usize,
     /// `stk_end - stk_base`.
-    pub(super) cap: usize,
+    cap: usize,
+    /// `min(cap, buf.len())`: below it a push needs nothing but the write.
+    pub(super) lim: usize,
     /// The stack is still the `alloca` one, which is doubled without looking at the limit.
     is_alloca: bool,
     /// `msa->stack_p` and `stack_n`: a stack this search has saved.
@@ -73,6 +78,9 @@ pub(crate) struct Stack {
 
 /// `ALLOCA_PTR_NUM_LIMIT`.
 const ALLOCA_PTR_NUM_LIMIT: usize = 50;
+
+/// How many entries of the buffer are filled at a time.
+const FILL_STEP: usize = 1024;
 
 impl Stack {
     /// `MATCH_ARG_INIT`.
@@ -108,6 +116,7 @@ impl Stack {
                 self.cap = INIT_MATCH_STACK_SIZE;
             }
         }
+        self.lim = self.cap.min(self.buf.len());
         self.reserve(self.cap)
     }
 
@@ -117,20 +126,36 @@ impl Stack {
     }
 
     fn reserve(&mut self, n: usize) -> Result<(), i32> {
-        if n > self.buf.len() {
+        if n > self.buf.capacity() {
             self.buf
-                .try_reserve(n - self.buf.len())
+                .try_reserve_exact(n - self.buf.len())
                 .map_err(|_| ONIGERR_MEMORY)?;
+        }
+        Ok(())
+    }
+
+    /// Makes `buf[top]` writable: doubles the stack if it is full, as C does, and fills more of
+    /// the buffer.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn grow(&mut self, limit: u32) -> Result<(), i32> {
+        if self.top >= self.cap {
+            self.double(limit)?;
+        }
+        if self.top >= self.buf.len() {
+            // Where the limit left `cap` below `top`, C lets this one push through.
+            let end = self.cap.max(self.top + 1);
+            let n = end.min(self.top + FILL_STEP);
+            self.reserve(n)?;
             self.buf.resize(n, Entry::default());
         }
+        self.lim = self.cap.min(self.buf.len());
         Ok(())
     }
 
     /// `stack_double`. Where the limit cuts the new size below what is in use, C has still
     /// allocated the doubled one and lets the one push that asked through.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn double(&mut self, limit: u32) -> Result<(), i32> {
+    fn double(&mut self, limit: u32) -> Result<(), i32> {
         // C counts in `unsigned int`; a stack of 2^31 entries is out of memory first.
         let mut n = self.cap.checked_mul(2).ok_or(ONIGERR_MEMORY)?;
         if n > u32::MAX as usize {
