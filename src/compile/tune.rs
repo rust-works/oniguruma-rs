@@ -826,6 +826,7 @@ impl Compiler<'_> {
     }
 
     /// `tune_look_behind`.
+    #[inline(never)]
     fn tune_look_behind(&mut self, node: NodeId, state: i32) -> Result<(), i32> {
         let anchor_type = self.env.tree[node].anchor().anchor_type;
         let not = anchor_type == ANCR_LOOK_BEHIND_NOT;
@@ -905,6 +906,7 @@ impl Compiler<'_> {
     }
 
     /// `tune_next`.
+    #[inline(never)]
     fn tune_next(&mut self, mut node: NodeId, next_node: NodeId) -> Result<(), i32> {
         let mut called = false;
         loop {
@@ -1035,6 +1037,7 @@ impl Compiler<'_> {
 
     /// `unravel_case_fold_string`: rewrites a `(?i)` string as strings, classes and
     /// alternatives.
+    #[inline(never)]
     fn unravel_case_fold_string(&mut self, node: NodeId, state: i32) -> Result<(), i32> {
         if self.env.tree[node].str_().flag & ND_STRING_CASE_EXPANDED != 0 {
             return Ok(());
@@ -1186,6 +1189,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn tune_quant_after(&mut self, node: NodeId, body: NodeId) {
         let q = self.env.tree[node].quant();
         let (lower, upper, greedy, emptiness) = (q.lower, q.upper, q.greedy, q.emptiness);
@@ -1222,6 +1226,9 @@ impl Compiler<'_> {
         }
     }
 
+    /// What it calls that does not recurse is kept out of its frame: it recurses once per tree
+    /// level, five of them per level of `(?~`.
+    ///
     /// `tune_tree`: checks for empty loops, expands ignore-case strings, sets the memory status
     /// flags and `head_exact`, rejects invalid look-behinds and expands repeated strings.
     pub(super) fn tune_tree(&mut self, node: NodeId, state: i32) -> Result<(), i32> {
