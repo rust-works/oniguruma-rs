@@ -1,8 +1,6 @@
 //! `onig_search_with_param`: where a match can start, found with the optimization info, and
 //! `match_at` at each such place.
 
-use alloc::vec::Vec;
-
 use super::vm::{match_at, ptr_num, MatchArg};
 use super::{MatchParam, Region};
 use crate::compile::{OptimizeType, Regex};
@@ -312,9 +310,6 @@ fn backward_search(
     Some(r)
 }
 
-/// The capture positions kept on the native stack for patterns with few groups.
-const SMALL_MEM: usize = 16;
-
 /// `onig_search_with_param`: searches `str` for a match starting at `start` or after it, up to
 /// `range`; or before it, if `range` is not above `start`. Returns where the match starts,
 /// `ONIG_MISMATCH` as `None`, or an error code.
@@ -348,16 +343,12 @@ pub fn onig_search_with_param(
 
     let data_range = if range > start { range } else { str.len() };
 
+    // `match_at` initializes these; they only have to be long enough.
     let n = reg.num_mem as usize + 1;
-    let mut small = [0usize; SMALL_MEM * 2];
-    let mut big = Vec::new();
-    let mems: &mut [usize] = if n <= SMALL_MEM {
-        &mut small
-    } else {
-        big.resize(n * 2, 0);
-        &mut big
-    };
-    let (mem_start, mem_end) = mems.split_at_mut(mems.len() / 2);
+    if mp.mem.len() < n * 2 {
+        mp.mem.resize(n * 2, 0);
+    }
+    let (mem_start, mem_end) = mp.mem[..n * 2].split_at_mut(n);
 
     let mut msa = MatchArg {
         reg,

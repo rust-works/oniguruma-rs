@@ -42,17 +42,21 @@ impl Region {
     }
 
     /// `onig_region_resize_clear`.
+    #[inline]
     pub(crate) fn resize_clear(&mut self, n: usize) {
-        self.beg.clear();
-        self.end.clear();
-        self.beg.resize(n, ONIG_REGION_NOTPOS as isize);
-        self.end.resize(n, ONIG_REGION_NOTPOS as isize);
+        if self.beg.len() != n {
+            self.beg.resize(n, 0);
+            self.end.resize(n, 0);
+        }
+        self.clear();
     }
 
     /// `onig_region_clear`.
+    #[inline]
     pub(crate) fn clear(&mut self) {
-        self.beg.fill(ONIG_REGION_NOTPOS as isize);
-        self.end.fill(ONIG_REGION_NOTPOS as isize);
+        for x in self.beg.iter_mut().chain(&mut self.end) {
+            *x = ONIG_REGION_NOTPOS as isize;
+        }
     }
 }
 
@@ -67,6 +71,8 @@ pub struct MatchParam {
     pub retry_limit_in_search: u64,
     pub(crate) callout_data: Vec<CalloutData>,
     pub(crate) stack: Stack,
+    /// `mem_start_stk` and `mem_end_stk`.
+    pub(crate) mem: Vec<usize>,
 }
 
 impl Default for MatchParam {
@@ -77,6 +83,7 @@ impl Default for MatchParam {
             retry_limit_in_search: DEFAULT_RETRY_LIMIT_IN_SEARCH,
             callout_data: Vec::new(),
             stack: Stack::default(),
+            mem: Vec::new(),
         }
     }
 }
@@ -88,9 +95,11 @@ impl MatchParam {
 
     /// `adjust_match_param`: the callout data starts each search empty.
     pub(crate) fn adjust(&mut self, reg: &Regex) {
-        self.callout_data.clear();
-        self.callout_data
-            .resize(reg.callouts.len(), CalloutData::default());
+        if !self.callout_data.is_empty() || !reg.callouts.is_empty() {
+            self.callout_data.clear();
+            self.callout_data
+                .resize(reg.callouts.len(), CalloutData::default());
+        }
     }
 }
 
