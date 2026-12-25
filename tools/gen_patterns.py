@@ -144,6 +144,74 @@ QUANTS = ['', '', '', '*', '+', '?', '*?', '+?', '??', '*+', '++', '?+', '{2}', 
           '{,2}', '{0}', '{1}', '{1,1}', '{3,2}', '{2}?', '{2,3}+', '{1000}']
 
 
+# Aimed at the compiler: what the tree passes, the optimizer and the byte code branch on.
+COMPILE = [p.encode() for p in (
+    r'(?<=a{0}b{0})', r'(?<=(?:a{0})(?:b{0}))', r'x(?<!a{0}b{0})', r'(?<=a{2,3})', r'(?<=a|bc)',
+    r'(?<!a|bc)', r'(?<=ab|cd)', r'(?<=(a)\1)', r'(a)(?<=\1)', r'(?<n>a)(?<=\k<n>)',
+    r'(?<n>ab)(?<=\g<n>)', r'(?<n>a|\g<n>b)(?<=\g<n>)', r'(?<=(?<n>a))\g<n>', r'(?<=\Ka)',
+    r'(?<=(?~|a|b))', r'(?<=(?(?=a)b|c))', r'(?i)(?<=ss)', r'(?i)(?<=\xc3\x9f)', r'(?i)(?<=abk)',
+    r'(?i)(?<=\1)(a)', r'(?<=a*)', r'(?<=[a\x{3042}]\d\w.)', r'(?<!(?i)a(?-i)b)',
+    r'a*b', r'a*a', r'\w*\W', r'\W*\w', r'[a-c]*d', r'[a-c]*[d-f]', r'[^a]*a', r'a*[^a]',
+    r'\w*[ .,]', r'[ .]*\w', r'[\w]*\W', r'a*(b)', r'a*(?:(?=b))', r'a*?b', r'.*b', r'(?m).*?b',
+    r'(?m)a.*b', r'.*a', r'(?m).*a', r'(?:.*)\1(a)', r'(.*)\1', r'(?m)(.*)x\1', r'.{2,}x', r'.{11,}x',
+    r'(?:abcdefghijk)*x', r'(?:abcdefghijk)+x', r'(?:abcdefghijk)+?x', r'(?:abcdefghijk|l){2,}',
+    r'(?:ab){0,}', r'(?:ab|c){2,5}', r'(?:ab|c){2,5}?', r'(?:abcdefgh){3,4}', r'a{101}', r'ab{50}c',
+    r'(?:abc){34}', r'(?:abc){33}', r'abcdefghijklmnopqrstuvwxyz0123456789', r'abcdefghijklmnopqrstuvw\x{3042}xyz',
+    r'(?:abcdefghij){3}', r'(?:abcdefghij){2,}', r'abc|abd', r'abc|abc', r'xabc|yabc', r'a\x{3042}|a\x{3043}',
+    r'\x{3042}+x', r'[ab]cd', r'[^ab]cd', r'\dabc', r'.abc', r'a.bcd', r'.{0,3}abc', r'.{3}abc', r'\w+@\w+',
+    r'abc$', r'abc\z', r'abc\Z', r'a.*c$', r'[ab]c\Z', r'^abc', r'\Aabc', r'\Gabc', r'(?=abc)\w+',
+    r'(?=[ab])\w', r'(?!abc)\w', r'(?=.*a)b', r'(?<=a)bc', r'(?m)^abc$', r'(?:^|x)abc', r'(?=a)|b',
+    r'()abc', r'(abc)+def', r'(?:abc)*def', r'(?(1)a|b)(c)', r'(a)(?(1)bc|bd)', r'(a)(?(1)bc)',
+    r'(?(?=ab)abc|abd)', r'(?:a|b)(?:c|d)ef', r'(?>abc)def', r'(?i)abc', r'(?i)123', r'(?i)a1234567',
+    r'(?i)\xc3\x9fabc', r'(?i)st', r'(?i)\xef\xac\x80x', r'(?i)k\xe2\x84\xaa',
+    r'(a*)*\1', r'(a*|b)*\1', r'(?:()|())*\1\2', r'(?:(a)|())*?\2', r'((a)*)*\2', r'(a|()){2,}\2',
+    r'(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\k<10>\1', r'(?<n>a)(?<n>b)\k<n>+', r'(?i)(?<n>a)(?<n>b)\k<n>',
+    r'(?<n>a)(?<n>b)(?(<n>)x|y)', r'(?<n>a\k<n+0>?)', r'(?<n>a\k<n-1>?|b)', r'(?i)(?<n>a\k<n+1>)?',
+    r'(?<n>a|\((?<m>\g<n>)*\))', r'(?<n>|a\g<n>b)', r'(?<n>a\g<m>?)(?<m>b\g<n>?)', r'(?<n>\g<m>)(?<m>a)',
+    r'(?<n>a){0}\g<n>', r'(?<n>a){0}', r'(?<n>(?<m>a){0}){0}\g<m>', r'((|a\g<1>)(.){0}){0}\g<3>',
+    r'(?<n>a){3}\g<n>', r'(?<n>a)*\g<n>*', r'(?<n>a)?(?:\g<n>){2,3}', r'(?<n>\d+)(?:,\g<n>)*', r'(?<n>x\g<n>{0}y)',
+    r'(?<n>a)(?:\g<n>){0}', r'(?<n>.)(?=\g<n>)\g<n>', r'(?<n>a|b\g<n>c){2}', r'(?:\g<n>|x(?<n>y))*',
+    r'(?<n>(?:\g<m>)*)(?<m>a)', r'(?<n>(?:a|\g<n>x)*)', r'(?<n>a?)(?:\g<n>)*', r'(?<n>(a)?\2?)\g<n>',
+    r'\g<0>?a', r'a\g<0>?', r'(?<n>a)\g<0>?', r'(a\g<0>?)', r'(?<n>x)(y)\g<0>?', r'(?<n>a\g<n>)',
+    r'(?<n>\g<n>a|b)', r'(?<n>a|\g<m>)(?<m>\g<n>)', r'(?<n>(?(1)\g<n>|a))', r'(?<n>(?=\g<n>)a|b)',
+    r'(?@a)(?@b)\1', r'(?@<n>a)+', r'(?~|abc|\w*)', r'(?~abc)d', r'x(?~|y)z', r'(?~|a)bcd(?<=cd)',
+    r'(?~|a|(?<=bc)d)', r'(*FAIL)abc', r'abc(*FAIL)|x', r'(?{a})abc', r'(*MAX{3})*abc', r'ab(?{x}[t]X)cd\1(e)',
+    r'\Kabc', r'a\Kbc', r'\Xabc', r'\y\X\y', r'(?y{w})\y\w+\y', r'\R+x', r'\N*x', r'\O*x', r'\h+\H',
+)]
+
+# Nestings at and around the parse depth limit the consumer sets.
+DEEP = [(o * n) + b + (c * n) for n in (100, 510, 511, 512) for o, b, c in (
+    (b'(', b'a', b')'), (b'(?:a', b'x', b'b)*'), (b'(?=', b'a', b')'), (b'(?<=a', b'b', b')'),
+    (b'(?~', b'a', b')'), (b'(?i:a', b'b', b')'), (b'(?>x', b'a', b'y)'), (b'(?<n>', b'a', b')'))]
+DEEP += [b'(a)' + b'(?(1)b' * n + b'c' + b'|d)' * n for n in (100, 511)]
+DEEP += [b'a' + q * n for q in (b'*', b'{2,3}', b'*+') for n in (100, 1021, 1022, 1023)]
+DEEP += [b'[a' * n + b']' * n for n in (100, 1023, 1024, 1025)]
+
+
+def random_refs(r):
+    'Groups that call and refer to each other, with the names all defined.'
+    names = ['n', 'm', 'o'][:r.randint(1, 3)]
+
+    def seq(depth):
+        out = ''
+        for _ in range(r.randint(0, 3)):
+            x = r.random()
+            if x < 0.25:
+                term = r.choice(['\\g<%s>', '\\k<%s>', '\\k<%s+1>', '(?(<%s>)a|b)']) % r.choice(names)
+            elif x < 0.45 and depth < 3:
+                term = r.choice(['(?:', '(?=', '(?!', '(?<=', '(?<!', '(?>', '(?i:']) + alt(depth + 1) + ')'
+            else:
+                term = r.choice(['a', 'b', 'ab', 'abcdefghijkl', '.', '\\w', '\\d', '[ab]', '[^a]', '^', '$', 'é', '\\b'])
+            out += term + r.choice(QUANTS)
+        return out
+
+    def alt(depth):
+        return '|'.join(seq(depth) for _ in range(r.choice([1, 1, 2, 3])))
+
+    groups = ''.join('(?<%s>%s)%s' % (n, alt(1), r.choice(QUANTS)) for n in names)
+    return seq(0) + groups + seq(0)
+
+
 def random_cc(r, depth):
     body = ''
     for _ in range(r.randint(1, 5)):
@@ -236,13 +304,22 @@ def cases(count, seed=1):
               b'[' * 5000, b'a' + b'*' * 5000):
         yield 'utf8', 0, 0, p
         yield 'utf8', 0, 1024, p
-    pool = [p for p in hand() if p] + [p for p in EDGES if len(p) < 200]
+    for p in COMPILE:
+        for enc in ('utf8', 'ascii'):
+            for o in (0, IGNORECASE, MULTILINE, FIND_LONGEST, CAPTURE_GROUP):
+                yield enc, o, 0, p
+    for p in DEEP:
+        for o in (0, IGNORECASE):
+            yield 'utf8', o, 1024, p
+    pool = [p for p in hand() + COMPILE if p] + [p for p in EDGES if len(p) < 200]
     for i in range(count):
         enc = 'ascii' if r.random() < 0.1 else 'utf8'
         depth = r.choice([2, 3, 5, 8]) if r.random() < 0.03 else 0
-        if i % 3 == 0:
+        if i % 4 == 0:
             p = mutate(r, pool)
-        elif i % 3 == 1:
+        elif i % 4 == 3:
+            p = random_refs(r).encode()
+        elif i % 4 == 1:
             p = random_tree(r, 0).encode()
             # Damage some of the well-formed ones.
             if r.random() < 0.15 and p:
