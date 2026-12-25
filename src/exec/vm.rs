@@ -5,8 +5,8 @@ use super::stack::*;
 use super::Region;
 use crate::compile::{CheckPositionType, Op, Regex, StackPopLevel, TextSegmentBoundaryType};
 use crate::enc::{
-    onigenc_egcb_is_break_position, onigenc_get_prev_char_head, onigenc_step_back,
-    onigenc_wb_is_break_position, onig_is_in_code_range, Encoding, ONIGENC_MBC_CASE_FOLD_MAXLEN,
+    onig_is_in_code_range, onigenc_egcb_is_break_position, onigenc_get_prev_char_head,
+    onigenc_step_back, onigenc_wb_is_break_position, Encoding, ONIGENC_MBC_CASE_FOLD_MAXLEN,
 };
 use crate::parse::{
     SAVE_KEEP, SAVE_RIGHT_RANGE, SAVE_S, UPDATE_VAR_KEEP_FROM_STACK_LAST,
@@ -1117,8 +1117,8 @@ fn run(
                     continue 'vm;
                 }
 
-                op @ (Op::BackrefWithLevel { ns, level }
-                | Op::BackrefWithLevelIc { ns, level }) => {
+                op
+                @ (Op::BackrefWithLevel { ns, level } | Op::BackrefWithLevelIc { ns, level }) => {
                     let ic = matches!(op, Op::BackrefWithLevelIc { .. });
                     if !stk.backref_match_at_nested_level(reg, str, ic, *level, ns, &mut s) {
                         break 'fail;
@@ -1475,15 +1475,12 @@ fn run(
                     let e = &reg.callouts[*num as usize - 1];
                     let in_ = e.in_;
                     if in_ & ONIG_CALLOUT_IN_PROGRESS != 0 {
-                        let r = callouts(reg, msa.callout_data, msa.match_at_call_counter).call(*id, *num, false);
+                        let r = callouts(reg, msa.callout_data, msa.match_at_call_counter)
+                            .call(*id, *num, false);
                         match r {
                             ONIG_CALLOUT_FAIL => break 'fail,
                             ONIG_CALLOUT_SUCCESS => {}
-                            _ => ret!(if r > 0 {
-                                ONIGERR_INVALID_ARGUMENT
-                            } else {
-                                r
-                            }),
+                            _ => ret!(if r > 0 { ONIGERR_INVALID_ARGUMENT } else { r }),
                         }
                     }
                     if in_ & ONIG_CALLOUT_IN_RETRACTION != 0 {
@@ -1528,7 +1525,8 @@ fn run(
                         STK_CALL_FRAME => nest = nest.wrapping_sub(1),
                         STK_CALLOUT => {
                             let (id, num) = (e.zid as i32, e.a as i32);
-                            let r = callouts(reg, msa.callout_data, msa.match_at_call_counter).call(id, num, true);
+                            let r = callouts(reg, msa.callout_data, msa.match_at_call_counter)
+                                .call(id, num, true);
                             if r != ONIG_CALLOUT_FAIL && r != ONIG_CALLOUT_SUCCESS {
                                 ret!(if r > 0 { ONIGERR_INVALID_ARGUMENT } else { r });
                             }

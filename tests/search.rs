@@ -34,15 +34,15 @@ fn group_names_map_to_their_numbers() {
     let re = compile("(?<x>a)|(?<y>b)(?<x>c)");
     let mut names: Vec<_> = re.names().collect();
     names.sort();
-    assert_eq!(
-        names,
-        [(&b"x"[..], &[1, 3][..]), (&b"y"[..], &[2][..])]
-    );
+    assert_eq!(names, [(&b"x"[..], &[1, 3][..]), (&b"y"[..], &[2][..])]);
     let mut scratch = Scratch::new();
     assert!(re.search_in(&mut scratch, b"a", 0).unwrap());
     assert_eq!(re.name_to_backref_number(b"x", Some(&scratch)).unwrap(), 1);
     assert_eq!(re.name_to_backref_number(b"x", None).unwrap(), 3);
-    assert_eq!(re.name_to_backref_number(b"z", None).unwrap_err().code, -217);
+    assert_eq!(
+        re.name_to_backref_number(b"z", None).unwrap_err().code,
+        -217
+    );
 }
 
 #[test]
@@ -62,16 +62,26 @@ fn limits_stop_a_search() {
     let subject = [b'a'; 40];
     let mut scratch = Scratch::new();
     let e = re.search_in(&mut scratch, &subject, 0).unwrap_err();
-    assert_eq!((e.code, e.to_string()), (-17, "retry-limit-in-match over".into()));
+    assert_eq!(
+        (e.code, e.to_string()),
+        (-17, "retry-limit-in-match over".into())
+    );
     scratch.set_retry_limit_in_match(u64::MAX);
     scratch.set_retry_limit_in_search(1000);
-    assert_eq!(re.search_in(&mut scratch, &subject, 0).unwrap_err().code, -18);
+    assert_eq!(
+        re.search_in(&mut scratch, &subject, 0).unwrap_err().code,
+        -18
+    );
 
     let re = compile("(?:a|b)*c");
     let mut scratch = Scratch::new();
     scratch.set_match_stack_limit(100);
-    let e = re.search_in(&mut scratch, &[b'a'; 1000], 0).unwrap_err();
-    assert_eq!((e.code, e.to_string()), (-15, "match-stack limit over".into()));
+    let subject = [&[b'a'; 1000][..], b"c"].concat();
+    let e = re.search_in(&mut scratch, &subject, 0).unwrap_err();
+    assert_eq!(
+        (e.code, e.to_string()),
+        (-15, "match-stack limit over".into())
+    );
 }
 
 /// The matcher's stack is on the heap: no subject overflows the native one.
@@ -82,7 +92,13 @@ fn a_long_backtracking_match_fits_a_small_thread() {
         .spawn(|| {
             let subject = vec![b'a'; 1 << 20];
             let mut scratch = Scratch::new();
-            for p in ["(?:a|b)*", "(a)*", "(?:(a)|b)*?$", "(?<n>a\\g<n>?)", "(?>a*)*+"] {
+            for p in [
+                "(?:a|b)*",
+                "(a)*",
+                "(?:(a)|b)*?$",
+                "(?<n>a\\g<n>?)",
+                "(?>a*)*+",
+            ] {
                 compile(p).search_in(&mut scratch, &subject, 0).unwrap();
             }
         })

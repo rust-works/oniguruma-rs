@@ -177,12 +177,7 @@ struct LowHigh {
     high: usize,
 }
 
-fn forward_search(
-    reg: &Regex,
-    str: &[u8],
-    start: usize,
-    range: usize,
-) -> Option<LowHigh> {
+fn forward_search(reg: &Regex, str: &[u8], start: usize, range: usize) -> Option<LowHigh> {
     let enc = reg.enc;
     let end = str.len();
     let dist_min = reg.dist_min as usize;
@@ -286,11 +281,9 @@ fn backward_search(
                     }
                 }
             }
-            ANCR_END_LINE => {
-                if p != end && !enc.is_mbc_newline(str, p, end) {
-                    p = onigenc_get_prev_char_head(enc, str, adjrange, p)?;
-                    continue;
-                }
+            ANCR_END_LINE if p != end && !enc.is_mbc_newline(str, p, end) => {
+                p = onigenc_get_prev_char_head(enc, str, adjrange, p)?;
+                continue;
             }
             _ => {}
         }
@@ -642,8 +635,8 @@ fn search_loop(
                     } else {
                         prev(end)
                     };
-                    let Some(LowHigh { low, high }) = sch_start
-                        .and_then(|p| backward_search(reg, str, p, min_range, adjrange))
+                    let Some(LowHigh { low, high }) =
+                        sch_start.and_then(|p| backward_search(reg, str, p, min_range, adjrange))
                     else {
                         return MISMATCH;
                     };

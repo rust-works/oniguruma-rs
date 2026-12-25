@@ -56,5 +56,8 @@ fn main() {
             break;
         }
     }
-    println!("{:.1} {n}", t0.elapsed().as_secs_f64() * 1e9 / passes as f64);
+    println!(
+        "{:.1} {n}",
+        t0.elapsed().as_secs_f64() * 1e9 / passes as f64
+    );
 }

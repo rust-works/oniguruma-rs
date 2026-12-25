@@ -83,7 +83,7 @@ WORK = [
     ('short-strings', r'\d+', CG, 'short', 'l'),
     ('short-anchored', r'^[a-z]+-[0-9]+', CG, 'short', 'l'),
     ('backtrack-nested', r'(a+)+b', CG, 'as', 'l'),
-    ('backtrack-alt', r'(\d|\d\d)*x', CG, 'digits', 'l'),
+    ('backtrack-alt', r'^(\d|\d\d)*$', CG, 'digits', 'l'),
     ('backref', r'(\w)\1', CG, 'text', 'w'),
     ('lookaround', r'(?<= )\w+(?= )', CG, 'text', 'w'),
     ('word-boundary', r'\bthe\b', CG, 'text', 'w'),
