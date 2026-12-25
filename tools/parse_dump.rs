@@ -196,8 +196,12 @@ fn callouts(out: &mut String, reg: &ParseReg, env: &ParseEnv) {
 }
 
 fn run(out: &mut String, enc: Encoding, options: u32, depth: u32, pattern: &[u8]) {
-    let mut reg = match onig_reg_init(options, ONIGENC_CASE_FOLD_DEFAULT, enc, &ONIG_SYNTAX_PERL_NG)
-    {
+    let mut reg = match onig_reg_init(
+        options,
+        ONIGENC_CASE_FOLD_DEFAULT,
+        enc,
+        &ONIG_SYNTAX_PERL_NG,
+    ) {
         Ok(reg) => reg,
         Err(r) => return writeln!(out, "R {r}").unwrap(),
     };
