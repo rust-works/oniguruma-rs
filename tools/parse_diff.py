@@ -22,8 +22,11 @@ def build():
     subprocess.run(['gcc', '-std=gnu17', '-O1', '-g', '-Wall', '-Itools/c', '-Ireference/src',
                     'tools/c/parse_dump.c', os.path.join(OUT, 'libonig.a'), '-o',
                     os.path.join(OUT, 'parse_dump')], cwd=ROOT, check=True)
+    # Overflow is a bug in the port even where the answer happens to agree.
+    env = dict(os.environ, CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS='true',
+               CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS='true')
     subprocess.run(['cargo', 'build', '-q', '--release', '--example', 'parse_dump'], cwd=ROOT,
-                   check=True)
+                   check=True, env=env)
 
 
 def run(program, lines):

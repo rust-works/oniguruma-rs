@@ -166,6 +166,27 @@ def random_soup(r):
     return out
 
 
+def mutate(r, pool):
+    """A hand-written pattern with a few bytes deleted, doubled or spliced in."""
+    p = r.choice(pool)
+    for _ in range(r.randint(1, 3)):
+        i = r.randrange(len(p) + 1)
+        j = min(len(p), i + r.randint(1, 4))
+        x = r.random()
+        if x < 0.25:
+            p = p[:i] + p[j:]
+        elif x < 0.4:
+            p = p[:j] + p[i:]
+        elif x < 0.55:
+            p = p[:i]
+        elif x < 0.8:
+            p = p[:i] + r.choice(FRAGMENTS).encode() + p[i:]
+        else:
+            q = r.choice(pool)
+            p = p[:i] + q[r.randrange(len(q) + 1):]
+    return p[:4000]
+
+
 def random_options(r):
     x = r.random()
     if x < 0.55:
@@ -191,10 +212,13 @@ def cases(count, seed=1):
               b'[' * 5000, b'a' + b'*' * 5000):
         yield 'utf8', 0, 0, p
         yield 'utf8', 0, 1024, p
+    pool = [p for p in hand() if p]
     for i in range(count):
         enc = 'ascii' if r.random() < 0.1 else 'utf8'
         depth = r.choice([2, 3, 5, 8]) if r.random() < 0.03 else 0
-        if i % 2:
+        if i % 3 == 0:
+            p = mutate(r, pool)
+        elif i % 3 == 1:
             p = random_tree(r, 0).encode()
             # Damage some of the well-formed ones.
             if r.random() < 0.15 and p:
