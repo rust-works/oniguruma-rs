@@ -97,6 +97,7 @@ pub(super) struct PToken {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // C's names
 pub(super) enum RefNum {
     IsNotNum,
     IsAbsNum,
@@ -127,9 +128,9 @@ enum IntervalKind {
 
 fn get_name_end_code_point(start: OnigCodePoint) -> OnigCodePoint {
     match start {
-        0x3c => 0x3e,  // < >
-        0x27 => 0x27,  // ' '
-        0x28 => 0x29,  // ( )
+        0x3c => 0x3e, // < >
+        0x27 => 0x27, // ' '
+        0x28 => 0x29, // ( )
         _ => 0,
     }
 }
@@ -1004,12 +1005,7 @@ impl Parser<'_> {
     }
 
     /// `\o{..}`, with `p` after the `o`.
-    fn escape_o(
-        &self,
-        tok: &mut PToken,
-        p: &mut usize,
-        cc_state: Option<bool>,
-    ) -> Result<(), i32> {
+    fn escape_o(&self, tok: &mut PToken, p: &mut usize, cc_state: Option<bool>) -> Result<(), i32> {
         if self.pend(*p) {
             return Ok(());
         }
@@ -1027,12 +1023,7 @@ impl Parser<'_> {
     }
 
     /// `\x{..}` or `\xHH`, with `p` after the `x`.
-    fn escape_x(
-        &self,
-        tok: &mut PToken,
-        p: &mut usize,
-        cc_state: Option<bool>,
-    ) -> Result<(), i32> {
+    fn escape_x(&self, tok: &mut PToken, p: &mut usize, cc_state: Option<bool>) -> Result<(), i32> {
         if self.pend(*p) {
             return Ok(());
         }
@@ -1249,8 +1240,7 @@ impl Parser<'_> {
         tok.repeat.greedy = true;
         if !self.pend(*p)
             && self.peek_is(*p, b'+')
-            && ((syn.is_op2(ONIG_SYN_OP2_PLUS_POSSESSIVE_REPEAT)
-                && tok.typ != TokenSyms::Interval)
+            && ((syn.is_op2(ONIG_SYN_OP2_PLUS_POSSESSIVE_REPEAT) && tok.typ != TokenSyms::Interval)
                 || (syn.is_op2(ONIG_SYN_OP2_PLUS_POSSESSIVE_INTERVAL)
                     && tok.typ == TokenSyms::Interval))
             && !tok.repeat.possessive

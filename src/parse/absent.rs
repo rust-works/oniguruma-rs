@@ -9,8 +9,7 @@ impl Parser<'_> {
     pub(super) fn make_text_segment(&mut self) -> NodeId {
         let options = self.env.options;
         let tree = &mut self.env.tree;
-        let boundary =
-            tree.node_new_anchor_with_options(ANCR_NO_TEXT_SEGMENT_BOUNDARY, options);
+        let boundary = tree.node_new_anchor_with_options(ANCR_NO_TEXT_SEGMENT_BOUNDARY, options);
         let any = tree.node_new_true_anychar();
         let body = tree.make_list(&[boundary, any]);
         let repeat = tree.node_new_quantifier(0, INFINITE_REPEAT, true);
@@ -132,8 +131,7 @@ impl Parser<'_> {
     ) -> NodeId {
         let save = self.env.node_new_save_gimmick(SAVE_RIGHT_RANGE);
         let id1 = self.gimmick_id(save);
-        let engine =
-            self.make_absent_engine(id1, absent, body, lower, upper, possessive, false);
+        let engine = self.make_absent_engine(id1, absent, body, lower, upper, possessive, false);
         let update = self.update_var(UPDATE_VAR_RIGHT_RANGE_FROM_STACK, id1);
         self.env.tree.make_list(&[save, engine, update])
     }
@@ -158,8 +156,7 @@ impl Parser<'_> {
                     );
                 }
                 Some(expr) => {
-                    if let Some((quant, body, possessive)) = self.is_simple_one_char_repeat(expr)
-                    {
+                    if let Some((quant, body, possessive)) = self.is_simple_one_char_repeat(expr) {
                         let q = self.env.tree[quant].quant();
                         let (lower, upper) = (q.lower, q.upper);
                         self.env.tree[quant].set_body(None);
@@ -176,15 +173,8 @@ impl Parser<'_> {
         let save_s = self.env.node_new_save_gimmick(SAVE_S);
         let id2 = self.gimmick_id(save_s);
         let any = self.env.tree.node_new_true_anychar();
-        let engine = self.make_absent_engine(
-            id1,
-            absent,
-            any,
-            0,
-            INFINITE_REPEAT,
-            true,
-            is_range_cutter,
-        );
+        let engine =
+            self.make_absent_engine(id1, absent, any, 0, INFINITE_REPEAT, true, is_range_cutter);
         let update_s = self.update_var(UPDATE_VAR_S_FROM_STACK, id2);
 
         let mut ns = alloc::vec![save_right, save_s, engine, update_s];

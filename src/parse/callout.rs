@@ -23,7 +23,10 @@ pub enum CalloutValue {
     /// zero here.
     Str(Vec<u8>),
     /// A tag, as a range of the pattern, until the parse ends.
-    TagName { start: usize, end: usize },
+    TagName {
+        start: usize,
+        end: usize,
+    },
     /// The callout number of a tag.
     Tag(i32),
 }

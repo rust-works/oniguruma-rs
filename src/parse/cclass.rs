@@ -191,7 +191,7 @@ fn and_code_range1(
     mut to1: OnigCodePoint,
     data: &[OnigCodePoint],
 ) -> Result<(), i32> {
-    for r in data.chunks_exact(2) {
+    for r in data.as_chunks::<2>().0 {
         let (from2, to2) = (r[0], r[1]);
         if from2 < from1 {
             if to2 < from1 {
@@ -258,9 +258,9 @@ fn and_code_range_buf<'a>(
 
     if !not2 && !not1 {
         // 1 AND 2
-        for r1 in data1.chunks_exact(2) {
+        for r1 in data1.as_chunks::<2>().0 {
             let (from1, to1) = (r1[0], r1[1]);
-            for r2 in data2.chunks_exact(2) {
+            for r2 in data2.as_chunks::<2>().0 {
                 let (from2, to2) = (r2[0], r2[1]);
                 if from2 > to1 {
                     break;
@@ -273,18 +273,14 @@ fn and_code_range_buf<'a>(
         }
     } else if !not1 {
         // 1 AND (not 2)
-        for r1 in data1.chunks_exact(2) {
+        for r1 in data1.as_chunks::<2>().0 {
             and_code_range1(pbuf, r1[0], r1[1], data2)?;
         }
     }
     Ok(())
 }
 
-pub(super) fn and_cclass(
-    dest: &mut CClassNode,
-    cc: &CClassNode,
-    enc: Encoding,
-) -> Result<(), i32> {
+pub(super) fn and_cclass(dest: &mut CClassNode, cc: &CClassNode, enc: Encoding) -> Result<(), i32> {
     let not1 = dest.flags & FLAG_NCCLASS_NOT != 0;
     let not2 = cc.is_not();
     let mut bsr1 = dest.bs;
@@ -515,7 +511,10 @@ impl ParseEnv {
         to: OnigCodePoint,
     ) -> Result<(), i32> {
         if from > to {
-            if self.syntax.is_behavior(crate::syntax::ONIG_SYN_ALLOW_EMPTY_RANGE_IN_CC) {
+            if self
+                .syntax
+                .is_behavior(crate::syntax::ONIG_SYN_ALLOW_EMPTY_RANGE_IN_CC)
+            {
                 return Ok(());
             }
             return Err(ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS);

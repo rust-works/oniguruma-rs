@@ -465,10 +465,7 @@ impl Parser<'_> {
 
                 TokenSyms::AnycharAnytime => {
                     let any = self.env.tree.node_new_anychar(options);
-                    let qn = self
-                        .env
-                        .tree
-                        .node_new_quantifier(0, INFINITE_REPEAT, false);
+                    let qn = self.env.tree.node_new_quantifier(0, INFINITE_REPEAT, false);
                     self.env.tree[qn].set_body(Some(any));
                     np = qn;
                 }
@@ -611,10 +608,7 @@ impl Parser<'_> {
         src: &mut usize,
     ) -> Result<(NodeId, TokenSyms), i32> {
         let s = self.s.get(tok.backp..*src).unwrap_or_default();
-        let node = self
-            .env
-            .tree
-            .node_new_str_with_options(s, self.env.options);
+        let node = self.env.tree.node_new_str_with_options(s, self.env.options);
         loop {
             let r = self.fetch_token(tok, src)?;
             if r != TokenSyms::String {

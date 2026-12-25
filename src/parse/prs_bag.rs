@@ -159,7 +159,7 @@ impl Parser<'_> {
                         None => {
                             let node = self.env.tree.node_new_memory(false);
                             let num = self.env.scan_env_add_mem_entry()?;
-                            if num >= MEM_STATUS_BITS_NUM as i32 {
+                            if num >= MEM_STATUS_BITS_NUM {
                                 return Err(ONIGERR_GROUP_NUMBER_OVER_FOR_CAPTURE_HISTORY);
                             }
                             self.set_regnum(node, num);
@@ -262,7 +262,7 @@ impl Parser<'_> {
         let (name_end, _, _) = self.fetch_name(c, p, false)?;
 
         let num = self.env.scan_env_add_mem_entry()?;
-        if list_capture && num >= MEM_STATUS_BITS_NUM as i32 {
+        if list_capture && num >= MEM_STATUS_BITS_NUM {
             return Err(ONIGERR_GROUP_NUMBER_OVER_FOR_CAPTURE_HISTORY);
         }
 
@@ -333,10 +333,7 @@ impl Parser<'_> {
     /// The groups `name_to_group_numbers` or a number refers to must be closed with
     /// `ONIG_SYN_STRICT_CHECK_BACKREF`.
     fn check_strict_backrefs(&self, backs: &[i32]) -> Result<(), i32> {
-        if self
-            .env
-            .syntax
-            .is_behavior(ONIG_SYN_STRICT_CHECK_BACKREF)
+        if self.env.syntax.is_behavior(ONIG_SYN_STRICT_CHECK_BACKREF)
             && !backs.iter().all(|&b| self.is_closed_group(b))
         {
             return Err(ONIGERR_INVALID_BACKREF);
@@ -379,21 +376,17 @@ impl Parser<'_> {
                     }
                 }
                 Ok((name_end, mut back_num, level, num_type)) => {
-                    let backs;
-                    let by_name;
-                    if num_type != RefNum::IsNotNum {
+                    let (backs, by_name) = if num_type != RefNum::IsNotNum {
                         if num_type == RefNum::IsRelNum {
                             back_num = self.backref_rel_to_abs(back_num);
                         }
                         if back_num <= 0 {
                             return Err(ONIGERR_INVALID_BACKREF);
                         }
-                        backs = alloc::vec![back_num];
-                        by_name = false;
+                        (alloc::vec![back_num], false)
                     } else {
-                        backs = self.name_to_group_numbers(prev, name_end)?;
-                        by_name = true;
-                    }
+                        (self.name_to_group_numbers(prev, name_end)?, true)
+                    };
                     self.check_strict_backrefs(&backs)?;
                     let node = self.env.node_new_backref_checker(
                         &backs,
@@ -402,9 +395,7 @@ impl Parser<'_> {
                         level.unwrap_or(0),
                     );
 
-                    if is_enclosed
-                        && (self.pend(*p) || self.fetch(p) != u(b')'))
-                    {
+                    if is_enclosed && (self.pend(*p) || self.fetch(p) != u(b')')) {
                         return Err(ONIGERR_END_PATTERN_IN_GROUP);
                     }
                     condition = Some((node, true));
@@ -509,9 +500,7 @@ impl Parser<'_> {
                 b'm' => {
                     if syn.is_op2(ONIG_SYN_OP2_OPTION_PERL) {
                         option_negate(&mut option, ONIG_OPTION_SINGLELINE, !neg);
-                    } else if syn
-                        .is_op2(ONIG_SYN_OP2_OPTION_ONIGURUMA | ONIG_SYN_OP2_OPTION_RUBY)
-                    {
+                    } else if syn.is_op2(ONIG_SYN_OP2_OPTION_ONIGURUMA | ONIG_SYN_OP2_OPTION_RUBY) {
                         option_negate(&mut option, ONIG_OPTION_MULTILINE, neg);
                     } else {
                         return Err(undefined);

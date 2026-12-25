@@ -450,12 +450,7 @@ impl Parser<'_> {
         {
             let is_empty = cc.mbuf.is_none() && cc.bs.iter().all(|&w| w == 0);
             let newline = u32::from(crate::enc::NEWLINE_CODE);
-            if !is_empty
-                && self
-                    .env
-                    .enc
-                    .is_code_ctype(newline, ONIGENC_CTYPE_NEWLINE)
-            {
+            if !is_empty && self.env.enc.is_code_ctype(newline, ONIGENC_CTYPE_NEWLINE) {
                 if self.env.enc.code_to_mbclen(newline) == 1 {
                     bitset_set_bit(&mut cc.bs, newline);
                 } else {
