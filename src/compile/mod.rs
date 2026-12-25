@@ -280,6 +280,7 @@ impl Compiler<'_> {
 
         self.set_optimize_info_from_tree(root)?;
 
+        self.re.ops.reserve(16);
         self.compile_tree(root)?;
         if self.env.keep_num > 0 {
             self.add_op(Op::UpdateVar {

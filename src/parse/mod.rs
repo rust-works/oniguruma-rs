@@ -163,7 +163,10 @@ impl ParseEnv {
                 parse_depth_limit
             },
             flags: 0,
-            tree: Tree::default(),
+            // Room for a small pattern, so that the nodes are not moved as they are added.
+            tree: Tree {
+                nodes: Vec::with_capacity(24),
+            },
         }
     }
 
