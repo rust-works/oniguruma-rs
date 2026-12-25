@@ -256,12 +256,12 @@ fn run(out: &mut String, enc: Encoding, options: u32, depth: u32, pattern: &[u8]
     }
 
     out.push_str(" ranges:");
-    for r in re.repeat_range() {
+    for r in &re.repeat_range {
         write!(out, " {},{},{}", r.lower, r.upper, r.pcode).unwrap();
     }
 
     out.push_str(" ops:");
-    for o in re.ops() {
+    for o in &re.ops {
         out.push_str(" (");
         op(out, o);
         out.push(')');

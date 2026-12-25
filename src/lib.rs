@@ -1,7 +1,6 @@
 //! A pure Rust port of Oniguruma, at the commit jq 1.7.1 bundles. See `PORTING.md`.
 #![no_std]
-// The exceptions are few and allowed one by one; see PORTING.md.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 extern crate alloc;
 
 mod api;

@@ -14,7 +14,7 @@ Translate; do not redesign. Keep quirks and upstream bugs, and keep function nam
 
 ## Code
 
-- `no_std` with `alloc`. No dependencies. `#![deny(unsafe_code)]`: each exception is a small block with a `SAFETY` comment and a `debug_assert!` of what it assumes, resting on what code outside the crate cannot change, and is there only for a measured cost.
+- `no_std` with `alloc`. No dependencies. `#![forbid(unsafe_code)]`.
 - Rust 1.89.
 - Positions are byte offsets (`usize`), never pointers. Subjects and patterns are `&[u8]`.
 - No global mutable state: what C keeps in globals becomes a parameter or a field.
