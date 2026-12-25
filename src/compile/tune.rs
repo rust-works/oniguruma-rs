@@ -957,7 +957,7 @@ impl Compiler<'_> {
 
     fn new_cclass_with_codes(&mut self, codes: &[OnigCodePoint]) -> Result<NodeId, i32> {
         let enc = self.reg.enc;
-        self.env.tree.onig_new_cclass_with_code_list(enc, codes)
+        Ok(self.env.tree.onig_new_cclass_with_code_list(enc, codes))
     }
 
     /// `unravel_cf_string_add`: appends to the last string made, or starts a new one.

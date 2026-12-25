@@ -15,6 +15,7 @@ use crate::types::*;
 
 const OPT_EXACT_MAXLEN: usize = 24;
 const MAX_ND_OPT_INFO_REF_COUNT: i32 = 5;
+const ANCR_ANYCHAR_INF_MASK: u32 = ANCR_ANYCHAR_INF | ANCR_ANYCHAR_INF_ML;
 
 /// `MinMaxLen`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
