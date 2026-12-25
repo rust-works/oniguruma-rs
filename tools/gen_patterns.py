@@ -89,6 +89,26 @@ def nesting(s):
     return depth
 
 
+# Patterns for branches that neither the hand table nor the generator reached.
+EDGES = [rb'\g<+2147483647>', rb'()\g<+2147483646>', rb'\g<-2147483647>', rb'\k<-2147483647>',
+         rb'\x{100000000}', rb'\o{77777777777}', rb'\o{100000000}', rb'\x{000000061}', rb'\x{61 -}',
+         rb'[\x{61-}]', rb'\x{61-', rb'[\x{61 - 62}]', rb'\x{61 ', rb'\o{141 ', rb'a{', rb'a{1',
+         rb'a{1,', rb'a{,', rb'a{,}', rb'a{,2', rb'a{x', rb'a{1,2x}', rb'a{100001}', rb'a{1,100001}',
+         rb'a{3,2}', rb'a{3,2}+', rb'\400', rb'\777', rb'[\400]', rb'\000', rb'\c', rb'\c?',
+         rb'\c\\', rb'\C-a', rb'\M-a', rb'[\x{110000}-\x{110001}]', rb'[a-\x{7fffffff}]',
+         rb'[\xff-\x{100}]', rb'[\x{100}-\xff]', rb'(?i)[\x80-\x{10ffff}]', rb'(?i)[^\x80-\x{10ffff}]',
+         rb'[^\x00-\x{10ffff}]', rb'(?i)[\x00-\x{ffffffff}]', rb'(?{})', rb'(?{a}[', rb'(?{a}[t',
+         rb'(?{a}', rb'(*MAX', rb'(*MAX{', rb'(*MAX{}', rb'(*MAX{1}', rb'(*MAX{,})', rb'(*FAIL[a]',
+         rb'(*ERROR{})', rb'(*ERROR{' + b'1' * 200 + rb'})', rb'(*CMP{' + b'a' * 200 + rb',==,1})',
+         rb'(*CMP{a,' + b'=' * 200 + rb',1})', rb'(*COUNT[t]{X})(*CMP{t,<,5})', rb'(*CMP{t,<,5})',
+         rb'(*MAX{t})', rb'(?(a', rb"(?'", rb"(?'n'a)", rb'(?', rb'(?i', rb'(?i-', rb'(?y{g})']
+# Many names, so that the name table is rehashed and C's iteration order changes.
+EDGES += [b''.join(b'(?<n%d>a)' % i for i in range(n)) for n in (11, 12, 60, 200, 700)]
+EDGES += [b''.join(b'(?<%s>a)' % bytes([97 + i % 26, 97 + i // 26 % 26]) * (1 + i % 3)
+                   for i in range(300))]
+EDGES += [b'(a)' * n + rb'\k<1>' for n in (31, 32, 33, 1000)]
+EDGES += [b'(' * 1 + b'(?@a)' * 40, b'(?<n>a)' * 1200 + rb'\k<n>']
+
 FRAGMENTS = [
     'a', 'b', 'c', 's', 'S', 'k', 'x', 'é', 'ß', 'ﬀ', 'あ', 'İ', ' ', '\n', '#', '.', '^', '$', '|',
     '(', ')', '[', ']', '{', '}', '*', '+', '?', '-', '&', ',', ':', '=', '!', '<', '>', "'", '~',
@@ -205,6 +225,10 @@ def cases(count, seed=1):
             for o in (0, IGNORECASE, EXTEND, MULTILINE | SINGLELINE, CAPTURE_GROUP,
                       DONT_CAPTURE_GROUP):
                 yield enc, o, 0, p
+    for p in EDGES:
+        for enc in ('utf8', 'ascii'):
+            for o in (0, IGNORECASE, CAPTURE_GROUP):
+                yield enc, o, 0, p
     for p in hand():
         for depth in (1, 2, 3, 4, 6):
             yield 'utf8', 0, depth, p
@@ -212,7 +236,7 @@ def cases(count, seed=1):
               b'[' * 5000, b'a' + b'*' * 5000):
         yield 'utf8', 0, 0, p
         yield 'utf8', 0, 1024, p
-    pool = [p for p in hand() if p]
+    pool = [p for p in hand() if p] + [p for p in EDGES if len(p) < 200]
     for i in range(count):
         enc = 'ascii' if r.random() < 0.1 else 'utf8'
         depth = r.choice([2, 3, 5, 8]) if r.random() < 0.03 else 0
