@@ -193,6 +193,9 @@ def cases(count, seed):
         if r.random() < 0.1:
             copt &= ~CAPTURE_GROUP
         if r.random() < 0.08:
+            # IS_ASCII options: ignore case, word, digit, space, posix
+            copt |= 1 << r.choice([15, 16, 16, 17, 18, 19])
+        if r.random() < 0.08:
             sopt = r.choice([NOTBOL, NOTEOL, VALIDITY, NOT_BEGIN_STRING, NOT_END_STRING,
                              NOT_BEGIN_POSITION, WHOLE_STRING])
         mode = r.choice([0] * 14 + [1, 2, 3])
