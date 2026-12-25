@@ -248,7 +248,7 @@ fn run(out: &mut String, enc: Encoding, options: u32, depth: u32, pattern: &[u8]
 
     out.push_str(" callouts:");
     for (i, e) in re.callouts.iter().enumerate() {
-        write!(out, " {}/{}/{}", e.of, e.type_, e.name_id).unwrap();
+        write!(out, " {}/{}/{}", e.of, e.callout_type, e.name_id).unwrap();
         if let Some((tag, _)) = re.callout_tags.iter().find(|t| t.1 == i as i32 + 1) {
             out.push('/');
             hex(out, tag);
