@@ -230,8 +230,8 @@ impl Regex {
         &self.repeat_range
     }
 
-    /// Puts the operations that the matcher has a shorter way with in place of the general
-    /// ones. It changes no jump and no behaviour.
+    /// Turns the `Push` of each simple greedy loop into the operation that goes round it
+    /// without dispatching. It changes no jump and no behaviour.
     fn specialize(&mut self) {
         let takes_one = |op: &Op| {
             matches!(
@@ -243,22 +243,6 @@ impl Regex {
                     | Op::Word
             )
         };
-        for op in &mut self.ops {
-            if let Op::Str { mb_len, ref s, .. } = *op {
-                match **s {
-                    [c] => *op = Op::Str1 { c },
-                    // two bytes are one or two characters
-                    [c, d] => {
-                        *op = Op::Str2 {
-                            c,
-                            d,
-                            mb_len: mb_len as u8,
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
         for i in 0..self.ops.len() {
             let Op::Push { addr } = self.ops[i] else {
                 continue;

@@ -85,22 +85,30 @@ enum Plan {
     Range,
 }
 
+/// The operation for `n` characters of `mb_len` bytes each at the start of `s`.
+fn add_string(ops: &mut Vec<Op>, s: &[u8], mb_len: usize, n: usize) {
+    let byte_len = mb_len * n;
+    // what is missing of a cut off character reads as zero
+    let at = |i: usize| s.get(i).copied().unwrap_or(0);
+    ops.push(match byte_len {
+        1 => Op::Str1 { c: at(0) },
+        2 => Op::Str2 {
+            c: at(0),
+            d: at(1),
+            mb_len: mb_len as u8,
+        },
+        _ => Op::Str {
+            mb_len: mb_len as u32,
+            n: n as u32,
+            s: (0..byte_len).map(at).collect(),
+        },
+    });
+}
+
 impl Compiler<'_> {
     /// `add_op`.
     pub(super) fn add_op(&mut self, op: Op) {
         self.re.ops.push(op);
-    }
-
-    fn add_string(&mut self, s: &[u8], mb_len: usize, n: usize) {
-        let byte_len = mb_len * n;
-        let mut v = Vec::with_capacity(byte_len);
-        v.extend_from_slice(&s[..byte_len.min(s.len())]);
-        v.resize(byte_len, 0);
-        self.add_op(Op::Str {
-            mb_len: mb_len as u32,
-            n: n as u32,
-            s: v.into_boxed_slice(),
-        });
     }
 
     /// `compile_length_tree`.
@@ -390,12 +398,12 @@ impl Compiler<'_> {
         if sn.s.is_empty() {
             return;
         }
-        let s = sn.s.clone();
+        let (s, ops) = (&sn.s, &mut self.re.ops);
         if sn.flag & ND_STRING_CRUDE != 0 {
-            self.add_string(&s, 1, s.len());
+            add_string(ops, s, 1, s.len());
         } else {
-            for (start, mb_len, n) in string_runs(self.reg.enc, &s) {
-                self.add_string(&s[start..], mb_len, n);
+            for (start, mb_len, n) in string_runs(self.reg.enc, s) {
+                add_string(ops, &s[start..], mb_len, n);
             }
         }
     }

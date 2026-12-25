@@ -67,8 +67,8 @@ pub enum Op {
         n: u32,
         s: Box<[u8]>,
     },
-    /// A `Str` of one byte, and one of two, which `Regex::specialize` makes so that the
-    /// matcher need not look at the length. `mb_len` is that of the `Str`.
+    /// The `Str` of one byte, and that of two, apart so that the matcher need not look at
+    /// the length, and so that they are held in the operation. `mb_len` is as in `Str`.
     Str1 {
         c: u8,
     },
