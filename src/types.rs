@@ -13,6 +13,7 @@ pub type OnigCaseFoldType = u32;
 pub type MemStatusType = u32;
 
 pub const ONIGENC_CASE_FOLD_ASCII_ONLY: OnigCaseFoldType = 1;
+pub const ONIGENC_CASE_FOLD_TURKISH_AZERI: OnigCaseFoldType = 1 << 20;
 pub const INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR: OnigCaseFoldType = 1 << 30;
 pub const ONIGENC_CASE_FOLD_MIN: OnigCaseFoldType = INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR;
 /// `OnigDefaultCaseFoldFlag`, which nothing in scope changes.

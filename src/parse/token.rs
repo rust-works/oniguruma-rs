@@ -772,7 +772,6 @@ impl Parser<'_> {
 
         let end_code = get_name_end_code_point(start_code);
 
-        let mut digit_count = 0;
         let mut name_end = end;
         let mut pnum_head = *src;
         let mut r = 0;
@@ -792,7 +791,6 @@ impl Parser<'_> {
                 } else {
                     r = ONIGERR_INVALID_GROUP_NAME;
                 }
-                digit_count += 1;
             } else if c == u(b'-') {
                 if is_ref {
                     num_type = RefNum::IsRelNum;
@@ -824,12 +822,8 @@ impl Parser<'_> {
                     break;
                 }
 
-                if num_type != RefNum::IsNotNum {
-                    if self.is_code_digit_ascii(c) {
-                        digit_count += 1;
-                    } else {
-                        num_type = RefNum::IsNotNum;
-                    }
+                if num_type != RefNum::IsNotNum && !self.is_code_digit_ascii(c) {
+                    num_type = RefNum::IsNotNum;
                 }
             }
 
