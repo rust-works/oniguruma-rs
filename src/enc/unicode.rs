@@ -41,6 +41,16 @@ fn unfolds(folds: &[u32], n: usize, i: usize) -> &[u32] {
     &folds[i + n + 1..i + n + 1 + num]
 }
 
+/// `onigenc_unicode_fold1_key`: the `FOLDS1` entry whose folded code point is `code`.
+pub(crate) fn onigenc_unicode_fold1_key(code: OnigCodePoint) -> Option<usize> {
+    fold_key(&FOLD1_KEYS, &UNICODE_FOLDS1, &[code])
+}
+
+/// `FOLDS1_UNFOLDS`: the code points that fold to the entry at `i`.
+pub(crate) fn folds1_unfolds(i: usize) -> &'static [OnigCodePoint] {
+    unfolds(&UNICODE_FOLDS1, 1, i)
+}
+
 pub(super) fn onigenc_unicode_mbc_case_fold(
     enc: Encoding,
     flag: OnigCaseFoldType,

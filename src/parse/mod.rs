@@ -1,0 +1,304 @@
+//! The parser: `regparse.c` and `regparse.h`.
+//!
+//! The compiler calls [`onig_reg_init`] for a [`ParseReg`] (the part of `regex_t` the parser
+//! reads and writes), then [`onig_parse_tree`] with a [`ParseEnv`], which owns the [`Tree`].
+
+mod absent;
+mod build;
+mod callout;
+mod cclass;
+mod names;
+mod node;
+#[allow(clippy::module_inception)]
+mod parse;
+mod prs_bag;
+mod prs_cc;
+mod token;
+
+use alloc::vec::Vec;
+
+use crate::enc::Encoding;
+use crate::error::OnigErrorInfo;
+use crate::syntax::*;
+use crate::types::*;
+
+pub use callout::{CalloutListEntry, CalloutValue, CALLOUT_TAG_LIST_FLAG_TAG_EXIST};
+pub use cclass::{onig_is_code_in_cc, onig_is_code_in_cc_len};
+pub use names::{NameEntry, NameTable};
+pub use node::*;
+
+pub const PE_FLAG_HAS_CALL_ZERO: u32 = 1 << 0;
+pub const PE_FLAG_HAS_WHOLE_OPTIONS: u32 = 1 << 1;
+pub const PE_FLAG_HAS_ABSENT_STOPPER: u32 = 1 << 2;
+
+/// `MaxCaptureNum`.
+const MAX_CAPTURE_NUM: i32 = 32767;
+
+/// The members of `regex_t` that the parser uses.
+#[derive(Debug, Clone)]
+pub struct ParseReg {
+    pub enc: Encoding,
+    pub syntax: &'static OnigSyntaxType,
+    pub options: OnigOptionType,
+    pub case_fold_flag: OnigCaseFoldType,
+    pub num_mem: i32,
+    pub names: NameTable,
+    /// `extp->callout_list`; callout number `n` is at `n - 1`.
+    pub callouts: Vec<CalloutListEntry>,
+    /// `extp->tag_table`: tag name and callout number.
+    pub callout_tags: Vec<(Vec<u8>, i32)>,
+}
+
+impl ParseReg {
+    /// `onig_noname_group_capture_is_active`.
+    pub fn onig_noname_group_capture_is_active(&self) -> bool {
+        if self.options & ONIG_OPTION_DONT_CAPTURE_GROUP != 0 {
+            return false;
+        }
+        !(self.names.onig_number_of_names() > 0
+            && self.syntax.is_behavior(ONIG_SYN_CAPTURE_ONLY_NAMED_GROUP)
+            && self.options & ONIG_OPTION_CAPTURE_GROUP == 0)
+    }
+}
+
+/// The part of `onig_reg_init` (regcomp.c) that sets up what the parser reads.
+pub fn onig_reg_init(
+    mut option: OnigOptionType,
+    mut case_fold_flag: OnigCaseFoldType,
+    enc: Encoding,
+    syntax: &'static OnigSyntaxType,
+) -> Result<ParseReg, i32> {
+    let both = ONIG_OPTION_DONT_CAPTURE_GROUP | ONIG_OPTION_CAPTURE_GROUP;
+    if option & both == both {
+        return Err(ONIGERR_INVALID_COMBINATION_OF_OPTIONS);
+    }
+
+    if option & ONIG_OPTION_NEGATE_SINGLELINE != 0 {
+        option |= syntax.options;
+        option &= !ONIG_OPTION_SINGLELINE;
+    } else {
+        option |= syntax.options;
+    }
+
+    if option & ONIG_OPTION_IGNORECASE_IS_ASCII != 0 {
+        case_fold_flag &=
+            !(INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR | ONIGENC_CASE_FOLD_TURKISH_AZERI);
+        case_fold_flag |= ONIGENC_CASE_FOLD_ASCII_ONLY;
+    }
+
+    Ok(ParseReg {
+        enc,
+        syntax,
+        options: option,
+        case_fold_flag,
+        num_mem: 0,
+        names: NameTable::default(),
+        callouts: Vec::new(),
+        callout_tags: Vec::new(),
+    })
+}
+
+/// `MemEnv`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MemEnv {
+    pub mem_node: Option<NodeId>,
+    pub empty_repeat_node: Option<NodeId>,
+}
+
+/// `ParseEnv`. It owns the pattern and the tree made from it.
+#[derive(Debug, Clone)]
+pub struct ParseEnv {
+    pub options: OnigOptionType,
+    pub case_fold_flag: OnigCaseFoldType,
+    pub enc: Encoding,
+    pub syntax: &'static OnigSyntaxType,
+    pub cap_history: MemStatusType,
+    /// Set by the compiler.
+    pub backtrack_mem: MemStatusType,
+    /// Set by the compiler.
+    pub backrefed_mem: MemStatusType,
+    pub pattern: Vec<u8>,
+    /// The range of the pattern that the error message quotes.
+    pub error: Option<(usize, usize)>,
+    pub num_call: i32,
+    pub num_mem: i32,
+    pub num_named: i32,
+    /// Indexed by group number; 0 is the whole pattern.
+    pub mem_env: Vec<MemEnv>,
+    pub backref_num: i32,
+    pub keep_num: i32,
+    pub id_num: i32,
+    pub parse_depth: u32,
+    /// `ParseDepthLimit`, a global in C.
+    pub parse_depth_limit: u32,
+    /// `PE_FLAG_*` bits.
+    pub flags: u32,
+    pub tree: Tree,
+}
+
+impl ParseEnv {
+    /// A limit of 0 means the default, as with `onig_set_parse_depth_limit`.
+    pub fn new(parse_depth_limit: u32) -> ParseEnv {
+        ParseEnv {
+            options: ONIG_OPTION_NONE,
+            case_fold_flag: ONIGENC_CASE_FOLD_DEFAULT,
+            enc: Encoding::Utf8,
+            syntax: &ONIG_SYNTAX_PERL_NG,
+            cap_history: 0,
+            backtrack_mem: 0,
+            backrefed_mem: 0,
+            pattern: Vec::new(),
+            error: None,
+            num_call: 0,
+            num_mem: 0,
+            num_named: 0,
+            mem_env: alloc::vec![MemEnv::default()],
+            backref_num: 0,
+            keep_num: 0,
+            id_num: 0,
+            parse_depth: 0,
+            parse_depth_limit: if parse_depth_limit == 0 {
+                DEFAULT_PARSE_DEPTH_LIMIT
+            } else {
+                parse_depth_limit
+            },
+            flags: 0,
+            tree: Tree::default(),
+        }
+    }
+
+    /// The `OnigErrorInfo` that `onig_new` fills in.
+    pub fn error_info(&self) -> OnigErrorInfo {
+        let par = self
+            .error
+            .and_then(|(s, e)| self.pattern.get(s..e))
+            .unwrap_or_default()
+            .to_vec();
+        OnigErrorInfo { enc: self.enc, par }
+    }
+
+    /// `ID_ENTRY`.
+    pub(crate) fn id_entry(&mut self) -> i32 {
+        let id = self.id_num;
+        self.id_num += 1;
+        id
+    }
+
+    fn scan_env_add_mem_entry(&mut self) -> Result<i32, i32> {
+        if self.num_mem + 1 > MAX_CAPTURE_NUM {
+            return Err(ONIGERR_TOO_MANY_CAPTURES);
+        }
+        self.mem_env.push(MemEnv::default());
+        self.num_mem += 1;
+        Ok(self.num_mem)
+    }
+
+    fn scan_env_set_mem_node(&mut self, num: i32, node: NodeId) -> Result<(), i32> {
+        if self.num_mem < num {
+            return Err(ONIGERR_PARSER_BUG);
+        }
+        self.mem_env[num as usize].mem_node = Some(node);
+        Ok(())
+    }
+}
+
+/// `OPTON_IS_ASCII_MODE_CTYPE`.
+pub(crate) fn opton_is_ascii_mode_ctype(ctype: i32, options: OnigOptionType) -> bool {
+    let on = |o: OnigOptionType| options & o != 0;
+    ctype >= 0 && {
+        let ctype = ctype as OnigCtype;
+        (ctype < ONIGENC_CTYPE_ASCII && on(ONIG_OPTION_POSIX_IS_ASCII))
+            || (ctype == ONIGENC_CTYPE_WORD
+                && on(ONIG_OPTION_WORD_IS_ASCII | ONIG_OPTION_POSIX_IS_ASCII))
+            || (ctype == ONIGENC_CTYPE_DIGIT
+                && on(ONIG_OPTION_DIGIT_IS_ASCII | ONIG_OPTION_POSIX_IS_ASCII))
+            || (ctype == ONIGENC_CTYPE_SPACE
+                && on(ONIG_OPTION_SPACE_IS_ASCII | ONIG_OPTION_POSIX_IS_ASCII))
+    }
+}
+
+/// One run of `onig_parse_tree`: the pattern, `ParseEnv` and `regex_t`.
+struct Parser<'a> {
+    s: &'a [u8],
+    env: &'a mut ParseEnv,
+    reg: &'a mut ParseReg,
+}
+
+impl Parser<'_> {
+    /// `onig_scan_env_set_error_string`.
+    fn set_error_string(&mut self, arg: usize, arg_end: usize) {
+        self.env.error = Some((arg, arg_end));
+    }
+
+    fn name_add(&mut self, name: usize, name_end: usize, backref: i32) -> Result<(), i32> {
+        if name_end <= name {
+            return Err(ONIGERR_EMPTY_GROUP_NAME);
+        }
+        let multiplex = self
+            .env
+            .syntax
+            .is_behavior(ONIG_SYN_ALLOW_MULTIPLEX_DEFINITION_NAME);
+        let e = self.reg.names.entry(&self.s[name..name_end]);
+        if !e.back_refs.is_empty() && !multiplex {
+            self.set_error_string(name, name_end);
+            return Err(ONIGERR_MULTIPLEX_DEFINED_NAME);
+        }
+        e.back_refs.push(backref);
+        Ok(())
+    }
+
+    /// The groups called `s[name..name_end]`; never empty.
+    fn name_to_group_numbers(&mut self, name: usize, name_end: usize) -> Result<Vec<i32>, i32> {
+        let key = self.s.get(name..name_end).unwrap_or_default();
+        match self.reg.names.name_find(key) {
+            Some(e) if !e.back_refs.is_empty() => Ok(e.back_refs.clone()),
+            Some(_) => Err(ONIGERR_UNDEFINED_NAME_REFERENCE),
+            None => {
+                self.set_error_string(name, name_end);
+                Err(ONIGERR_UNDEFINED_NAME_REFERENCE)
+            }
+        }
+    }
+}
+
+/// `onig_parse_tree`: parses `pattern` into `env.tree` and returns the root.
+///
+/// On an error, `env.error_info()` has the part of the pattern that the message quotes.
+pub fn onig_parse_tree(
+    pattern: &[u8],
+    reg: &mut ParseReg,
+    env: &mut ParseEnv,
+) -> Result<NodeId, i32> {
+    reg.num_mem = 0;
+    reg.names.clear();
+
+    *env = ParseEnv::new(env.parse_depth_limit);
+    env.options = reg.options;
+    env.case_fold_flag = reg.case_fold_flag;
+    env.enc = reg.enc;
+    env.syntax = reg.syntax;
+    env.pattern = pattern.to_vec();
+
+    if !env.enc.is_valid_mbc_string(pattern, 0, pattern.len()) {
+        return Err(ONIGERR_INVALID_WIDE_CHAR_VALUE);
+    }
+
+    let mut parser = Parser {
+        s: pattern,
+        env,
+        reg,
+    };
+    let mut root = parser.prs_regexp()?;
+
+    if parser.env.flags & PE_FLAG_HAS_CALL_ZERO != 0 {
+        root = parser.make_call_zero_body(root)?;
+    }
+
+    parser.reg.num_mem = parser.env.num_mem;
+
+    if !parser.reg.callouts.is_empty() {
+        parser.setup_ext_callout_list_values()?;
+    }
+
+    Ok(root)
+}

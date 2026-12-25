@@ -5,5 +5,6 @@ extern crate alloc;
 
 pub mod enc;
 pub mod error;
+pub mod parse;
 pub mod syntax;
 pub mod types;

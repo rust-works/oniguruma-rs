@@ -1,0 +1,374 @@
+//! The parse tree of `regparse.h`: an arena of nodes linked by [`NodeId`].
+//!
+//! A `Node*` of the C is a [`NodeId`]; a null one is `Option::None`. Ids are as stable as the C
+//! pointers, so the compiler's in-place rewrites carry over: `*a = *b` is [`Tree::assign`], a
+//! swap of two nodes' contents is [`Tree::swap`]. `onig_node_free` has no counterpart: an
+//! unlinked node stays in the arena until the tree is dropped.
+
+use alloc::vec::Vec;
+use core::ops::{Index, IndexMut};
+
+use crate::types::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(pub u32);
+
+impl NodeId {
+    #[inline]
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+// `ND_STRING_*` flags
+pub const ND_STRING_CRUDE: u32 = 1 << 0;
+pub const ND_STRING_CASE_EXPANDED: u32 = 1 << 1;
+
+// node status bits
+pub const ND_ST_FIXED_MIN: u32 = 1 << 0;
+pub const ND_ST_FIXED_MAX: u32 = 1 << 1;
+pub const ND_ST_FIXED_CLEN: u32 = 1 << 2;
+pub const ND_ST_MARK1: u32 = 1 << 3;
+pub const ND_ST_MARK2: u32 = 1 << 4;
+pub const ND_ST_STRICT_REAL_REPEAT: u32 = 1 << 5;
+pub const ND_ST_RECURSION: u32 = 1 << 6;
+pub const ND_ST_CALLED: u32 = 1 << 7;
+pub const ND_ST_FIXED_ADDR: u32 = 1 << 8;
+pub const ND_ST_NAMED_GROUP: u32 = 1 << 9;
+pub const ND_ST_IN_REAL_REPEAT: u32 = 1 << 10;
+pub const ND_ST_IN_ZERO_REPEAT: u32 = 1 << 11;
+pub const ND_ST_IN_MULTI_ENTRY: u32 = 1 << 12;
+pub const ND_ST_NEST_LEVEL: u32 = 1 << 13;
+pub const ND_ST_BY_NUMBER: u32 = 1 << 14;
+pub const ND_ST_BY_NAME: u32 = 1 << 15;
+pub const ND_ST_BACKREF: u32 = 1 << 16;
+pub const ND_ST_CHECKER: u32 = 1 << 17;
+pub const ND_ST_PROHIBIT_RECURSION: u32 = 1 << 18;
+pub const ND_ST_SUPER: u32 = 1 << 19;
+pub const ND_ST_EMPTY_STATUS_CHECK: u32 = 1 << 20;
+pub const ND_ST_IGNORECASE: u32 = 1 << 21;
+pub const ND_ST_MULTILINE: u32 = 1 << 22;
+pub const ND_ST_TEXT_SEGMENT_WORD: u32 = 1 << 23;
+pub const ND_ST_ABSENT_WITH_SIDE_EFFECTS: u32 = 1 << 24;
+pub const ND_ST_FIXED_CLEN_MIN_SURE: u32 = 1 << 25;
+pub const ND_ST_REFERENCED: u32 = 1 << 26;
+pub const ND_ST_INPEEK: u32 = 1 << 27;
+pub const ND_ST_WHOLE_OPTIONS: u32 = 1 << 28;
+
+pub const CTYPE_ANYCHAR: i32 = -1;
+
+pub const FLAG_NCCLASS_NOT: u32 = 1 << 0;
+pub const FLAG_NCCLASS_SHARE: u32 = 1 << 1;
+
+/// `StrNode`. A C read of `s[0]` of an empty string has no counterpart here.
+#[derive(Debug, Clone, Default)]
+pub struct StrNode {
+    pub s: Vec<u8>,
+    pub flag: u32,
+}
+
+/// `CClassNode`. `mbuf` is the `BBuf` as code points: `[n, from1, to1, .., from_n, to_n]`.
+#[derive(Debug, Clone, Default)]
+pub struct CClassNode {
+    pub flags: u32,
+    pub bs: BitSet,
+    pub mbuf: Option<Vec<OnigCodePoint>>,
+}
+
+impl CClassNode {
+    /// `IS_NCCLASS_NOT`.
+    #[inline]
+    pub fn is_not(&self) -> bool {
+        self.flags & FLAG_NCCLASS_NOT != 0
+    }
+
+    /// `NCCLASS_SET_NOT`.
+    #[inline]
+    pub fn set_not(&mut self) {
+        self.flags |= FLAG_NCCLASS_NOT;
+    }
+
+    /// `NCCLASS_CLEAR_NOT`.
+    #[inline]
+    pub fn clear_not(&mut self) {
+        self.flags &= !FLAG_NCCLASS_NOT;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyEmptyType {
+    IsNotEmpty = 0,
+    MayBeEmpty = 1,
+    MayBeEmptyMem = 2,
+    MayBeEmptyRec = 3,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuantNode {
+    pub body: Option<NodeId>,
+    pub lower: i32,
+    pub upper: i32,
+    pub greedy: bool,
+    pub emptiness: BodyEmptyType,
+    pub head_exact: Option<NodeId>,
+    pub next_head_exact: Option<NodeId>,
+    /// Includes a called node: don't eliminate even if `{0}`.
+    pub include_referred: i32,
+    pub empty_status_mem: MemStatusType,
+}
+
+/// `BagNode`'s `type` and union.
+#[derive(Debug, Clone)]
+pub enum BagType {
+    Memory {
+        regnum: i32,
+        called_addr: i32,
+        entry_count: i32,
+        called_state: i32,
+    },
+    Option {
+        options: OnigOptionType,
+    },
+    StopBacktrack,
+    /// The body is the condition.
+    IfElse {
+        then: Option<NodeId>,
+        els: Option<NodeId>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct BagNode {
+    pub body: Option<NodeId>,
+    pub bag: BagType,
+    // for multiple call reference
+    pub min_len: OnigLen,
+    pub max_len: OnigLen,
+    pub min_char_len: OnigLen,
+    pub max_char_len: OnigLen,
+    /// Referenced count in `optimize_nodes()`.
+    pub opt_count: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct CallNode {
+    /// To the `BagType::Memory` node; set by the compiler.
+    pub body: Option<NodeId>,
+    pub by_number: bool,
+    pub called_gnum: i32,
+    /// `name..name_end` is a range of the pattern.
+    pub name: usize,
+    pub name_end: usize,
+    pub entry_count: i32,
+}
+
+/// `BackRefNode`; `back_num` is `backs.len()`.
+#[derive(Debug, Clone)]
+pub struct BackRefNode {
+    pub backs: Vec<i32>,
+    pub nest_level: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnchorNode {
+    pub body: Option<NodeId>,
+    pub anchor_type: u32,
+    pub char_min_len: OnigLen,
+    pub char_max_len: OnigLen,
+    pub ascii_mode: bool,
+    pub lead_node: Option<NodeId>,
+}
+
+/// `ConsAltNode`. A null `car` only exists while a list is being taken apart.
+#[derive(Debug, Clone, Copy)]
+pub struct ConsAltNode {
+    pub car: NodeId,
+    pub cdr: Option<NodeId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CtypeNode {
+    /// A `ONIGENC_CTYPE_*` value, or [`CTYPE_ANYCHAR`].
+    pub ctype: i32,
+    pub not: bool,
+    pub ascii_mode: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GimmickType {
+    Fail = 0,
+    Save = 1,
+    UpdateVar = 2,
+    Callout = 3,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GimmickNode {
+    pub gimmick: GimmickType,
+    /// A `SAVE_*`, `UPDATE_VAR_*` or `ONIG_CALLOUT_OF_*` value.
+    pub detail_type: i32,
+    pub num: i32,
+    pub id: i32,
+}
+
+// `enum SaveType` and `enum UpdateVarType` of regint.h
+pub const SAVE_KEEP: i32 = 0;
+pub const SAVE_S: i32 = 1;
+pub const SAVE_RIGHT_RANGE: i32 = 2;
+pub const UPDATE_VAR_KEEP_FROM_STACK_LAST: i32 = 0;
+pub const UPDATE_VAR_S_FROM_STACK: i32 = 1;
+pub const UPDATE_VAR_RIGHT_RANGE_FROM_STACK: i32 = 2;
+pub const UPDATE_VAR_RIGHT_RANGE_FROM_S_STACK: i32 = 3;
+pub const UPDATE_VAR_RIGHT_RANGE_TO_S: i32 = 4;
+pub const UPDATE_VAR_RIGHT_RANGE_INIT: i32 = 5;
+
+/// The `NodeType` of C with each type's members.
+#[derive(Debug, Clone)]
+pub enum NodeKind {
+    String(StrNode),
+    CClass(CClassNode),
+    Ctype(CtypeNode),
+    BackRef(BackRefNode),
+    Quant(QuantNode),
+    Bag(BagNode),
+    Anchor(AnchorNode),
+    List(ConsAltNode),
+    Alt(ConsAltNode),
+    Call(CallNode),
+    Gimmick(GimmickNode),
+}
+
+#[derive(Debug, Clone)]
+pub struct Node {
+    /// `ND_ST_*` bits.
+    pub status: u32,
+    pub parent: Option<NodeId>,
+    pub kind: NodeKind,
+}
+
+impl Node {
+    #[inline]
+    pub fn has_status(&self, st: u32) -> bool {
+        self.status & st != 0
+    }
+
+    /// `ND_BODY`: of a quantifier, bag, anchor or call.
+    pub fn body(&self) -> Option<NodeId> {
+        match &self.kind {
+            NodeKind::Quant(n) => n.body,
+            NodeKind::Bag(n) => n.body,
+            NodeKind::Anchor(n) => n.body,
+            NodeKind::Call(n) => n.body,
+            _ => None,
+        }
+    }
+
+    /// Sets `ND_BODY`.
+    pub fn set_body(&mut self, body: Option<NodeId>) {
+        match &mut self.kind {
+            NodeKind::Quant(n) => n.body = body,
+            NodeKind::Bag(n) => n.body = body,
+            NodeKind::Anchor(n) => n.body = body,
+            NodeKind::Call(n) => n.body = body,
+            _ => unreachable!("node has no body"),
+        }
+    }
+
+    pub fn is_list(&self) -> bool {
+        matches!(self.kind, NodeKind::List(_))
+    }
+
+    pub fn is_alt(&self) -> bool {
+        matches!(self.kind, NodeKind::Alt(_))
+    }
+
+    /// The cons cell of a list or alternation.
+    pub fn cons(&self) -> ConsAltNode {
+        match self.kind {
+            NodeKind::List(c) | NodeKind::Alt(c) => c,
+            _ => unreachable!("not a list or alt node"),
+        }
+    }
+
+    pub fn cons_mut(&mut self) -> &mut ConsAltNode {
+        match &mut self.kind {
+            NodeKind::List(c) | NodeKind::Alt(c) => c,
+            _ => unreachable!("not a list or alt node"),
+        }
+    }
+}
+
+macro_rules! accessors {
+    ($get:ident, $get_mut:ident, $variant:ident, $ty:ty) => {
+        impl Node {
+            #[doc = concat!("The `", stringify!($ty), "`; the node must be one.")]
+            pub fn $get(&self) -> &$ty {
+                match &self.kind {
+                    NodeKind::$variant(n) => n,
+                    _ => unreachable!(concat!("not a ", stringify!($variant), " node")),
+                }
+            }
+
+            pub fn $get_mut(&mut self) -> &mut $ty {
+                match &mut self.kind {
+                    NodeKind::$variant(n) => n,
+                    _ => unreachable!(concat!("not a ", stringify!($variant), " node")),
+                }
+            }
+        }
+    };
+}
+
+accessors!(str_, str_mut, String, StrNode);
+accessors!(cclass, cclass_mut, CClass, CClassNode);
+accessors!(ctype, ctype_mut, Ctype, CtypeNode);
+accessors!(backref, backref_mut, BackRef, BackRefNode);
+accessors!(quant, quant_mut, Quant, QuantNode);
+accessors!(bag, bag_mut, Bag, BagNode);
+accessors!(anchor, anchor_mut, Anchor, AnchorNode);
+accessors!(call, call_mut, Call, CallNode);
+accessors!(gimmick, gimmick_mut, Gimmick, GimmickNode);
+
+/// The arena.
+#[derive(Debug, Clone, Default)]
+pub struct Tree {
+    pub nodes: Vec<Node>,
+}
+
+impl Index<NodeId> for Tree {
+    type Output = Node;
+    #[inline]
+    fn index(&self, id: NodeId) -> &Node {
+        &self.nodes[id.index()]
+    }
+}
+
+impl IndexMut<NodeId> for Tree {
+    #[inline]
+    fn index_mut(&mut self, id: NodeId) -> &mut Node {
+        &mut self.nodes[id.index()]
+    }
+}
+
+impl Tree {
+    /// `node_new`, with the type already set.
+    pub fn add(&mut self, kind: NodeKind) -> NodeId {
+        let id = NodeId(self.nodes.len() as u32);
+        self.nodes.push(Node {
+            status: 0,
+            parent: None,
+            kind,
+        });
+        id
+    }
+
+    /// `*to = *from`: `to` takes a copy of `from`'s contents.
+    pub fn assign(&mut self, to: NodeId, from: NodeId) {
+        self.nodes[to.index()] = self.nodes[from.index()].clone();
+    }
+
+    /// Swaps the contents of two nodes (parents included; see `node_swap` in regcomp.c).
+    pub fn swap(&mut self, a: NodeId, b: NodeId) {
+        self.nodes.swap(a.index(), b.index());
+    }
+}
