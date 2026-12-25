@@ -585,6 +585,15 @@ fn run(
 
     push!(STK_ALT, 0, FINISH, 0, 0);
 
+    // Where the dispatch lands in a 64-byte line decides how fast this loop runs on some
+    // processors (a factor of 1.4 on a Zen 4), and by default that is up to the link. This
+    // aligns the function's section, so that it is the same in every link of a build.
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+    // SAFETY: the directive emits only the padding instructions that fill to the boundary.
+    unsafe {
+        core::arch::asm!(".p2align 6", options(nomem, nostack, preserves_flags));
+    }
+
     'vm: loop {
         'fail: {
             debug_assert!(ops.as_ptr_range().contains(&pc));
