@@ -3,7 +3,6 @@
 use super::{property_data1::*, property_data2::*, property_data3::*};
 
 pub(crate) const PROPERTY_NAME_MAX_SIZE: usize = 61;
-pub(crate) const CODE_RANGES_NUM: usize = 606;
 pub(crate) const PROP_INDEX_EXTENDEDPICTOGRAPHIC: u32 = 81;
 
 /// Indexed by ctype. Each entry is `[n, from1, to1, ..., from_n, to_n]`.

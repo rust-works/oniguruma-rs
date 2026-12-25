@@ -575,7 +575,6 @@ pub(crate) static UNICODE_FOLDS2: [u32; 265] = [
 ];
 
 pub(crate) const FOLDS3_NORMAL_END_INDEX: usize = 72;
-pub(crate) const FOLDS3_END_INDEX: usize = 72;
 #[rustfmt::skip]
 pub(crate) static UNICODE_FOLDS3: [u32; 72] = [
     0x0066, 0x0066, 0x0069, 0x0001, 0xfb03, 0x0066, 0x0066, 0x006c,

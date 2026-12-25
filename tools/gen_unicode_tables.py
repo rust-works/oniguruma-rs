@@ -89,7 +89,8 @@ def gen_fold():
     for n in (1, 2, 3):
         values = [number(t) for t in array_body(code, "OnigUnicodeFolds%d" % n)]
         folds[n] = values
-        for suffix in ("NORMAL_END_INDEX", "END_INDEX"):
+        # Nothing reads FOLDS3_END_INDEX; it equals FOLDS3_NORMAL_END_INDEX.
+        for suffix in ("NORMAL_END_INDEX", "END_INDEX") if n < 3 else ("NORMAL_END_INDEX",):
             key = "FOLDS%d_%s" % (n, suffix)
             out.append("pub(crate) const %s: usize = %d;" % (key, define(text, key)))
         out += static("UNICODE_FOLDS%d" % n, "[u32; %d]" % len(values), ["0x%04x" % v for v in values])
@@ -169,7 +170,6 @@ def gen_property_data():
     assert len(table) == num
     out = ["use super::{%s};" % ", ".join("property_data%d::*" % (i + 1) for i in range(len(files))), ""]
     out.append("pub(crate) const PROPERTY_NAME_MAX_SIZE: usize = %d;" % define(text, "PROPERTY_NAME_MAX_SIZE"))
-    out.append("pub(crate) const CODE_RANGES_NUM: usize = %d;" % num)
     out.append(
         "pub(crate) const PROP_INDEX_EXTENDEDPICTOGRAPHIC: u32 = %d;" % define(text, "PROP_INDEX_EXTENDEDPICTOGRAPHIC")
     )

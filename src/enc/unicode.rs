@@ -76,8 +76,8 @@ pub(super) fn onigenc_unicode_mbc_case_fold(
         }
     }
 
-    for i in 0..len {
-        fold[i] = byte_at(s, p + i);
+    for (i, b) in fold[..len].iter_mut().enumerate() {
+        *b = byte_at(s, p + i);
     }
     len
 }

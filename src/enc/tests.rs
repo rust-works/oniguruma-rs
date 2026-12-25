@@ -142,8 +142,8 @@ fn case_fold_codes() {
     assert_eq!(
         codes(U, DEFAULT, "ss"),
         [
-            (2, [0x1e9e].to_vec()),
             (2, [0xdf].to_vec()),
+            (2, [0x1e9e].to_vec()),
             (2, [0x73, 0x53].to_vec()),
             (2, [0x73, 0x17f].to_vec()),
             (2, [0x53, 0x73].to_vec()),
@@ -195,7 +195,8 @@ fn apply_all_case_fold_stops_on_request() {
 
 #[test]
 fn segment_boundaries() {
-    let breaks = |f: fn(Encoding, &[u8], usize, Option<usize>, usize, usize) -> bool, s: &str| {
+    type IsBreak = fn(Encoding, &[u8], usize, Option<usize>, usize, usize) -> bool;
+    let breaks = |f: IsBreak, s: &str| {
         (0..=s.len())
             .filter(|&p| s.is_char_boundary(p) && f(U, s.as_bytes(), p, None, 0, s.len()))
             .collect::<Vec<_>>()
