@@ -12,7 +12,7 @@ pub mod utf8;
 
 use crate::types::{
     OnigCaseFoldType, OnigCodePoint, OnigCtype, ONIGENC_CTYPE_WORD,
-    ONIGERR_INVALID_CODE_POINT_VALUE, ONIGERR_NO_SUPPORT_CONFIG,
+    ONIGERR_INVALID_CODE_POINT_VALUE, ONIG_NO_SUPPORT_CONFIG,
 };
 
 pub use ascii::{ascii_code_to_lower_case, is_ascii_code_ctype};
@@ -237,7 +237,7 @@ impl Encoding {
         ctype: OnigCtype,
     ) -> Result<(OnigCodePoint, &'static [OnigCodePoint]), i32> {
         match self {
-            Encoding::Ascii => Err(ONIGERR_NO_SUPPORT_CONFIG),
+            Encoding::Ascii => Err(ONIG_NO_SUPPORT_CONFIG),
             Encoding::Utf8 => Ok((0x80, unicode::onigenc_unicode_ctype_code_range(ctype)?)),
         }
     }

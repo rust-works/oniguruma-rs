@@ -242,7 +242,7 @@ def gen_segment(source, prefix, ty, array, num_name, out_name):
     entries = re.findall(r"\{\s*(0x[0-9a-f]+)\s*,\s*(0x[0-9a-f]+)\s*,\s*%s_(\w+)\s*\}" % prefix, m.group(1))
     num = int(re.search(r"%s\s*=\s*(\d+)" % num_name, code).group(1))
     assert len(entries) == num, source
-    out = ["use super::super::unicode::%s::*;" % ty, ""]
+    out = ["use super::super::unicode::%s::{self, *};" % ty, ""]
     out += static(
         array,
         "[(u32, u32, %s); %d]" % (ty, num),

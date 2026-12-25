@@ -84,7 +84,7 @@ fn character_types() {
     assert_eq!(&ranges[..3], &[64, 0x30, 0x39]);
     assert_eq!(
         A.get_ctype_code_range(ONIGENC_CTYPE_DIGIT),
-        Err(ONIGERR_NO_SUPPORT_CONFIG)
+        Err(ONIG_NO_SUPPORT_CONFIG)
     );
 }
 
