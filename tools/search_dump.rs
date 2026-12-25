@@ -1,0 +1,126 @@
+//! Prints what the port's `onig_search_with_param` finds for each line on stdin, in the form of
+//! tools/c/search_dump.c.
+
+use std::fmt::Write as _;
+use std::io::{BufRead, Write};
+
+use oniguruma_rs::compile::{onig_new, Regex};
+use oniguruma_rs::enc::Encoding;
+use oniguruma_rs::exec::*;
+use oniguruma_rs::syntax::ONIG_SYNTAX_PERL_NG;
+
+fn unhex(h: &str) -> Vec<u8> {
+    if h == "-" {
+        return Vec::new();
+    }
+    (0..h.len() / 2)
+        .map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn one(
+    out: &mut String,
+    reg: &Regex,
+    region: &mut Region,
+    s: &[u8],
+    start: usize,
+    range: usize,
+    option: u32,
+    mp: &mut MatchParam,
+) {
+    let code = |r: Result<Option<usize>, i32>| match r {
+        Ok(Some(at)) => at as i64,
+        Ok(None) => -1,
+        Err(e) => i64::from(e),
+    };
+    let r = code(onig_search_with_param(
+        reg,
+        s,
+        start,
+        range,
+        Some(region),
+        option,
+        mp,
+    ));
+    if r >= 0 {
+        write!(out, " {r}=").unwrap();
+        for i in 0..region.num_regs() {
+            write!(out, "{},{};", region.beg[i], region.end[i]).unwrap();
+        }
+        for e in reg.names() {
+            let n = onig_name_to_backref_number(reg, &e.name, Some(region)).unwrap();
+            write!(out, "!{n}").unwrap();
+        }
+    } else {
+        write!(out, " {r}").unwrap();
+        if r == -1 {
+            for i in 0..region.num_regs() {
+                if region.beg[i] != -1 || region.end[i] != -1 {
+                    write!(out, "?{i}").unwrap();
+                }
+            }
+        }
+    }
+
+    // jq's test mode: no region
+    let r = code(onig_search_with_param(
+        reg, s, start, range, None, option, mp,
+    ));
+    write!(out, "/{r}").unwrap();
+}
+
+fn main() {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut stdout = stdout.lock();
+    let mut region = Region::new();
+    for line in stdin.lock().lines() {
+        let line = line.unwrap();
+        let f: Vec<&str> = line.split(' ').collect();
+        let enc = if f[0] == "ascii" {
+            Encoding::Ascii
+        } else {
+            Encoding::Utf8
+        };
+        let num = |i: usize| f[i].parse::<u64>().unwrap();
+        let pattern = unhex(f[7]);
+        let subject = unhex(f[8]);
+        let Ok(reg) = onig_new(&pattern, num(1) as u32, enc, &ONIG_SYNTAX_PERL_NG, 0) else {
+            writeln!(stdout, "E").unwrap();
+            continue;
+        };
+        let mut mp = MatchParam::new();
+        mp.retry_limit_in_match = num(3);
+        mp.retry_limit_in_search = num(4);
+        mp.match_stack_limit = num(5) as u32;
+        let mode = num(6);
+
+        let len = subject.len();
+        let step = if len <= 48 { 1 } else { len / 16 };
+        let mut out = String::from("R");
+        let mut start = 0;
+        while start <= len + 1 {
+            let range = match mode {
+                _ if start > len => len,
+                1 => start,
+                2 => 0,
+                3 => (start + len) / 2,
+                _ => len,
+            };
+            one(
+                &mut out,
+                &reg,
+                &mut region,
+                &subject,
+                start,
+                range,
+                num(2) as u32,
+                &mut mp,
+            );
+            start += if start >= len { 1 } else { step };
+        }
+        writeln!(stdout, "{out}").unwrap();
+        stdout.flush().unwrap();
+    }
+}

@@ -20,3 +20,8 @@ path = "tools/parse_dump.rs"
 [[example]]
 name = "compile_dump"
 path = "tools/compile_dump.rs"
+
+# The port's side of tools/search_diff.py.
+[[example]]
+name = "search_dump"
+path = "tools/search_dump.rs"

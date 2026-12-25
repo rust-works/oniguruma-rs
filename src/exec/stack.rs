@@ -45,7 +45,7 @@ pub(super) const INVALID: usize = usize::MAX;
 /// `zid` is a group, repeat, check, mark or save id, or the characters a look-behind still has
 /// to step back.
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
     pub(super) kind: u32,
     pub(super) zid: u32,
     pub(super) a: usize,
@@ -58,7 +58,7 @@ pub(super) struct Entry {
 ///
 /// Entries above `top` keep what they held, as in C.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Stack {
+pub(crate) struct Stack {
     pub(super) buf: Vec<Entry>,
     pub(super) top: usize,
     /// `stk_end - stk_base`.

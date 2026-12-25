@@ -255,6 +255,8 @@ impl Stack {
                     let e = self.at(k);
                     if e.kind == STK_MEM_END {
                         if level == 0 && mem_status_limit_at(ms, e.zid as i32) {
+                            // C also counts the recursion levels it passes here, and then
+                            // puts the level back to 0.
                             for kk in klow + 1..k {
                                 let start = self.at(kk);
                                 if start.kind == STK_MEM_START && start.zid == e.zid {
@@ -263,15 +265,8 @@ impl Stack {
                                     }
                                     ms &= !(1 << e.zid);
                                     break;
-                                } else if start.kind == STK_EMPTY_CHECK_START {
-                                    if start.zid == sid {
-                                        level += 1;
-                                    }
-                                } else if start.kind == STK_EMPTY_CHECK_END && start.zid == sid {
-                                    level -= 1;
                                 }
                             }
-                            level = 0;
                             if ms == 0 {
                                 break;
                             }

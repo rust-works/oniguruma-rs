@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Compares the port's search with reference/src's on many pattern and subject pairs: the result
+and every capture span from every start offset, with a region and without. Linux; needs gcc.
+
+    tools/search_diff.py [--count N] [--seed S] [--show N]
+
+Exits 1 on a difference. A case that crashes or hangs the C is counted and left out.
+"""
+import argparse
+import os
+import random
+import re
+import subprocess
+import sys
+
+from gen_patterns import cases as compile_cases
+from parse_diff import build
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, 'target', 'reference')
+
+IGNORECASE, EXTEND, MULTILINE, SINGLELINE, FIND_LONGEST, FIND_NOT_EMPTY = 1, 2, 4, 8, 16, 32
+CAPTURE_GROUP = 256
+NOTBOL, NOTEOL, VALIDITY = 1 << 9, 1 << 10, 1 << 12
+NOT_BEGIN_STRING, NOT_END_STRING, NOT_BEGIN_POSITION = 1 << 22, 1 << 23, 1 << 24
+WHOLE_STRING = 1 << 26
+
+CHARS = ['a', 'a', 'a', 'b', 'b', 'c', 'd', 'x', 'y', 's', 'S', 'k', 'A', 'B', '0', '1', '9', '_',
+         ' ', ' ', '\n', '\r', '\t', '.', ',', '-', '(', ')', '@', "'", ':', '/',
+         'é', 'É', 'ß', 'ẞ', 'ﬀ', 'ﬁ', 'ſ', 'K', 'İ', 'ı', 'あ', 'い', 'ア', '漢', '１', 'ǅ', 'ΐ', 'ᾀ',
+         '\u0301', '\u200d', '\u00a0', '\u2028', '\u0085', '\U0001f600', '\U0001f468', '\U0001f1fa',
+         '\U0001f1f8', '\u1100', '\u1161', '\u0600', '\u0903', 'א', '"', 'f', 'i', 't']
+RAW = [b'\xff', b'\x80', b'\xc3', b'\xe3\x81', b'\xf0', b'\x00']
+
+
+def literal(r):
+    return r.choice(['a', 'b', 'c', 'x', 's', 'k', 'é', 'ß', 'あ', '漢', ' ', 'ab', 'abc', 'abcab',
+                     'ss', 'st', 'ffi', 'あい', 'the quick', '\U0001f600', '0', '12', '-', '\\.',
+                     'aaaaaaaaaa', 'abcdefghijklmnopqrstuvwxyz', 'ab\\n', 'é1', 'İ'])
+
+
+def atom(r, depth, names):
+    x = r.random()
+    if x < 0.34:
+        return literal(r)
+    if x < 0.50:
+        return r.choice(['.', '\\w', '\\W', '\\d', '\\D', '\\s', '\\S', '\\h', '\\R', '\\N', '\\O',
+                         '\\X', '[ab]', '[^ab]', '[a-z]', '[^a-z]', '[a-zé]', '[^a-zé]', '[あ-ん]',
+                         '[^あ]', '[[:alpha:]]', '[[:^digit:]]', '\\p{Hiragana}', '\\P{Alpha}',
+                         '[\\w\\s]', '[aé\\x{100}-\\x{200}]', '[^\\x00-\\x7f]', '(?s:.)', '\\n',
+                         '\\xff', '\\x80', '[s\\x{212a}]'])
+    if x < 0.60:
+        return r.choice(['^', '$', '\\A', '\\z', '\\Z', '\\b', '\\B', '\\G', '\\y', '\\Y', '\\K',
+                         '(?m:^)', '(?-m:$)'])
+    if x < 0.68 and names[0]:
+        n = r.randint(1, names[0])
+        return r.choice(['\\%d' % n, '\\k<%d>' % n, '(?(%d)a|b)' % n, '(?(%d)c)' % n,
+                         '\\k<-1>', '(?i)\\%d' % n])
+    if x < 0.72 and names[1]:
+        n = r.choice(names[1])
+        return r.choice(['\\k<%s>' % n, '\\g<%s>' % n, '(?(<%s>)x|y)' % n, '\\k<%s+0>' % n,
+                         '\\k<%s-1>' % n, '\\k<%s+1>' % n, '(?&%s)' % n])
+    if x < 0.74:
+        return r.choice(['(*FAIL)', '(*MISMATCH)', '(*MAX{2})', '(*MAX[t]{3})', '(*MAX{1,<})',
+                         '(*COUNT[u])', '(*COUNT[t]{<})', '(*TOTAL_COUNT[u]{X})', '(*CMP{t,<,u})',
+                         '(*CMP{t,!=,2})', '(*CMP{1,>=,2})', '(*ERROR)', '(*ERROR{-999})',
+                         '(?{c})', '(?{c}<)', '(*MAX{t})', '(*FAIL[t])'])
+    if x < 0.76:
+        return r.choice(['\\g<0>?', '(?R)?', '\\g<1>', '\\g<-1>'])
+    if depth <= 0:
+        return literal(r)
+    kind = r.choice(['(', '(', '(', '(?:', '(?:', '(?<n>', '(?=', '(?!', '(?<=', '(?<!', '(?>',
+                     '(?i:', '(?~', '(?~|', '(?(?=a)', '(?m:', '(?x:', '(?W:', '(?y{w})(?:'])
+    if kind == '(':
+        names[0] += 1
+    name = None
+    if kind == '(?<n>':
+        name = r.choice(['n', 'm', 'o'])
+        kind = '(?<%s>' % name
+    body = expr(r, depth - 1, names)
+    if name:
+        names[1].append(name)
+    if kind == '(?~|':
+        return '(?~|%s|%s)' % (literal(r), body)
+    if kind == '(?y{w})(?:':
+        return kind + body + ')'
+    return kind + body + ')'
+
+
+def term(r, depth, names):
+    a = atom(r, depth, names)
+    if r.random() < 0.35:
+        a += r.choice(['*', '+', '?', '*?', '+?', '??', '*+', '++', '?+', '{2}', '{2,}', '{1,3}',
+                       '{,2}', '{0}', '{3,5}?', '{2,3}+', '{0,}', '{10,}', '{5}', '*', '+'])
+    return a
+
+
+def expr(r, depth, names):
+    alts = []
+    for _ in range(r.choice([1, 1, 1, 2, 2, 3])):
+        alts.append(''.join(term(r, depth, names) for _ in range(r.choice([0, 1, 1, 2, 2, 3, 4]))))
+    return '|'.join(alts)
+
+
+def pattern(r):
+    p = expr(r, r.choice([1, 2, 2, 3]), [0, []])
+    if r.random() < 0.08:
+        p = r.choice(['(?i)', '(?m)', '(?x)', '(?i)']) + p
+    # Aimed at the optimizer and the anchors.
+    if r.random() < 0.15:
+        p = r.choice(['^', '\\A', '\\G', '.*', '(?m).*', '\\b', '']) + literal(r) + p
+    if r.random() < 0.10:
+        p = p + literal(r) + r.choice(['$', '\\z', '\\Z', '', '\\b'])
+    if r.random() < 0.05:
+        p = r.choice(['.*', '.{2,4}', '\\w+', '\\d*', '[ab]?']) + literal(r) + p
+    return p
+
+
+def subject(r, pat):
+    lits = [c for c in pat.decode('utf-8', 'replace') if c.isalnum() or c in ' .-']
+    pool = CHARS + lits * 12
+    x = r.random()
+    if x < 0.04:
+        n = r.randint(100, 1200)
+        unit = ''.join(r.choice(pool) for _ in range(r.randint(1, 6)))
+        s = (unit * (n // len(unit) + 1))[:n]
+        if r.random() < 0.5:
+            s += ''.join(r.choice(pool) for _ in range(5))
+    else:
+        s = ''.join(r.choice(pool) for _ in range(r.choice([0, 1, 2, 3, 4, 6, 8, 12, 18, 30])))
+    b = s.encode('utf-8', 'ignore')
+    if x > 0.97:
+        i = r.randint(0, len(b))
+        b = b[:i] + r.choice(RAW) + b[i:]
+    return b
+
+
+def limits(r):
+    retm = r.choice([0, 1, 2, 5, 20, 100, 1000] + [100000] * 40)
+    rets = r.choice([0] * 30 + [1, 10, 100, 1000])
+    stack = r.choice([0] * 30 + [1, 2, 10, 50, 159, 160, 161, 200, 320, 321, 500, 1000])
+    return retm, rets, stack
+
+
+def cases(count, seed):
+    r = random.Random(seed)
+    pool = None
+    for i in range(count):
+        enc, copt, sopt = 'utf8', CAPTURE_GROUP, 0
+        if r.random() < 0.08:
+            if pool is None:
+                pool = list(compile_cases(20000, seed))
+            enc, copt, _, pat = r.choice(pool)
+        else:
+            pat = pattern(r).encode()
+            if r.random() < 0.02:
+                enc = 'ascii'
+        if r.random() < 0.45:
+            for o in (IGNORECASE, EXTEND, MULTILINE, FIND_LONGEST, FIND_NOT_EMPTY, SINGLELINE):
+                if r.random() < 0.2:
+                    copt |= o
+        if r.random() < 0.1:
+            copt &= ~CAPTURE_GROUP
+        if r.random() < 0.08:
+            sopt = r.choice([NOTBOL, NOTEOL, VALIDITY, NOT_BEGIN_STRING, NOT_END_STRING,
+                             NOT_BEGIN_POSITION, WHOLE_STRING])
+        mode = r.choice([0] * 14 + [1, 2, 3])
+        for _ in range(3):
+            retm, rets, stack = limits(r)
+            s = subject(r, pat)
+            # Long subjects and no limit can take the C for ever.
+            if len(s) > 60:
+                retm = min(retm, 2000)
+                rets = rets or 20000
+            yield enc, copt, sopt, retm, rets, stack, mode, pat, s
+
+
+def run(program, lines, timeout):
+    """One output line per input line; a crashed or hung line is reported as CRASH."""
+    out = []
+    while len(out) < len(lines):
+        rest = lines[len(out):len(out) + 2000]
+        try:
+            p = subprocess.run([program], input=''.join(rest).encode(), capture_output=True,
+                               timeout=timeout)
+            stdout, status = p.stdout, p.returncode
+        except subprocess.TimeoutExpired as e:
+            stdout, status = e.stdout or b'', 'hang'
+        got = stdout.decode().split('\n')[:-1]
+        out.extend(got[:len(rest)])
+        if len(got) < len(rest):
+            if status == 0:
+                sys.exit('%s stopped early' % program)
+            out.append('CRASH %s' % status)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--count', type=int, default=100000, help='patterns; 3 subjects each')
+    ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('--show', type=int, default=12)
+    args = ap.parse_args()
+    build('search_dump')
+
+    all_cases = list(cases(args.count, args.seed))
+    lines = ['%s %d %d %d %d %d %d %s %s\n' % (c[:7] + (c[7].hex() or '-', c[8].hex() or '-'))
+             for c in all_cases]
+    c = run(os.path.join(OUT, 'search_dump'), lines, 120)
+    rs = run(os.path.join(ROOT, 'target', 'release', 'examples', 'search_dump'), lines, 300)
+
+    crashes, diffs, refused, searches, matches, errors = [], [], 0, 0, 0, {}
+    for case, a, b in zip(all_cases, c, rs):
+        if a.startswith('CRASH'):
+            crashes.append((case, a, b))
+            continue
+        if a == 'E':
+            refused += 1
+        else:
+            for t in a.split()[1:]:
+                searches += 1
+                head = re.split('[=?/!]', t)[0]
+                if '=' in t:
+                    matches += 1
+                elif head != '-1':
+                    errors[head] = errors.get(head, 0) + 1
+        if a != b:
+            diffs.append((case, a, b))
+
+    print('%d cases, %d refused by onig_new, %d start offsets, %d matched, %d C crashes or hangs, '
+          '%d differences' % (len(all_cases), refused, searches, matches, len(crashes), len(diffs)))
+    print('search errors:', sorted(errors.items()))
+    for case, a, b in crashes[:5]:
+        print('C crashed:', case, a, 'port:', b[:80])
+    port_crashes = sum(1 for _, _, b in diffs if b.startswith('CRASH'))
+    print('port crashes:', port_crashes)
+    diffs.sort(key=lambda d: (len(d[0][7]) + len(d[0][8])))
+    for case, a, b in diffs[:args.show]:
+        x, y = a.split(), b.split()
+        i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+        print('--- %s copt=%d sopt=%d retry=%d/%d stack=%d mode=%d %r %r'
+              % (case[:7] + (case[7][:200], case[8][:80])))
+        print('  start #%d  C %s  port %s' % (i - 1, x[i:i + 2], y[i:i + 2]))
+    sys.exit(1 if diffs else 0)
+
+
+if __name__ == '__main__':
+    main()
