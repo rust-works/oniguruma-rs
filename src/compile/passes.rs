@@ -343,10 +343,8 @@ impl Compiler<'_> {
                     }
                 }
             }
-            NodeKind::BackRef(_) => {
-                if !n.has_status(ND_ST_BY_NAME) {
-                    return Err(ONIGERR_NUMBERED_BACKREF_OR_CALL_NOT_ALLOWED);
-                }
+            NodeKind::BackRef(_) if !n.has_status(ND_ST_BY_NAME) => {
+                return Err(ONIGERR_NUMBERED_BACKREF_OR_CALL_NOT_ALLOWED);
             }
             _ => {}
         }
@@ -363,8 +361,8 @@ impl Compiler<'_> {
         self.renumber_backref_traverse(root, &map)?;
 
         let mut pos = 1;
-        for i in 1..=num_mem as usize {
-            if map[i] > 0 {
+        for (i, &new) in map.iter().enumerate().skip(1) {
+            if new > 0 {
                 self.env.mem_env[pos] = self.env.mem_env[i];
                 pos += 1;
             }
@@ -1049,10 +1047,8 @@ impl Compiler<'_> {
                     }
                 }
             }
-            NodeKind::Call(_) => {
-                if !self.env.tree[node].has_status(ND_ST_IN_ZERO_REPEAT) {
-                    self.tune_call2_call(node);
-                }
+            NodeKind::Call(_) if !self.env.tree[node].has_status(ND_ST_IN_ZERO_REPEAT) => {
+                self.tune_call2_call(node);
             }
             _ => {}
         }
