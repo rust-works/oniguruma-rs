@@ -1,0 +1,968 @@
+//! The optimization info of `regcomp.c`: the exact string or character map the search looks
+//! for first, how far from the start of a match it can be, and the anchors.
+//!
+//! The choices made here change which start positions are tried, so they are C's, oddities
+//! included.
+
+use alloc::boxed::Box;
+
+use super::passes::*;
+use super::tune::{distance_add, distance_multiply};
+use super::{Compiler, OptimizeType};
+use crate::enc::Encoding;
+use crate::parse::*;
+use crate::types::*;
+
+const OPT_EXACT_MAXLEN: usize = 24;
+const MAX_ND_OPT_INFO_REF_COUNT: i32 = 5;
+
+/// `MinMaxLen`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MinMaxLen {
+    min: OnigLen,
+    max: OnigLen,
+}
+
+impl MinMaxLen {
+    fn add(&mut self, add: &MinMaxLen) {
+        self.min = distance_add(self.min, add.min);
+        self.max = distance_add(self.max, add.max);
+    }
+
+    fn alt_merge(&mut self, alt: &MinMaxLen) {
+        self.min = self.min.min(alt.min);
+        self.max = self.max.max(alt.max);
+    }
+}
+
+/// `OptAnc`.
+#[derive(Debug, Clone, Copy, Default)]
+struct OptAnc {
+    left: u32,
+    right: u32,
+}
+
+/// Anchors that are kept on the left.
+fn is_left(a: u32) -> bool {
+    !(a == ANCR_END_BUF
+        || a == ANCR_SEMI_END_BUF
+        || a == ANCR_END_LINE
+        || a == ANCR_PREC_READ
+        || a == ANCR_PREC_READ_NOT)
+}
+
+impl OptAnc {
+    fn concat(left: OptAnc, right: OptAnc, left_len: OnigLen, right_len: OnigLen) -> OptAnc {
+        let mut to = OptAnc {
+            left: left.left,
+            right: right.right,
+        };
+        if left_len == 0 {
+            to.left |= right.left;
+        }
+        if right_len == 0 {
+            to.right |= left.right;
+        } else {
+            to.right |= left.right & ANCR_PREC_READ_NOT;
+        }
+        to
+    }
+
+    fn is_set(&self, anc: u32) -> bool {
+        (self.left | self.right) & anc != 0
+    }
+
+    fn add(&mut self, anc: u32) {
+        if is_left(anc) {
+            self.left |= anc;
+        } else {
+            self.right |= anc;
+        }
+    }
+
+    fn remove(&mut self, anc: u32) {
+        if is_left(anc) {
+            self.left &= !anc;
+        } else {
+            self.right &= !anc;
+        }
+    }
+
+    fn alt_merge(&mut self, add: &OptAnc) {
+        self.left &= add.left;
+        self.right &= add.right;
+    }
+}
+
+/// `OptStr`: a string every match has.
+#[derive(Debug, Clone, Copy, Default)]
+struct OptStr {
+    /// Its position.
+    mm: MinMaxLen,
+    anc: OptAnc,
+    reach_end: bool,
+    len: usize,
+    s: [u8; OPT_EXACT_MAXLEN],
+}
+
+/// `OptMap`: the bytes a match can have at a position.
+#[derive(Debug, Clone, Copy)]
+struct OptMap {
+    mm: MinMaxLen,
+    anc: OptAnc,
+    /// Weighted value.
+    value: i32,
+    map: [u8; CHAR_MAP_SIZE],
+}
+
+impl Default for OptMap {
+    fn default() -> Self {
+        OptMap {
+            mm: MinMaxLen::default(),
+            anc: OptAnc::default(),
+            value: 0,
+            map: [0; CHAR_MAP_SIZE],
+        }
+    }
+}
+
+/// `OptNode`.
+#[derive(Debug, Clone, Copy, Default)]
+struct OptNode {
+    len: MinMaxLen,
+    anc: OptAnc,
+    /// At the boundary.
+    sb: OptStr,
+    /// In the middle.
+    sm: OptStr,
+    /// Of a `(?=...)`.
+    spr: OptStr,
+    /// At the boundary.
+    map: OptMap,
+}
+
+impl OptNode {
+    /// `clear_node_opt_info` and `set_bound_node_opt_info`.
+    fn reset(&mut self, mm: MinMaxLen) {
+        *self = OptNode::default();
+        self.sb.mm = mm;
+        self.spr.mm = mm;
+        self.map.mm = mm;
+    }
+}
+
+/// `map_position_value`.
+fn map_position_value(i: u8) -> i32 {
+    #[rustfmt::skip]
+    const VALS: [u8; 128] = [
+         5,  1,  1,  1,  1,  1,  1,  1,  1, 10, 10,  1,  1, 10,  1,  1,
+         1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+        12,  4,  7,  4,  4,  4,  4,  4,  4,  5,  5,  5,  5,  5,  5,  5,
+         6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  5,  5,  5,  5,  5,  5,
+         5,  6,  6,  6,  6,  7,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,
+         6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  5,  6,  5,  5,  5,
+         5,  6,  6,  6,  6,  7,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,
+         6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  6,  5,  5,  5,  5,  1,
+    ];
+    VALS.get(i as usize).map_or(4, |&v| i32::from(v))
+}
+
+/// `distance_value`: about `1000 / (max - min + 1)`.
+fn distance_value(mm: &MinMaxLen) -> i32 {
+    #[rustfmt::skip]
+    const DIST_VALS: [u16; 100] = [
+        1000,  500,  333,  250,  200,  167,  143,  125,  111,  100,
+          91,   83,   77,   71,   67,   63,   59,   56,   53,   50,
+          48,   45,   43,   42,   40,   38,   37,   36,   34,   33,
+          32,   31,   30,   29,   29,   28,   27,   26,   26,   25,
+          24,   24,   23,   23,   22,   22,   21,   21,   20,   20,
+          20,   19,   19,   19,   18,   18,   18,   17,   17,   17,
+          16,   16,   16,   16,   15,   15,   15,   15,   14,   14,
+          14,   14,   14,   14,   13,   13,   13,   13,   13,   13,
+          12,   12,   12,   12,   12,   12,   11,   11,   11,   11,
+          11,   11,   11,   11,   11,   10,   10,   10,   10,   10,
+    ];
+    if mm.max == INFINITE_LEN {
+        return 0;
+    }
+    let d = mm.max.wrapping_sub(mm.min);
+    DIST_VALS.get(d as usize).map_or(1, |&v| i32::from(v))
+}
+
+/// `comp_distance_value`: positive if the second is better.
+fn comp_distance_value(d1: &MinMaxLen, d2: &MinMaxLen, v1: i32, v2: i32) -> i32 {
+    if v2 <= 0 {
+        return -1;
+    }
+    if v1 <= 0 {
+        return 1;
+    }
+
+    let v1 = v1 * distance_value(d1);
+    let v2 = v2 * distance_value(d2);
+
+    if v2 > v1 {
+        1
+    } else if v2 < v1 {
+        -1
+    } else if d2.min < d1.min {
+        1
+    } else if d2.min > d1.min {
+        -1
+    } else {
+        0
+    }
+}
+
+/// `concat_opt_exact`: true if `to` is full.
+fn concat_opt_exact(to: &mut OptStr, add: &OptStr, enc: Encoding) -> bool {
+    let mut full = false;
+    let s = &add.s[..add.len];
+    let mut p = 0;
+    let mut i = to.len;
+    while p < s.len() {
+        let len = enc.mbc_enc_len(s, p);
+        if i + len > OPT_EXACT_MAXLEN {
+            full = true;
+            break;
+        }
+        let n = len.min(s.len() - p);
+        to.s[i..i + n].copy_from_slice(&s[p..p + n]);
+        i += n;
+        p += n;
+    }
+
+    to.len = i;
+    to.reach_end = p == s.len() && add.reach_end;
+
+    let mut anc = OptAnc::concat(to.anc, add.anc, 1, 1);
+    if !to.reach_end {
+        anc.right = 0;
+    }
+    to.anc = anc;
+    full
+}
+
+/// `concat_opt_exact_str`.
+fn concat_opt_exact_str(to: &mut OptStr, s: &[u8], enc: Encoding) {
+    let mut p = 0;
+    let mut i = to.len;
+    while p < s.len() && i < OPT_EXACT_MAXLEN {
+        let len = enc.mbc_enc_len(s, p);
+        if i + len > OPT_EXACT_MAXLEN {
+            break;
+        }
+        let n = len.min(s.len() - p);
+        to.s[i..i + n].copy_from_slice(&s[p..p + n]);
+        i += n;
+        p += n;
+    }
+
+    to.len = i;
+    if p >= s.len() {
+        to.reach_end = true;
+    }
+}
+
+fn alt_merge_opt_exact(to: &mut OptStr, add: &OptStr, enc: Encoding) {
+    if add.len == 0 || to.len == 0 || to.mm != add.mm {
+        *to = OptStr::default();
+        return;
+    }
+
+    let mut i = 0;
+    while i < to.len && i < add.len {
+        if to.s[i] != add.s[i] {
+            break;
+        }
+        let len = enc.mbc_enc_len(&to.s, i);
+        if (1..len).any(|j| to.s.get(i + j) != add.s.get(i + j)) {
+            break;
+        }
+        i += len;
+    }
+    let i = i.min(OPT_EXACT_MAXLEN);
+
+    if !add.reach_end || i < add.len || i < to.len {
+        to.reach_end = false;
+    }
+    to.len = i;
+
+    to.anc.alt_merge(&add.anc);
+    if !to.reach_end {
+        to.anc.right = 0;
+    }
+}
+
+/// `select_opt_exact`: keeps the better of the two in `now`.
+fn select_opt_exact(now: &mut OptStr, alt: &OptStr) {
+    let mut vn = now.len as i32;
+    let mut va = alt.len as i32;
+
+    if va == 0 {
+        return;
+    } else if vn == 0 {
+        *now = *alt;
+        return;
+    } else if vn <= 2 && va <= 2 {
+        // a big value of the table means a low price
+        va = map_position_value(now.s[0]);
+        vn = map_position_value(alt.s[0]);
+
+        if now.len > 1 {
+            vn += 5;
+        }
+        if alt.len > 1 {
+            va += 5;
+        }
+    }
+
+    vn *= 2;
+    va *= 2;
+
+    if comp_distance_value(&now.mm, &alt.mm, vn, va) > 0 {
+        *now = *alt;
+    }
+}
+
+fn add_char_opt_map(m: &mut OptMap, c: u8) {
+    if m.map[c as usize] == 0 {
+        m.map[c as usize] = 1;
+        m.value += map_position_value(c);
+    }
+}
+
+fn select_opt_map(now: &mut OptMap, alt: &OptMap) {
+    const Z: i32 = 1 << 15; // something big
+
+    if alt.value == 0 {
+        return;
+    }
+    if now.value == 0 {
+        *now = *alt;
+        return;
+    }
+
+    let vn = Z / now.value;
+    let va = Z / alt.value;
+    if comp_distance_value(&now.mm, &alt.mm, vn, va) > 0 {
+        *now = *alt;
+    }
+}
+
+fn comp_opt_exact_or_map(e: &OptStr, m: &OptMap) -> i32 {
+    const COMP_EM_BASE: i32 = 20;
+    if m.value <= 0 {
+        return -1;
+    }
+
+    let case_value = 3;
+    let ae = COMP_EM_BASE * e.len as i32 * case_value;
+    let am = COMP_EM_BASE * 5 * 2 / m.value;
+    comp_distance_value(&e.mm, &m.mm, ae, am)
+}
+
+fn alt_merge_opt_map(to: &mut OptMap, add: &OptMap) {
+    if to.value == 0 {
+        return;
+    }
+    if add.value == 0 || to.mm.max < add.mm.min {
+        *to = OptMap::default();
+        return;
+    }
+
+    to.mm.alt_merge(&add.mm);
+
+    let mut val = 0;
+    for i in 0..CHAR_MAP_SIZE {
+        if add.map[i] != 0 {
+            to.map[i] = 1;
+        }
+        if to.map[i] != 0 {
+            val += map_position_value(i as u8);
+        }
+    }
+    to.value = val;
+
+    to.anc.alt_merge(&add.anc);
+}
+
+/// `concat_left_node_opt_info`; `add` is changed as in C.
+fn concat_left_node_opt_info(enc: Encoding, to: &mut OptNode, add: &mut OptNode) {
+    to.anc = OptAnc::concat(to.anc, add.anc, to.len.max, add.len.max);
+
+    if add.sb.len > 0 && to.len.max == 0 {
+        add.sb.anc = OptAnc::concat(to.anc, add.sb.anc, to.len.max, add.len.max);
+    }
+
+    if add.map.value > 0 && to.len.max == 0 && add.map.mm.max == 0 {
+        add.map.anc.left |= to.anc.left;
+    }
+
+    let sb_reach = to.sb.reach_end;
+    let sm_reach = to.sm.reach_end;
+
+    if add.len.max != 0 {
+        to.sb.reach_end = false;
+        to.sm.reach_end = false;
+    }
+
+    if add.sb.len > 0 {
+        if sb_reach {
+            concat_opt_exact(&mut to.sb, &add.sb, enc);
+            add.sb = OptStr::default();
+        } else if sm_reach {
+            concat_opt_exact(&mut to.sm, &add.sb, enc);
+            add.sb = OptStr::default();
+        }
+    }
+    select_opt_exact(&mut to.sm, &add.sb);
+    select_opt_exact(&mut to.sm, &add.sm);
+
+    if to.spr.len > 0 {
+        if add.len.max > 0 {
+            let spr = to.spr;
+            if spr.mm.max == 0 {
+                select_opt_exact(&mut to.sb, &spr);
+            } else {
+                select_opt_exact(&mut to.sm, &spr);
+            }
+        }
+    } else if add.spr.len > 0 {
+        to.spr = add.spr;
+    }
+
+    select_opt_map(&mut to.map, &add.map);
+    to.len.add(&add.len);
+}
+
+fn alt_merge_node_opt_info(to: &mut OptNode, add: &OptNode, enc: Encoding) {
+    to.anc.alt_merge(&add.anc);
+    alt_merge_opt_exact(&mut to.sb, &add.sb, enc);
+    alt_merge_opt_exact(&mut to.sm, &add.sm, enc);
+    alt_merge_opt_exact(&mut to.spr, &add.spr, enc);
+    alt_merge_opt_map(&mut to.map, &add.map);
+    to.len.alt_merge(&add.len);
+}
+
+/// `set_sunday_quick_search_or_bmh_skip_table`, without case expansion. Returns the offset.
+fn set_skip_table(enc: Encoding, s: &[u8], skip: &mut [u8; CHAR_MAP_SIZE]) -> Result<i32, i32> {
+    let mut offset = enc.skip_offset() as i32;
+    if offset == 7 {
+        // ENC_SKIP_OFFSET_1_OR_0
+        let mut p = 0;
+        loop {
+            let len = enc.mbc_enc_len(s, p);
+            if p + len >= s.len() {
+                offset = i32::from(len == 1);
+                break;
+            }
+            p += len;
+        }
+    }
+
+    let len = s.len() as i32;
+    if len + offset >= 255 {
+        return Err(ONIGERR_PARSER_BUG);
+    }
+
+    skip.fill((len + offset) as u8);
+
+    let mut p = 0;
+    while p < s.len() {
+        let clen = enc.mbc_enc_len(s, p).min(s.len() - p);
+        let len = (s.len() - p) as i32;
+        for j in 0..clen {
+            let z = len - j as i32 + (offset - 1);
+            if z <= 0 {
+                break;
+            }
+            skip[s[p + j] as usize] = z as u8;
+        }
+        p += clen;
+    }
+    Ok(offset)
+}
+
+impl Compiler<'_> {
+    /// `node_max_byte_len`.
+    fn node_max_byte_len(&mut self, node: NodeId) -> OnigLen {
+        let mut len: OnigLen = 0;
+        match &self.env.tree[node].kind {
+            NodeKind::List(_) => {
+                let mut next = Some(node);
+                while let Some(n) = next {
+                    let c = self.env.tree[n].cons();
+                    let tmax = self.node_max_byte_len(c.car);
+                    len = distance_add(len, tmax);
+                    next = c.cdr;
+                }
+            }
+            NodeKind::Alt(_) => {
+                let mut next = Some(node);
+                while let Some(n) = next {
+                    let c = self.env.tree[n].cons();
+                    len = len.max(self.node_max_byte_len(c.car));
+                    next = c.cdr;
+                }
+            }
+            NodeKind::String(s) => len = s.s.len() as OnigLen,
+            NodeKind::Ctype(_) | NodeKind::CClass(_) => {
+                len = self.env.enc.max_enc_len() as OnigLen;
+            }
+            NodeKind::BackRef(br) => {
+                let n = &self.env.tree[node];
+                if !n.has_status(ND_ST_CHECKER) {
+                    if n.has_status(ND_ST_RECURSION) {
+                        if n.has_status(ND_ST_NEST_LEVEL) {
+                            len = INFINITE_LEN;
+                        }
+                    } else {
+                        for i in 0..br.backs.len() {
+                            let back = self.env.tree[node].backref().backs[i];
+                            if let Ok(mem) = self.mem_node(back) {
+                                len = len.max(self.node_max_byte_len(mem));
+                            }
+                        }
+                    }
+                }
+            }
+            NodeKind::Call(c) => {
+                if self.env.tree[node].has_status(ND_ST_RECURSION) {
+                    len = INFINITE_LEN;
+                } else if let Some(body) = c.body {
+                    len = self.node_max_byte_len(body);
+                }
+            }
+            NodeKind::Quant(q) => {
+                let (upper, body) = (q.upper, q.body);
+                if let (true, Some(body)) = (upper != 0, body) {
+                    len = self.node_max_byte_len(body);
+                    if len != 0 {
+                        len = if upper != INFINITE_REPEAT {
+                            distance_multiply(len, upper)
+                        } else {
+                            INFINITE_LEN
+                        };
+                    }
+                }
+            }
+            NodeKind::Bag(_) => len = self.node_max_byte_len_bag(node),
+            NodeKind::Anchor(_) | NodeKind::Gimmick(_) => {}
+        }
+        len
+    }
+
+    fn node_max_byte_len_bag(&mut self, node: NodeId) -> OnigLen {
+        let Some(body) = self.env.tree[node].body() else {
+            return 0;
+        };
+        let n = &self.env.tree[node];
+        if memory_regnum(n).is_some() {
+            if n.has_status(ND_ST_FIXED_MAX) {
+                return n.bag().max_len;
+            }
+            if n.has_status(ND_ST_MARK1) {
+                return INFINITE_LEN;
+            }
+            self.env.tree[node].status |= ND_ST_MARK1;
+            let len = self.node_max_byte_len(body);
+            self.env.tree[node].status &= !ND_ST_MARK1;
+
+            self.env.tree[node].bag_mut().max_len = len;
+            self.env.tree[node].status |= ND_ST_FIXED_MAX;
+            return len;
+        }
+
+        let Some((then, els)) = if_else_parts(n) else {
+            return self.node_max_byte_len(body);
+        };
+        let mut len = self.node_max_byte_len(body);
+        if let Some(then) = then {
+            len = distance_add(len, self.node_max_byte_len(then));
+        }
+        let elen = match els {
+            Some(els) => self.node_max_byte_len(els),
+            None => 0,
+        };
+        len.max(elen)
+    }
+
+    /// `optimize_nodes`; `mm` is the position of `node` in the match.
+    fn optimize_nodes(
+        &mut self,
+        node: NodeId,
+        opt: &mut OptNode,
+        mm: MinMaxLen,
+    ) -> Result<(), i32> {
+        opt.reset(mm);
+
+        match &self.env.tree[node].kind {
+            NodeKind::List(_) => self.optimize_list(node, opt, mm),
+            NodeKind::Alt(_) => self.optimize_alt(node, opt, mm),
+            NodeKind::String(s) => {
+                concat_opt_exact_str(&mut opt.sb, &s.s, self.reg.enc);
+                if let Some(&c) = s.s.first() {
+                    add_char_opt_map(&mut opt.map, c);
+                }
+                let len = s.s.len() as OnigLen;
+                opt.len = MinMaxLen { min: len, max: len };
+                Ok(())
+            }
+            NodeKind::CClass(cc) => {
+                // no need to check ignore case (set in tune_tree())
+                if cc.mbuf.is_some() || cc.is_not() {
+                    opt.len = MinMaxLen {
+                        min: self.reg.enc.min_enc_len() as OnigLen,
+                        max: self.reg.enc.max_enc_len() as OnigLen,
+                    };
+                } else {
+                    for i in 0..SINGLE_BYTE_SIZE {
+                        if bitset_at(&cc.bs, i) {
+                            add_char_opt_map(&mut opt.map, i as u8);
+                        }
+                    }
+                    opt.len = MinMaxLen { min: 1, max: 1 };
+                }
+                Ok(())
+            }
+            NodeKind::Ctype(_) => {
+                self.optimize_ctype(node, opt);
+                Ok(())
+            }
+            NodeKind::Anchor(_) => self.optimize_anchor(node, opt, mm),
+            NodeKind::BackRef(_) => {
+                if !self.env.tree[node].has_status(ND_ST_CHECKER) {
+                    let min = self.node_min_byte_len(node);
+                    let max = self.node_max_byte_len(node);
+                    opt.len = MinMaxLen { min, max };
+                }
+                Ok(())
+            }
+            NodeKind::Call(c) => {
+                if self.env.tree[node].has_status(ND_ST_RECURSION) {
+                    opt.len = MinMaxLen {
+                        min: 0,
+                        max: INFINITE_LEN,
+                    };
+                    Ok(())
+                } else {
+                    let body = c.body.ok_or(ONIGERR_PARSER_BUG)?;
+                    self.optimize_nodes(body, opt, mm)
+                }
+            }
+            NodeKind::Quant(_) => self.optimize_quant(node, opt, mm),
+            NodeKind::Bag(_) => self.optimize_bag(node, opt, mm),
+            NodeKind::Gimmick(_) => Ok(()),
+        }
+    }
+
+    fn optimize_list(&mut self, node: NodeId, opt: &mut OptNode, mm: MinMaxLen) -> Result<(), i32> {
+        let mut pos = mm;
+        let mut xo = Box::new(OptNode::default());
+        let mut next = Some(node);
+        while let Some(n) = next {
+            let c = self.env.tree[n].cons();
+            self.optimize_nodes(c.car, &mut xo, pos)?;
+            pos.add(&xo.len);
+            concat_left_node_opt_info(self.reg.enc, opt, &mut xo);
+            next = c.cdr;
+        }
+        Ok(())
+    }
+
+    fn optimize_alt(&mut self, node: NodeId, opt: &mut OptNode, mm: MinMaxLen) -> Result<(), i32> {
+        let mut xo = Box::new(OptNode::default());
+        let mut next = Some(node);
+        while let Some(n) = next {
+            let c = self.env.tree[n].cons();
+            self.optimize_nodes(c.car, &mut xo, mm)?;
+            if n == node {
+                *opt = *xo;
+            } else {
+                alt_merge_node_opt_info(opt, &xo, self.reg.enc);
+            }
+            next = c.cdr;
+        }
+        Ok(())
+    }
+
+    fn optimize_ctype(&mut self, node: NodeId, opt: &mut OptNode) {
+        let enc = self.reg.enc;
+        let c = self.env.tree[node].ctype();
+        let max = enc.max_enc_len() as OnigLen;
+        let min;
+
+        if max == 1 {
+            min = 1;
+            if c.ctype == ONIGENC_CTYPE_WORD as i32 {
+                let range = if c.ascii_mode { 128 } else { SINGLE_BYTE_SIZE };
+                if c.not {
+                    for i in 0..range {
+                        if !enc.is_code_word(i) {
+                            add_char_opt_map(&mut opt.map, i as u8);
+                        }
+                    }
+                    for i in range..SINGLE_BYTE_SIZE {
+                        add_char_opt_map(&mut opt.map, i as u8);
+                    }
+                } else {
+                    for i in 0..range {
+                        if enc.is_code_word(i) {
+                            add_char_opt_map(&mut opt.map, i as u8);
+                        }
+                    }
+                }
+            }
+        } else {
+            min = enc.min_enc_len() as OnigLen;
+        }
+        opt.len = MinMaxLen { min, max };
+    }
+
+    fn optimize_anchor(
+        &mut self,
+        node: NodeId,
+        opt: &mut OptNode,
+        mm: MinMaxLen,
+    ) -> Result<(), i32> {
+        let anchor_type = self.env.tree[node].anchor().anchor_type;
+        match anchor_type {
+            ANCR_BEGIN_BUF | ANCR_BEGIN_POSITION | ANCR_BEGIN_LINE | ANCR_END_BUF
+            | ANCR_SEMI_END_BUF | ANCR_END_LINE | ANCR_PREC_READ_NOT | ANCR_LOOK_BEHIND => {
+                opt.anc.add(anchor_type);
+            }
+            ANCR_PREC_READ => {
+                let body = self.body(node)?;
+                let mut xo = Box::new(OptNode::default());
+                self.optimize_nodes(body, &mut xo, mm)?;
+                if xo.sb.len > 0 {
+                    opt.spr = xo.sb;
+                } else if xo.sm.len > 0 {
+                    opt.spr = xo.sm;
+                }
+                opt.spr.reach_end = false;
+
+                if xo.map.value > 0 {
+                    opt.map = xo.map;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn optimize_quant(
+        &mut self,
+        node: NodeId,
+        opt: &mut OptNode,
+        mm: MinMaxLen,
+    ) -> Result<(), i32> {
+        let q = self.env.tree[node].quant();
+        let (lower, upper, greedy) = (q.lower, q.upper, q.greedy);
+
+        // Issue #175, ex. /\g<1>{0}(?<=|())/: empty and unused nodes in look-behind are
+        // removed in tune_look_behind(), so the body is not looked at.
+        if upper == 0 {
+            opt.len = MinMaxLen::default();
+            return Ok(());
+        }
+
+        let body = self.body(node)?;
+        let mut xo = Box::new(OptNode::default());
+        self.optimize_nodes(body, &mut xo, mm)?;
+
+        if lower > 0 {
+            *opt = *xo;
+            if xo.sb.len > 0 && xo.sb.reach_end {
+                let mut i = 2;
+                while i <= lower && opt.sb.len < OPT_EXACT_MAXLEN {
+                    if concat_opt_exact(&mut opt.sb, &xo.sb, self.reg.enc) {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i < lower {
+                    opt.sb.reach_end = false;
+                }
+            }
+
+            if lower != upper {
+                opt.sb.reach_end = false;
+                opt.sm.reach_end = false;
+            }
+            if lower > 1 {
+                opt.sm.reach_end = false;
+            }
+        }
+
+        let max = if upper == INFINITE_REPEAT {
+            let n = &self.env.tree[body];
+            if mm.max == 0
+                && greedy
+                && matches!(&n.kind, NodeKind::Ctype(c) if c.ctype == CTYPE_ANYCHAR)
+            {
+                opt.anc.add(if n.has_status(ND_ST_MULTILINE) {
+                    ANCR_ANYCHAR_INF_ML
+                } else {
+                    ANCR_ANYCHAR_INF
+                });
+            }
+            if xo.len.max > 0 {
+                INFINITE_LEN
+            } else {
+                0
+            }
+        } else {
+            distance_multiply(xo.len.max, upper)
+        };
+
+        let min = distance_multiply(xo.len.min, lower);
+        opt.len = MinMaxLen { min, max };
+        Ok(())
+    }
+
+    fn optimize_bag(&mut self, node: NodeId, opt: &mut OptNode, mm: MinMaxLen) -> Result<(), i32> {
+        let body = self.body(node)?;
+        match self.env.tree[node].bag().bag {
+            BagType::StopBacktrack | BagType::Option { .. } => self.optimize_nodes(body, opt, mm),
+            BagType::Memory { regnum, .. } => {
+                let b = self.env.tree[node].bag_mut();
+                b.opt_count = b.opt_count.saturating_add(1);
+                if b.opt_count > MAX_ND_OPT_INFO_REF_COUNT {
+                    let n = &self.env.tree[node];
+                    opt.len = MinMaxLen {
+                        min: if n.has_status(ND_ST_FIXED_MIN) {
+                            n.bag().min_len
+                        } else {
+                            0
+                        },
+                        max: if n.has_status(ND_ST_FIXED_MAX) {
+                            n.bag().max_len
+                        } else {
+                            INFINITE_LEN
+                        },
+                    };
+                    return Ok(());
+                }
+                self.optimize_nodes(body, opt, mm)?;
+                if opt.anc.is_set(ANCR_ANYCHAR_INF_MASK)
+                    && mem_status_at0(self.env.backrefed_mem, regnum)
+                {
+                    opt.anc.remove(ANCR_ANYCHAR_INF_MASK);
+                }
+                Ok(())
+            }
+            BagType::IfElse { then, els } => {
+                // nothing is known without an Else
+                let Some(els) = els else {
+                    return Ok(());
+                };
+                let mut pos = mm;
+                let mut xo = Box::new(OptNode::default());
+                self.optimize_nodes(body, &mut xo, pos)?;
+                pos.add(&xo.len);
+                concat_left_node_opt_info(self.reg.enc, opt, &mut xo);
+                if let Some(then) = then {
+                    self.optimize_nodes(then, &mut xo, pos)?;
+                    concat_left_node_opt_info(self.reg.enc, opt, &mut xo);
+                }
+                self.optimize_nodes(els, &mut xo, mm)?;
+                alt_merge_node_opt_info(opt, &xo, self.reg.enc);
+                Ok(())
+            }
+        }
+    }
+
+    fn set_optimize_exact(&mut self, e: &OptStr) -> Result<(), i32> {
+        if e.len == 0 {
+            return Ok(());
+        }
+        let enc = self.reg.enc;
+        let s = &e.s[..e.len];
+        self.re.exact = s.to_vec();
+
+        let allow_reverse = enc.is_allowed_reverse_match(s, 0, s.len());
+
+        if e.len >= 2 || allow_reverse {
+            self.re.map_offset = set_skip_table(enc, s, &mut self.re.map)?;
+            self.re.optimize = if allow_reverse {
+                OptimizeType::StrFast
+            } else {
+                OptimizeType::StrFastStepForward
+            };
+        } else {
+            self.re.optimize = OptimizeType::Str;
+        }
+
+        self.re.dist_min = e.mm.min;
+        self.re.dist_max = e.mm.max;
+
+        if self.re.dist_min != INFINITE_LEN {
+            self.re.threshold_len = self.re.dist_min.wrapping_add(e.len as OnigLen) as i32;
+        }
+        Ok(())
+    }
+
+    fn set_optimize_map(&mut self, m: &OptMap) {
+        self.re.map = m.map;
+        self.re.optimize = OptimizeType::Map;
+        self.re.dist_min = m.mm.min;
+        self.re.dist_max = m.mm.max;
+
+        if self.re.dist_min != INFINITE_LEN {
+            let min = self.reg.enc.min_enc_len() as OnigLen;
+            self.re.threshold_len = self.re.dist_min.wrapping_add(min) as i32;
+        }
+    }
+
+    fn set_sub_anchor(&mut self, anc: OptAnc) {
+        self.re.sub_anchor |= anc.left & ANCR_BEGIN_LINE;
+        self.re.sub_anchor |= anc.right & ANCR_END_LINE;
+    }
+
+    /// `set_optimize_info_from_tree`.
+    pub(super) fn set_optimize_info_from_tree(&mut self, root: NodeId) -> Result<(), i32> {
+        let mut opt = Box::new(OptNode::default());
+        self.optimize_nodes(root, &mut opt, MinMaxLen::default())?;
+
+        self.re.anchor = opt.anc.left
+            & (ANCR_BEGIN_BUF
+                | ANCR_BEGIN_POSITION
+                | ANCR_ANYCHAR_INF
+                | ANCR_ANYCHAR_INF_ML
+                | ANCR_LOOK_BEHIND);
+
+        if opt.anc.left & (ANCR_LOOK_BEHIND | ANCR_PREC_READ_NOT) != 0 {
+            self.re.anchor &= !ANCR_ANYCHAR_INF_ML;
+        }
+
+        self.re.anchor |= opt.anc.right & (ANCR_END_BUF | ANCR_SEMI_END_BUF | ANCR_PREC_READ_NOT);
+
+        if self.re.anchor & (ANCR_END_BUF | ANCR_SEMI_END_BUF) != 0 {
+            self.re.anc_dist_min = opt.len.min;
+            self.re.anc_dist_max = opt.len.max;
+        }
+
+        if opt.sb.len > 0 || opt.sm.len > 0 {
+            let sm = opt.sm;
+            select_opt_exact(&mut opt.sb, &sm);
+            if opt.map.value > 0 && comp_opt_exact_or_map(&opt.sb, &opt.map) > 0 {
+                self.set_optimize_map(&opt.map);
+                self.set_sub_anchor(opt.map.anc);
+            } else {
+                self.set_optimize_exact(&opt.sb)?;
+                self.set_sub_anchor(opt.sb.anc);
+            }
+        } else if opt.map.value > 0 {
+            self.set_optimize_map(&opt.map);
+            self.set_sub_anchor(opt.map.anc);
+        } else {
+            self.re.sub_anchor |= opt.anc.left & ANCR_BEGIN_LINE;
+            if opt.len.max == 0 {
+                self.re.sub_anchor |= opt.anc.right & ANCR_END_LINE;
+            }
+        }
+        Ok(())
+    }
+}

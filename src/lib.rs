@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 extern crate alloc;
 
+pub mod compile;
 pub mod enc;
 pub mod error;
 pub mod parse;
