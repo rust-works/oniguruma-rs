@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Compares the port's parser with reference/src's on many patterns. Linux; needs gcc.
+"""Compares the port's parser or compiler with reference/src's on many patterns. Linux; needs gcc.
 
-    tools/parse_diff.py [--count N] [--seed S] [--show N]
+    tools/parse_diff.py [--compile] [--count N] [--seed S] [--show N]
 
 Exits 1 on a difference. A pattern that crashes the C is counted and left out: there is no
 answer to compare with.
@@ -17,15 +17,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'target', 'reference')
 
 
-def build():
+def build(name):
     subprocess.run([os.path.join(ROOT, 'tools', 'build_reference.sh')], check=True)
     subprocess.run(['gcc', '-std=gnu17', '-O1', '-g', '-Wall', '-Itools/c', '-Ireference/src',
-                    'tools/c/parse_dump.c', os.path.join(OUT, 'libonig.a'), '-o',
-                    os.path.join(OUT, 'parse_dump')], cwd=ROOT, check=True)
+                    'tools/c/%s.c' % name, os.path.join(OUT, 'libonig.a'), '-o',
+                    os.path.join(OUT, name)], cwd=ROOT, check=True)
     # Overflow is a bug in the port even where the answer happens to agree.
     env = dict(os.environ, CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS='true',
                CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS='true')
-    subprocess.run(['cargo', 'build', '-q', '--release', '--example', 'parse_dump'], cwd=ROOT,
+    subprocess.run(['cargo', 'build', '-q', '--release', '--example', name], cwd=ROOT,
                    check=True, env=env)
 
 
@@ -49,13 +49,15 @@ def main():
     ap.add_argument('--count', type=int, default=200000)
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--show', type=int, default=15)
+    ap.add_argument('--compile', action='store_true', help='compare what onig_compile makes')
     args = ap.parse_args()
-    build()
+    name = 'compile_dump' if args.compile else 'parse_dump'
+    build(name)
 
     all_cases = list(cases(args.count, args.seed))
     lines = ['%s %d %d %s\n' % (e, o, d, p.hex() or '-') for e, o, d, p in all_cases]
-    c = run(os.path.join(OUT, 'parse_dump'), lines)
-    rs = run(os.path.join(ROOT, 'target', 'release', 'examples', 'parse_dump'), lines)
+    c = run(os.path.join(OUT, name), lines)
+    rs = run(os.path.join(ROOT, 'target', 'release', 'examples', name), lines)
 
     crashes, diffs, trees, codes = [], [], 0, set()
     for case, a, b in zip(all_cases, c, rs):
@@ -69,7 +71,7 @@ def main():
         if a != b:
             diffs.append((case, a, b))
 
-    print('%d cases, %d parsed, %d distinct error codes, %d C crashes, %d differences'
+    print('%d cases, %d accepted, %d distinct error codes, %d C crashes, %d differences'
           % (len(all_cases), trees, len(codes), len(crashes), len(diffs)))
     print('error codes:', sorted(codes))
     for case in crashes[:5]:

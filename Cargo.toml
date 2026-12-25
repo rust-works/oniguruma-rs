@@ -15,3 +15,8 @@ include = ["/src/**/*", "/Cargo.toml", "/LICENSE", "/README.md"]
 [[example]]
 name = "parse_dump"
 path = "tools/parse_dump.rs"
+
+# The port's side of tools/parse_diff.py --compile.
+[[example]]
+name = "compile_dump"
+path = "tools/compile_dump.rs"
