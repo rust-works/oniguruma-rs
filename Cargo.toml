@@ -25,3 +25,13 @@ path = "tools/compile_dump.rs"
 [[example]]
 name = "search_dump"
 path = "tools/search_dump.rs"
+
+# The port's side of tools/bench.py.
+[[example]]
+name = "bench"
+path = "tools/bench.rs"
+
+# What the consumer builds with; a library's own profile does not reach its users.
+[profile.release]
+lto = "fat"
+codegen-units = 1
