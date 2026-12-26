@@ -111,6 +111,55 @@ impl Compiler<'_> {
         self.re.ops.push(op);
     }
 
+    // The operations around a body, added out of line: in a build without optimization every
+    // `Op` that a function makes has its own place in its frame, and those that compile a body
+    // recurse.
+
+    #[inline(never)]
+    fn add_push(&mut self, addr: i32) {
+        self.add_op(Op::Push { addr });
+    }
+
+    #[inline(never)]
+    fn add_jump(&mut self, addr: i32) {
+        self.add_op(Op::Jump { addr });
+    }
+
+    #[inline(never)]
+    fn add_mark(&mut self, id: i32, save_pos: bool) {
+        self.add_op(Op::Mark { id, save_pos });
+    }
+
+    #[inline(never)]
+    fn add_cut_to_mark(&mut self, id: i32, restore_pos: bool) {
+        self.add_op(Op::CutToMark { id, restore_pos });
+    }
+
+    /// The push of a greedy loop, which may look at the first byte of the body or of what
+    /// follows the loop.
+    #[inline(never)]
+    fn add_loop_push(
+        &mut self,
+        addr: i32,
+        head_exact: Option<NodeId>,
+        next_head_exact: Option<NodeId>,
+    ) {
+        let op = if let Some(h) = head_exact {
+            Op::PushOrJumpExact1 {
+                addr,
+                c: self.first_byte(h),
+            }
+        } else if let Some(n) = next_head_exact {
+            Op::PushIfPeekNext {
+                addr,
+                c: self.first_byte(n),
+            }
+        } else {
+            Op::Push { addr }
+        };
+        self.add_op(op);
+    }
+
     /// `compile_length_tree`.
     pub(super) fn compile_length_tree(&mut self, node: NodeId) -> Result<i32, i32> {
         match &self.env.tree[node].kind {
@@ -580,9 +629,7 @@ impl Compiler<'_> {
             Plan::Zero => {
                 if self.env.tree[node].quant().include_referred != 0 {
                     // /(?<n>..){0}/
-                    self.add_op(Op::Jump {
-                        addr: tlen.wrapping_add(1),
-                    });
+                    self.add_jump(tlen.wrapping_add(1));
                     self.compile_tree(body)
                 } else {
                     Ok(())
@@ -590,10 +637,8 @@ impl Compiler<'_> {
             }
             Plan::Expand => self.compile_expanded(node, body, tlen),
             Plan::LazyOption => {
-                self.add_op(Op::Push { addr: 2 });
-                self.add_op(Op::Jump {
-                    addr: tlen.wrapping_add(1),
-                });
+                self.add_push(2);
+                self.add_jump(tlen.wrapping_add(1));
                 self.compile_tree(body)
             }
             Plan::Range => self.compile_range_repeat(node, tlen),
@@ -632,39 +677,20 @@ impl Compiler<'_> {
         };
 
         if lower == 1 && tlen > QUANTIFIER_EXPAND_LIMIT_SIZE as i32 {
-            self.add_op(Op::Jump { addr: 2 });
+            self.add_jump(2);
         } else {
             self.compile_tree_n_times(body, lower)?;
         }
 
         if greedy {
             let addr = mod_tlen.wrapping_add(2);
-            let op = if let Some(h) = head_exact {
-                Op::PushOrJumpExact1 {
-                    addr,
-                    c: self.first_byte(h),
-                }
-            } else if let Some(n) = next_head_exact {
-                Op::PushIfPeekNext {
-                    addr,
-                    c: self.first_byte(n),
-                }
-            } else {
-                Op::Push { addr }
-            };
-            self.add_op(op);
+            self.add_loop_push(addr, head_exact, next_head_exact);
             self.compile_quant_body_with_empty_check(node)?;
-            self.add_op(Op::Jump {
-                addr: mod_tlen.wrapping_add(1).wrapping_neg(),
-            });
+            self.add_jump(mod_tlen.wrapping_add(1).wrapping_neg());
         } else {
-            self.add_op(Op::Jump {
-                addr: mod_tlen.wrapping_add(1),
-            });
+            self.add_jump(mod_tlen.wrapping_add(1));
             self.compile_quant_body_with_empty_check(node)?;
-            self.add_op(Op::Push {
-                addr: mod_tlen.wrapping_neg(),
-            });
+            self.add_push(mod_tlen.wrapping_neg());
         }
         Ok(())
     }
@@ -745,17 +771,13 @@ impl Compiler<'_> {
 
             let len = self.compile_length_tree(body).unwrap_or_else(|e| e);
             if regnum == 0 {
-                self.add_op(Op::Jump {
-                    addr: len.wrapping_add(2),
-                });
+                self.add_jump(len.wrapping_add(2));
                 self.compile_tree(body)?;
                 self.add_op(Op::Return);
                 return Ok(());
             }
             // MEM_START, the body, MEM_END and RETURN
-            self.add_op(Op::Jump {
-                addr: len.wrapping_add(4),
-            });
+            self.add_jump(len.wrapping_add(4));
         }
 
         self.add_op(if mem_status_at0(self.re.push_mem_start, regnum) {
@@ -789,26 +811,16 @@ impl Compiler<'_> {
             self.compile_tree_n_times(body, lower)?;
             let len = self.compile_length_tree(body)?;
 
-            self.add_op(Op::Push {
-                addr: len.wrapping_add(3),
-            });
+            self.add_push(len.wrapping_add(3));
             self.compile_tree(body)?;
             self.add_op(Op::Pop);
-            self.add_op(Op::Jump {
-                addr: len.wrapping_add(2).wrapping_neg(),
-            });
+            self.add_jump(len.wrapping_add(2).wrapping_neg());
         } else {
             let body = self.body(node)?;
             let id = self.env.id_entry();
-            self.add_op(Op::Mark {
-                id,
-                save_pos: false,
-            });
+            self.add_mark(id, false);
             self.compile_tree(body)?;
-            self.add_op(Op::CutToMark {
-                id,
-                restore_pos: false,
-            });
+            self.add_cut_to_mark(id, false);
         }
         Ok(())
     }
@@ -822,26 +834,17 @@ impl Compiler<'_> {
         let cond = self.body(node)?;
         let id = self.env.id_entry();
 
-        self.add_op(Op::Mark {
-            id,
-            save_pos: false,
-        });
+        self.add_mark(id, false);
 
         let cond_len = self.compile_length_tree(cond)?;
         let then_len = match then {
             Some(then) => self.compile_length_tree(then)?,
             None => 0,
         };
-        self.add_op(Op::Push {
-            addr: cond_len.wrapping_add(then_len).wrapping_add(3),
-        });
+        self.add_push(cond_len.wrapping_add(then_len).wrapping_add(3));
 
-        let cut = Op::CutToMark {
-            id,
-            restore_pos: false,
-        };
         self.compile_tree(cond)?;
-        self.add_op(cut.clone());
+        self.add_cut_to_mark(id, false);
 
         if let Some(then) = then {
             self.compile_tree(then)?;
@@ -851,10 +854,8 @@ impl Compiler<'_> {
             Some(els) => self.compile_length_tree(els)?,
             None => 0,
         };
-        self.add_op(Op::Jump {
-            addr: else_len.wrapping_add(2),
-        });
-        self.add_op(cut);
+        self.add_jump(else_len.wrapping_add(2));
+        self.add_cut_to_mark(id, false);
 
         if let Some(els) = els {
             self.compile_tree(els)?;
@@ -900,12 +901,9 @@ impl Compiler<'_> {
     fn compile_prec_read(&mut self, node: NodeId) -> Result<(), i32> {
         let body = self.body(node)?;
         let id = self.env.id_entry();
-        self.add_op(Op::Mark { id, save_pos: true });
+        self.add_mark(id, true);
         self.compile_tree(body)?;
-        self.add_op(Op::CutToMark {
-            id,
-            restore_pos: true,
-        });
+        self.add_cut_to_mark(id, true);
         Ok(())
     }
 
@@ -913,13 +911,8 @@ impl Compiler<'_> {
         let body = self.body(node)?;
         let len = self.compile_length_tree(body)?;
         let id = self.env.id_entry();
-        self.add_op(Op::Push {
-            addr: len.wrapping_add(5),
-        });
-        self.add_op(Op::Mark {
-            id,
-            save_pos: false,
-        });
+        self.add_push(len.wrapping_add(5));
+        self.add_mark(id, false);
         self.compile_tree(body)?;
         self.add_op(Op::PopToMark { id });
         self.add_op(Op::Pop);
@@ -976,20 +969,14 @@ impl Compiler<'_> {
 
         if min == max {
             let id = self.env.id_entry();
-            self.add_op(Op::Mark {
-                id,
-                save_pos: false,
-            });
+            self.add_mark(id, false);
             self.add_op(Op::StepBackStart {
                 initial: min,
                 remaining: 0,
                 addr: 1,
             });
             self.compile_tree(body)?;
-            self.add_op(Op::CutToMark {
-                id,
-                restore_pos: false,
-            });
+            self.add_cut_to_mark(id, false);
             return Ok(());
         }
 
@@ -999,12 +986,9 @@ impl Compiler<'_> {
         let mid1 = self.save_right_range();
         self.update_var(UPDATE_VAR_RIGHT_RANGE_TO_S, 0, false);
         let mid2 = self.env.id_entry();
-        self.add_op(Op::Mark {
-            id: mid2,
-            save_pos: false,
-        });
-        self.add_op(Op::Push { addr: 2 });
-        self.add_op(Op::Jump { addr: 3 });
+        self.add_mark(mid2, false);
+        self.add_push(2);
+        self.add_jump(3);
         self.restore_right_range(mid1, false);
         self.add_op(Op::Fail);
 
@@ -1019,10 +1003,7 @@ impl Compiler<'_> {
         self.add_op(Op::CheckPosition {
             kind: CheckPositionType::CurrentRightRange,
         });
-        self.add_op(Op::CutToMark {
-            id: mid2,
-            restore_pos: false,
-        });
+        self.add_cut_to_mark(mid2, false);
         self.restore_right_range(mid1, true);
         Ok(())
     }
@@ -1035,13 +1016,8 @@ impl Compiler<'_> {
 
         if min == max {
             let id = self.env.id_entry();
-            self.add_op(Op::Mark {
-                id,
-                save_pos: false,
-            });
-            self.add_op(Op::Push {
-                addr: len.wrapping_add(4),
-            });
+            self.add_mark(id, false);
+            self.add_push(len.wrapping_add(4));
             self.add_op(Op::StepBackStart {
                 initial: min,
                 remaining: 0,
@@ -1057,10 +1033,7 @@ impl Compiler<'_> {
         let mid1 = self.save_right_range();
         self.update_var(UPDATE_VAR_RIGHT_RANGE_TO_S, 0, false);
         let mid2 = self.env.id_entry();
-        self.add_op(Op::Mark {
-            id: mid2,
-            save_pos: false,
-        });
+        self.add_mark(mid2, false);
 
         let stopper = self.env.flags & PE_FLAG_HAS_ABSENT_STOPPER != 0;
         let mut addr = len.wrapping_add(8);

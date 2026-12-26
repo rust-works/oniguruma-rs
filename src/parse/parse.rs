@@ -336,8 +336,6 @@ impl Parser<'_> {
                 return Ok((self.env.tree.node_new_empty(), tok.typ));
             }
 
-            let mut parse_depth = self.env.parse_depth;
-            let options = self.env.options;
             let np;
             // Set when the token after the term has already been fetched.
             let mut fetched: Option<Result<TokenSyms, i32>> = None;
@@ -379,223 +377,254 @@ impl Parser<'_> {
                     np = node;
                 }
 
-                TokenSyms::SubexpClose => {
-                    if !self
-                        .env
-                        .syntax
-                        .is_behavior(ONIG_SYN_ALLOW_UNMATCHED_CLOSE_SUBEXP)
-                    {
-                        return Err(ONIGERR_UNMATCHED_CLOSE_PARENTHESIS);
-                    }
-                    if tok.escaped {
-                        let (node, r) = self.crude_byte_term(tok, tok.code as u8, src)?;
-                        np = node;
-                        fetched = Some(r);
-                    } else {
-                        let (node, r) = self.string_term(tok, src)?;
-                        np = node;
-                        fetched = Some(Ok(r));
-                    }
-                }
+                _ => (np, fetched) = self.plain_term(tok, src)?,
+            }
 
-                TokenSyms::String => {
+            // `re_entry` and `repeat`
+            let r = match fetched {
+                Some(r) => r?,
+                None => self.fetch_token(tok, src)?,
+            };
+            return self.quantified(tok, src, np, r, group);
+        }
+    }
+
+    /// The terms of `prs_exp` that are not groups, and the token after the term where it has
+    /// been fetched. Apart, as `quantified` is, so that their locals are not in the frame of
+    /// `prs_exp`, which recurses once per nested group.
+    #[inline(never)]
+    fn plain_term(
+        &mut self,
+        tok: &mut PToken,
+        src: &mut usize,
+    ) -> Result<(NodeId, Option<Result<TokenSyms, i32>>), i32> {
+        let options = self.env.options;
+        let np;
+        let mut fetched = None;
+        match tok.typ {
+            TokenSyms::SubexpClose => {
+                if !self
+                    .env
+                    .syntax
+                    .is_behavior(ONIG_SYN_ALLOW_UNMATCHED_CLOSE_SUBEXP)
+                {
+                    return Err(ONIGERR_UNMATCHED_CLOSE_PARENTHESIS);
+                }
+                if tok.escaped {
+                    let (node, r) = self.crude_byte_term(tok, tok.code as u8, src)?;
+                    np = node;
+                    fetched = Some(r);
+                } else {
                     let (node, r) = self.string_term(tok, src)?;
                     np = node;
                     fetched = Some(Ok(r));
                 }
+            }
 
-                TokenSyms::CrudeByte => {
-                    let (node, r) = self.crude_byte_term(tok, tok.byte, src)?;
-                    np = node;
-                    fetched = Some(r);
+            TokenSyms::String => {
+                let (node, r) = self.string_term(tok, src)?;
+                np = node;
+                fetched = Some(Ok(r));
+            }
+
+            TokenSyms::CrudeByte => {
+                let (node, r) = self.crude_byte_term(tok, tok.byte, src)?;
+                np = node;
+                fetched = Some(r);
+            }
+
+            TokenSyms::CodePoint => {
+                let mut buf = [0u8; ONIGENC_CODE_TO_MBC_MAXLEN];
+                let len = self.env.enc.code_to_mbclen(tok.code);
+                if len < 0 {
+                    return Err(len);
                 }
+                let len = self.env.enc.code_to_mbc(tok.code, &mut buf);
+                np = self
+                    .env
+                    .tree
+                    .node_new_str_with_options(&buf[..len.max(0) as usize], options);
+            }
 
-                TokenSyms::CodePoint => {
-                    let mut buf = [0u8; ONIGENC_CODE_TO_MBC_MAXLEN];
-                    let len = self.env.enc.code_to_mbclen(tok.code);
-                    if len < 0 {
-                        return Err(len);
-                    }
-                    let len = self.env.enc.code_to_mbc(tok.code, &mut buf);
+            TokenSyms::QuoteOpen => {
+                let end_op = [self.env.syntax.meta_char_table.esc, u32::from(b'E')];
+                let end = self.s.len();
+                let qstart = *src;
+                let (qend, nextp) = self
+                    .find_str_position(&end_op, qstart, end)
+                    .unwrap_or((end, end));
+                np = self
+                    .env
+                    .tree
+                    .node_new_str_with_options(&self.s[qstart..qend], options);
+                *src = nextp;
+            }
+
+            TokenSyms::CharType => match tok.prop.ctype {
+                ONIGENC_CTYPE_WORD => {
                     np = self
                         .env
                         .tree
-                        .node_new_str_with_options(&buf[..len.max(0) as usize], options);
+                        .node_new_ctype(tok.prop.ctype as i32, tok.prop.not, options);
                 }
-
-                TokenSyms::QuoteOpen => {
-                    let end_op = [self.env.syntax.meta_char_table.esc, u32::from(b'E')];
-                    let end = self.s.len();
-                    let qstart = *src;
-                    let (qend, nextp) = self
-                        .find_str_position(&end_op, qstart, end)
-                        .unwrap_or((end, end));
-                    np = self
-                        .env
-                        .tree
-                        .node_new_str_with_options(&self.s[qstart..qend], options);
-                    *src = nextp;
-                }
-
-                TokenSyms::CharType => match tok.prop.ctype {
-                    ONIGENC_CTYPE_WORD => {
-                        np = self.env.tree.node_new_ctype(
-                            tok.prop.ctype as i32,
-                            tok.prop.not,
-                            options,
-                        );
+                ONIGENC_CTYPE_SPACE | ONIGENC_CTYPE_DIGIT | ONIGENC_CTYPE_XDIGIT => {
+                    let mut cc = CClassNode::default();
+                    self.env
+                        .add_ctype_to_cc(&mut cc, tok.prop.ctype as i32, false)?;
+                    if tok.prop.not {
+                        cc.set_not();
                     }
-                    ONIGENC_CTYPE_SPACE | ONIGENC_CTYPE_DIGIT | ONIGENC_CTYPE_XDIGIT => {
-                        let mut cc = CClassNode::default();
-                        self.env
-                            .add_ctype_to_cc(&mut cc, tok.prop.ctype as i32, false)?;
-                        if tok.prop.not {
-                            cc.set_not();
-                        }
-                        np = self.env.tree.add(NodeKind::CClass(cc));
-                    }
-                    _ => return Err(ONIGERR_PARSER_BUG),
-                },
-
-                TokenSyms::CharProperty => np = self.prs_char_property(tok, src)?,
-
-                TokenSyms::OpenCc => np = self.prs_cc_exp(tok, src)?,
-
-                TokenSyms::Anychar => np = self.env.tree.node_new_anychar(options),
-
-                TokenSyms::AnycharAnytime => {
-                    let any = self.env.tree.node_new_anychar(options);
-                    let qn = self.env.tree.node_new_quantifier(0, INFINITE_REPEAT, false);
-                    self.env.tree[qn].set_body(Some(any));
-                    np = qn;
+                    np = self.env.tree.add(NodeKind::CClass(cc));
                 }
+                _ => return Err(ONIGERR_PARSER_BUG),
+            },
 
-                TokenSyms::Backref => {
-                    np = self.env.node_new_backref(
-                        &tok.backref.refs,
-                        tok.backref.by_name,
-                        tok.backref.exist_level,
-                        tok.backref.level,
-                    );
+            TokenSyms::CharProperty => np = self.prs_char_property(tok, src)?,
+
+            TokenSyms::OpenCc => np = self.prs_cc_exp(tok, src)?,
+
+            TokenSyms::Anychar => np = self.env.tree.node_new_anychar(options),
+
+            TokenSyms::AnycharAnytime => {
+                let any = self.env.tree.node_new_anychar(options);
+                let qn = self.env.tree.node_new_quantifier(0, INFINITE_REPEAT, false);
+                self.env.tree[qn].set_body(Some(any));
+                np = qn;
+            }
+
+            TokenSyms::Backref => {
+                np = self.env.node_new_backref(
+                    &tok.backref.refs,
+                    tok.backref.by_name,
+                    tok.backref.exist_level,
+                    tok.backref.level,
+                );
+            }
+
+            TokenSyms::Call => {
+                let gnum = tok.call.gnum;
+                np = self.env.tree.add(NodeKind::Call(CallNode {
+                    body: None,
+                    by_number: tok.call.by_number,
+                    called_gnum: gnum,
+                    name: tok.call.name,
+                    name_end: tok.call.name_end,
+                    entry_count: 1,
+                }));
+                self.env.num_call += 1;
+                if tok.call.by_number && gnum == 0 {
+                    self.env.flags |= PE_FLAG_HAS_CALL_ZERO;
                 }
+            }
 
-                TokenSyms::Call => {
-                    let gnum = tok.call.gnum;
-                    np = self.env.tree.add(NodeKind::Call(CallNode {
-                        body: None,
-                        by_number: tok.call.by_number,
-                        called_gnum: gnum,
-                        name: tok.call.name,
-                        name_end: tok.call.name_end,
-                        entry_count: 1,
-                    }));
-                    self.env.num_call += 1;
-                    if tok.call.by_number && gnum == 0 {
-                        self.env.flags |= PE_FLAG_HAS_CALL_ZERO;
-                    }
-                }
+            TokenSyms::Anchor => {
+                np = self
+                    .env
+                    .tree
+                    .node_new_anchor_with_options(tok.anchor, options);
+            }
 
-                TokenSyms::Anchor => {
-                    np = self
-                        .env
-                        .tree
-                        .node_new_anchor_with_options(tok.anchor, options);
-                }
-
-                TokenSyms::Repeat | TokenSyms::Interval => {
+            TokenSyms::Repeat | TokenSyms::Interval => {
+                if self
+                    .env
+                    .syntax
+                    .is_behavior(ONIG_SYN_CONTEXT_INDEP_REPEAT_OPS)
+                {
                     if self
                         .env
                         .syntax
-                        .is_behavior(ONIG_SYN_CONTEXT_INDEP_REPEAT_OPS)
+                        .is_behavior(ONIG_SYN_CONTEXT_INVALID_REPEAT_OPS)
                     {
-                        if self
-                            .env
-                            .syntax
-                            .is_behavior(ONIG_SYN_CONTEXT_INVALID_REPEAT_OPS)
-                        {
-                            return Err(ONIGERR_TARGET_OF_REPEAT_OPERATOR_NOT_SPECIFIED);
-                        }
-                        np = self.env.tree.node_new_empty();
-                    } else {
-                        let (node, r) = self.string_term(tok, src)?;
-                        np = node;
-                        fetched = Some(Ok(r));
+                        return Err(ONIGERR_TARGET_OF_REPEAT_OPERATOR_NOT_SPECIFIED);
                     }
-                }
-
-                TokenSyms::Keep => np = self.env.node_new_keep(),
-                TokenSyms::GeneralNewline => np = self.env.node_new_general_newline()?,
-                TokenSyms::NoNewline => np = self.env.tree.node_new_no_newline(),
-                TokenSyms::TrueAnychar => np = self.env.tree.node_new_true_anychar(),
-                TokenSyms::TextSegment => np = self.make_text_segment(),
-
-                _ => return Err(ONIGERR_PARSER_BUG),
-            }
-
-            // `re_entry` and `repeat`
-            let mut r = match fetched {
-                Some(r) => r?,
-                None => self.fetch_token(tok, src)?,
-            };
-
-            let mut root = np;
-            let mut tp = Slot::Root;
-            while matches!(r, TokenSyms::Repeat | TokenSyms::Interval) {
-                let current = match tp {
-                    Slot::Root => root,
-                    Slot::Car(n) => self.env.tree[n].cons().car,
-                };
-                if self.env.tree.is_invalid_quantifier_target(current) {
-                    return Err(ONIGERR_TARGET_OF_REPEAT_OPERATOR_INVALID);
-                }
-
-                self.inc_parse_depth(&mut parse_depth)?;
-
-                let mut qn = self.env.tree.node_new_quantifier(
-                    tok.repeat.lower,
-                    tok.repeat.upper,
-                    r == TokenSyms::Interval,
-                );
-                self.env.tree[qn].quant_mut().greedy = tok.repeat.greedy;
-                let target = if group == 2 {
-                    self.env.tree.node_drop_group(current)
+                    np = self.env.tree.node_new_empty();
                 } else {
-                    current
-                };
-                let split = self.assign_quantifier_body(qn, target, group)?;
-
-                if tok.repeat.possessive {
-                    qn = self.env.tree.node_new_stop_backtrack(Some(qn));
+                    let (node, r) = self.string_term(tok, src)?;
+                    np = node;
+                    fetched = Some(Ok(r));
                 }
-
-                let replacement = match split {
-                    0 => qn,
-                    // x{1,1} ==> x
-                    1 => target,
-                    // split case: /abc+/
-                    _ => {
-                        let tmp = self.env.tree.onig_node_new_list(qn, None);
-                        let list = self.env.tree.onig_node_new_list(current, Some(tmp));
-                        match tp {
-                            Slot::Root => root = list,
-                            Slot::Car(n) => self.env.tree[n].cons_mut().car = list,
-                        }
-                        tp = Slot::Car(tmp);
-                        group = 0;
-                        r = self.fetch_token(tok, src)?;
-                        continue;
-                    }
-                };
-                match tp {
-                    Slot::Root => root = replacement,
-                    Slot::Car(n) => self.env.tree[n].cons_mut().car = replacement,
-                }
-                group = 0;
-                r = self.fetch_token(tok, src)?;
             }
 
-            return Ok((root, r));
+            TokenSyms::Keep => np = self.env.node_new_keep(),
+            TokenSyms::GeneralNewline => np = self.env.node_new_general_newline()?,
+            TokenSyms::NoNewline => np = self.env.tree.node_new_no_newline(),
+            TokenSyms::TrueAnychar => np = self.env.tree.node_new_true_anychar(),
+            TokenSyms::TextSegment => np = self.make_text_segment(),
+
+            _ => return Err(ONIGERR_PARSER_BUG),
         }
+        Ok((np, fetched))
+    }
+
+    /// The `repeat` label: the quantifiers after the term `np`, where `r` is the token after
+    /// it. `group` is 1 for a group and 2 for one at the head of a group.
+    #[inline(never)]
+    fn quantified(
+        &mut self,
+        tok: &mut PToken,
+        src: &mut usize,
+        np: NodeId,
+        mut r: TokenSyms,
+        mut group: i32,
+    ) -> Result<(NodeId, TokenSyms), i32> {
+        let mut parse_depth = self.env.parse_depth;
+        let mut root = np;
+        let mut tp = Slot::Root;
+        while matches!(r, TokenSyms::Repeat | TokenSyms::Interval) {
+            let current = match tp {
+                Slot::Root => root,
+                Slot::Car(n) => self.env.tree[n].cons().car,
+            };
+            if self.env.tree.is_invalid_quantifier_target(current) {
+                return Err(ONIGERR_TARGET_OF_REPEAT_OPERATOR_INVALID);
+            }
+
+            self.inc_parse_depth(&mut parse_depth)?;
+
+            let mut qn = self.env.tree.node_new_quantifier(
+                tok.repeat.lower,
+                tok.repeat.upper,
+                r == TokenSyms::Interval,
+            );
+            self.env.tree[qn].quant_mut().greedy = tok.repeat.greedy;
+            let target = if group == 2 {
+                self.env.tree.node_drop_group(current)
+            } else {
+                current
+            };
+            let split = self.assign_quantifier_body(qn, target, group)?;
+
+            if tok.repeat.possessive {
+                qn = self.env.tree.node_new_stop_backtrack(Some(qn));
+            }
+
+            let replacement = match split {
+                0 => qn,
+                // x{1,1} ==> x
+                1 => target,
+                // split case: /abc+/
+                _ => {
+                    let tmp = self.env.tree.onig_node_new_list(qn, None);
+                    let list = self.env.tree.onig_node_new_list(current, Some(tmp));
+                    match tp {
+                        Slot::Root => root = list,
+                        Slot::Car(n) => self.env.tree[n].cons_mut().car = list,
+                    }
+                    tp = Slot::Car(tmp);
+                    group = 0;
+                    r = self.fetch_token(tok, src)?;
+                    continue;
+                }
+            };
+            match tp {
+                Slot::Root => root = replacement,
+                Slot::Car(n) => self.env.tree[n].cons_mut().car = replacement,
+            }
+            group = 0;
+            r = self.fetch_token(tok, src)?;
+        }
+
+        Ok((root, r))
     }
 
     /// The `tk_byte` label: a run of ordinary characters.

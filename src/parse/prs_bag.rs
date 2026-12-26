@@ -348,7 +348,6 @@ impl Parser<'_> {
         term: TokenSyms,
         p: &mut usize,
     ) -> Result<NodeId, i32> {
-        let syn = self.env.syntax;
         if self.pend(*p) {
             return Err(ONIGERR_END_PATTERN_IN_GROUP);
         }
@@ -358,8 +357,70 @@ impl Parser<'_> {
             return Err(ONIGERR_END_PATTERN_IN_GROUP);
         }
 
-        // None is `any_condition`.
-        let mut condition: Option<(NodeId, bool)> = None;
+        let condition = self.if_condition(c, cpos, p)?;
+        let (condition, condition_is_checker) = match condition {
+            Some(found) => found,
+            None => {
+                *p = cpos;
+                self.fetch_token(tok, p)?;
+                (self.prs_alts(tok, term, p, false)?, false)
+            }
+        };
+
+        if self.pend(*p) {
+            return Err(ONIGERR_END_PATTERN_IN_GROUP);
+        }
+
+        if self.peek_is(*p, b')') {
+            // case: empty body: make backref checker
+            if !condition_is_checker {
+                return Err(ONIGERR_INVALID_IF_ELSE_SYNTAX);
+            }
+            self.inc(p);
+            return Ok(condition);
+        }
+
+        // if-else
+        let mut then_is_empty = false;
+        if self.peek_is(*p, b'|') {
+            self.inc(p);
+            then_is_empty = true;
+        }
+
+        self.fetch_token(tok, p)?;
+        let target = self.prs_alts(tok, term, p, true)?;
+
+        let (then, els) = if then_is_empty {
+            (None, Some(target))
+        } else if self.env.tree[target].is_alt() {
+            let ConsAltNode { car, cdr } = self.env.tree[target].cons();
+            let els = cdr.map(|cdr| {
+                let rest = self.env.tree[cdr].cons();
+                if rest.cdr.is_none() {
+                    rest.car
+                } else {
+                    cdr
+                }
+            });
+            (Some(car), els)
+        } else {
+            (Some(target), None)
+        };
+
+        Ok(self.env.tree.node_new_bag_if_else(condition, then, els))
+    }
+
+    /// A condition of `if_else_group` that is no pattern, and whether it is a back reference
+    /// check; `None` is `any_condition`. `c` is at `cpos` and `p` is after it.
+    #[inline(never)]
+    fn if_condition(
+        &mut self,
+        c: OnigCodePoint,
+        cpos: usize,
+        p: &mut usize,
+    ) -> Result<Option<(NodeId, bool)>, i32> {
+        let syn = self.env.syntax;
+        let mut condition = None;
 
         let digit = c < 128 && self.env.enc.is_code_ctype(c, ONIGENC_CTYPE_DIGIT);
         if digit || c == u(b'-') || c == u(b'+') || c == u(b'<') || c == u(b'\'') {
@@ -415,57 +476,7 @@ impl Parser<'_> {
             let node = self.prs_callout_of_name(b')', p)?;
             condition = Some((node, false));
         }
-
-        let (condition, condition_is_checker) = match condition {
-            Some(found) => found,
-            None => {
-                *p = cpos;
-                self.fetch_token(tok, p)?;
-                (self.prs_alts(tok, term, p, false)?, false)
-            }
-        };
-
-        if self.pend(*p) {
-            return Err(ONIGERR_END_PATTERN_IN_GROUP);
-        }
-
-        if self.peek_is(*p, b')') {
-            // case: empty body: make backref checker
-            if !condition_is_checker {
-                return Err(ONIGERR_INVALID_IF_ELSE_SYNTAX);
-            }
-            self.inc(p);
-            return Ok(condition);
-        }
-
-        // if-else
-        let mut then_is_empty = false;
-        if self.peek_is(*p, b'|') {
-            self.inc(p);
-            then_is_empty = true;
-        }
-
-        self.fetch_token(tok, p)?;
-        let target = self.prs_alts(tok, term, p, true)?;
-
-        let (then, els) = if then_is_empty {
-            (None, Some(target))
-        } else if self.env.tree[target].is_alt() {
-            let ConsAltNode { car, cdr } = self.env.tree[target].cons();
-            let els = cdr.map(|cdr| {
-                let rest = self.env.tree[cdr].cons();
-                if rest.cdr.is_none() {
-                    rest.car
-                } else {
-                    cdr
-                }
-            });
-            (Some(car), els)
-        } else {
-            (Some(target), None)
-        };
-
-        Ok(self.env.tree.node_new_bag_if_else(condition, then, els))
+        Ok(condition)
     }
 
     /// The `options_start` label: `c` is the first option letter and `p` is after it.
