@@ -425,6 +425,9 @@ pub(super) fn match_at(msa: &mut MatchArg<'_>, in_right_range: usize, sstart: us
 /// * group numbers below `num_mem + 1`, the length of both capture arrays: checked by
 ///   `verify` for the operations, and the numbers on the stack are those of operations.
 #[allow(unsafe_code, clippy::too_many_lines)]
+// into `match_at`, its one caller: as one function the two are better allocated registers, and
+// an attempt that fails at once, which a scan makes at every position, costs a third less
+#[inline(always)]
 fn run(
     msa: &mut MatchArg<'_>,
     in_right_range: usize,
