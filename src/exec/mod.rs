@@ -44,7 +44,7 @@ impl Region {
     /// `onig_region_resize_clear`.
     #[inline]
     pub(crate) fn resize_clear(&mut self, n: usize) {
-        if self.beg.len() != n {
+        if self.beg.len() != n || self.end.len() != n {
             self.beg.resize(n, 0);
             self.end.resize(n, 0);
         }

@@ -83,8 +83,7 @@ jobs:
       - name: The matcher under Miri
         run: cargo "+$NIGHTLY" miri test --test vm_ops
         env:
-          # The stack holds program positions as addresses.
-          MIRIFLAGS: -Zmiri-permissive-provenance
+          MIRIFLAGS: -Zmiri-strict-provenance
 
   weekly:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

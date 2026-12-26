@@ -1,6 +1,7 @@
 //! The match stack: `StackType` and `stack_double`.
 
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::types::*;
 
@@ -60,7 +61,7 @@ pub(crate) struct Entry {
 ///
 /// `buf` is only reserved to the size C would allocate and is filled as the stack gets there,
 /// so that, as with C's `realloc`, pages that are never reached are never written.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Stack {
     pub(super) buf: Vec<Entry>,
     pub(super) top: usize,
@@ -74,6 +75,15 @@ pub(crate) struct Stack {
     saved: Option<usize>,
     /// `mp->kept_stack_n` and `kept_ptr_num` (patch 0001).
     kept: Option<(usize, usize)>,
+}
+
+/// Without the entries, which hold addresses.
+impl fmt::Debug for Stack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stack")
+            .field("filled", &self.buf.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// `ALLOCA_PTR_NUM_LIMIT`.

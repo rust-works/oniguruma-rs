@@ -274,6 +274,8 @@ pub fn onig_parse_tree(
 ) -> Result<NodeId, i32> {
     reg.num_mem = 0;
     reg.names.clear();
+    reg.callouts.clear();
+    reg.callout_tags.clear();
 
     *env = ParseEnv::new(env.parse_depth_limit);
     env.options = reg.options;

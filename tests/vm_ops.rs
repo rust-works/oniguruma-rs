@@ -1,7 +1,7 @@
 //! Patterns that between them reach the operations of the matcher, which reads its program, its
 //! stack and its captures without bounds checks. Small enough to run under Miri:
 //!
-//!     MIRIFLAGS=-Zmiri-permissive-provenance cargo +nightly miri test --test vm_ops
+//!     MIRIFLAGS=-Zmiri-strict-provenance cargo +nightly miri test --test vm_ops
 
 use oniguruma_rs::types::*;
 use oniguruma_rs::{Regex, Scratch};

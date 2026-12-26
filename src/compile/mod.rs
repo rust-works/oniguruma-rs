@@ -13,6 +13,7 @@ mod passes;
 mod tune;
 
 use alloc::vec::Vec;
+use core::ops::Deref;
 
 use crate::enc::Encoding;
 use crate::error::{onig_error_code_to_str, OnigErrorInfo};
@@ -22,14 +23,34 @@ use crate::types::*;
 
 pub use ops::*;
 
-/// `regex_t` (`struct re_pattern_buffer`) with `extp`.
+/// A compiled pattern: a [`Program`] that has passed `Program::verify`, and that nothing can
+/// change since. The matcher does not check again what `verify` did, so there is no other way to
+/// make one than `Regex::verified` and no way to a `&mut Program` in one.
 #[derive(Debug, Clone)]
-pub struct Regex {
-    /// The byte code. Private to the crate, as `num_mem` and `repeat_range` are: the matcher
-    /// does not check what it takes from them, having had [`Regex::verify`] do so once.
-    pub(crate) ops: Vec<Op>,
+pub struct Regex(Program);
+
+impl Deref for Regex {
+    type Target = Program;
+
+    #[inline(always)]
+    fn deref(&self) -> &Program {
+        &self.0
+    }
+}
+
+impl Regex {
+    fn verified(program: Program) -> Option<Regex> {
+        program.verify().then_some(Regex(program))
+    }
+}
+
+/// `regex_t` (`struct re_pattern_buffer`) with `extp`, as the compiler builds it.
+#[derive(Debug, Clone)]
+pub struct Program {
+    /// The byte code.
+    pub ops: Vec<Op>,
     /// Capture groups, counted from 1.
-    pub(crate) num_mem: i32,
+    pub num_mem: i32,
     /// `OP_REPEAT` ids.
     pub num_repeat: i32,
     /// `OP_EMPTY_CHECK_START` ids.
@@ -41,7 +62,7 @@ pub struct Regex {
     pub push_mem_start: MemStatusType,
     pub push_mem_end: MemStatusType,
     pub stack_pop_level: StackPopLevel,
-    pub(crate) repeat_range: Vec<RepeatRange>,
+    pub repeat_range: Vec<RepeatRange>,
 
     pub enc: Encoding,
     pub options: OnigOptionType,
@@ -91,7 +112,7 @@ impl OnigError {
 pub(crate) struct Compiler<'a> {
     pub(crate) reg: &'a mut ParseReg,
     pub(crate) env: &'a mut ParseEnv,
-    pub(crate) re: Regex,
+    pub(crate) re: Program,
     /// `UnsetAddrList`: the index of an `OP_CALL` and the group it calls.
     pub(crate) unset_addr_list: Vec<(usize, NodeId)>,
 }
@@ -128,7 +149,7 @@ pub fn onig_compile(
 ) -> Result<Regex, OnigError> {
     let enc = reg.enc;
     let mut env = ParseEnv::new(parse_depth_limit);
-    let re = Regex::empty(reg);
+    let re = Program::empty(reg);
     let mut c = Compiler {
         reg,
         env: &mut env,
@@ -154,16 +175,13 @@ pub fn onig_compile(
             re.callouts = core::mem::take(&mut reg.callouts);
             re.callout_tags = core::mem::take(&mut reg.callout_tags);
             re.specialize();
-            if !re.verify() {
-                return Err(OnigError {
-                    code: ONIGERR_PARSER_BUG,
-                    info: OnigErrorInfo {
-                        enc,
-                        par: Vec::new(),
-                    },
-                });
-            }
-            Ok(re)
+            Regex::verified(re).ok_or_else(|| OnigError {
+                code: ONIGERR_PARSER_BUG,
+                info: OnigErrorInfo {
+                    enc,
+                    par: Vec::new(),
+                },
+            })
         }
         // C does not fill in the error string for these.
         Err(code) => Err(OnigError {
@@ -181,9 +199,9 @@ pub fn onig_number_of_captures(reg: &Regex) -> i32 {
     reg.num_mem
 }
 
-impl Regex {
-    fn empty(reg: &ParseReg) -> Regex {
-        Regex {
+impl Program {
+    fn empty(reg: &ParseReg) -> Program {
+        Program {
             ops: Vec::new(),
             num_mem: 0,
             num_repeat: 0,
@@ -264,11 +282,16 @@ impl Regex {
     /// another is one of `ops` (the next one, the last being `End`; the one after that where
     /// an empty loop skips; the targets of jumps, calls and repeats), and every group number
     /// it indexes the captures with is at most `num_mem`.
+    ///
+    /// The numbers of repeats and callouts are checked too, though the matcher indexes with
+    /// those as usual.
     fn verify(&self) -> bool {
         let len = self.ops.len();
         let inside = |i: usize, addr: i32| i.wrapping_add_signed(addr as isize) < len;
         let groups = self.num_mem;
         let group = |n: i32| 0 <= n && n <= groups;
+        let repeat = |id: i32| usize::try_from(id).is_ok_and(|id| id < self.repeat_range.len());
+        let callout = |num: i32| num >= 1 && num as usize <= self.callouts.len();
         groups >= 0
             && matches!(self.ops.last(), Some(Op::End))
             && self.repeat_range.iter().all(|r| r.pcode < len)
@@ -280,9 +303,12 @@ impl Regex {
                 | Op::PushSuper { addr }
                 | Op::PushOrJumpExact1 { addr, .. }
                 | Op::PushIfPeekNext { addr, .. }
-                | Op::Repeat { addr, .. }
-                | Op::RepeatNg { addr, .. }
                 | Op::StepBackStart { addr, .. } => inside(i, addr),
+                Op::Repeat { id, addr } | Op::RepeatNg { id, addr } => {
+                    inside(i, addr) && repeat(id)
+                }
+                Op::RepeatInc { id } | Op::RepeatIncNg { id } => repeat(id),
+                Op::CalloutName { num, .. } => callout(num),
                 Op::Call { addr } => addr < len,
                 Op::EmptyCheckEnd { .. }
                 | Op::EmptyCheckEndMemst { .. }
@@ -406,5 +432,82 @@ impl Compiler<'_> {
             StackPopLevel::Free
         };
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `verify` on `ops` followed by `End`, with two groups and one repeat.
+    fn accepts(ops: &[Op]) -> bool {
+        let reg = onig_reg_init(0, 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG).unwrap();
+        let mut p = Program::empty(&reg);
+        p.ops = ops.to_vec();
+        p.ops.push(Op::End);
+        p.num_mem = 2;
+        p.repeat_range.push(RepeatRange::default());
+        p.verify()
+    }
+
+    #[test]
+    fn verify_refuses_what_the_matcher_would_not_check() {
+        assert!(accepts(&[]));
+        assert!(accepts(&[Op::Jump { addr: 1 }]));
+        for addr in [2, -1, i32::MIN, i32::MAX] {
+            for op in [
+                Op::Jump { addr },
+                Op::Push { addr },
+                Op::PushSuper { addr },
+                Op::PushLoop { addr },
+                Op::PushPopLoop { addr },
+                Op::PushOrJumpExact1 { addr, c: 0 },
+                Op::PushIfPeekNext { addr, c: 0 },
+                Op::Repeat { id: 0, addr },
+                Op::RepeatNg { id: 0, addr },
+                Op::StepBackStart {
+                    initial: 0,
+                    remaining: 0,
+                    addr,
+                },
+            ] {
+                assert!(!accepts(core::slice::from_ref(&op)), "{op:?}");
+            }
+        }
+        for addr in [2, usize::MAX] {
+            assert!(!accepts(&[Op::Call { addr }]));
+        }
+        // skips the operation after it
+        assert!(!accepts(&[Op::EmptyCheckEnd { mem: 0 }]));
+        assert!(accepts(&[Op::EmptyCheckEnd { mem: 0 }, Op::Fail]));
+        for num in [-1, 3] {
+            assert!(!accepts(&[Op::MemStart { num }]));
+            assert!(!accepts(&[Op::MemEndPushRec { num }]));
+            assert!(!accepts(&[Op::BackrefN { n: num }]));
+            assert!(!accepts(&[Op::BackrefCheck {
+                ns: [1, num].into()
+            }]));
+        }
+        assert!(accepts(&[Op::RepeatInc { id: 0 }]));
+        for id in [-1, 1] {
+            assert!(!accepts(&[Op::RepeatInc { id }]));
+        }
+        assert!(!accepts(&[Op::CalloutName { num: 1, id: 1 }]));
+    }
+
+    #[test]
+    fn verify_wants_an_end() {
+        let reg = onig_reg_init(0, 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG).unwrap();
+        let mut p = Program::empty(&reg);
+        assert!(!p.verify());
+        p.ops.push(Op::Fail);
+        assert!(!p.verify());
+    }
+
+    #[test]
+    fn a_failed_compilation_leaves_nothing_for_the_next() {
+        let mut reg = onig_reg_init(0, 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG).unwrap();
+        assert!(onig_compile(&mut reg, b"(*COUNT[t])(", 0).is_err());
+        assert!(onig_compile(&mut reg, b"(*COUNT[t])", 0).is_ok());
     }
 }

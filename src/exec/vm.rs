@@ -413,7 +413,7 @@ pub(super) fn match_at(msa: &mut MatchArg<'_>, in_right_range: usize, sstart: us
 /// The loop keeps the stack's base, top and fill limit and the two capture arrays in locals, and
 /// reads and writes through them without bounds checks. That rests on:
 ///
-/// * `pc` points into `ops` at every fetch: [`Regex::verify`] has checked every jump, call and repeat
+/// * `pc` points into `ops` at every fetch: [`Program::verify`](crate::compile::Program) has checked every jump, call and repeat
 ///   target and every fall through of the program, a position popped off the stack was pushed
 ///   from one of those (or is `FINISH`, which ends the match before the fetch), and `Return`
 ///   asserts what it reads.
@@ -457,7 +457,8 @@ fn run(
     let mut keep = sstart;
     let mut s = sstart;
     let mut right_range = in_right_range;
-    // The program is walked by pointer, and the stack holds positions in it as addresses.
+    // The program is walked by pointer, and the stack holds positions in it as addresses, which
+    // `first.with_addr` makes pointers into `ops` again.
     let first = ops.as_ptr();
     let at = |i: usize| first.wrapping_add(i);
     let mut pc = first;
@@ -497,7 +498,8 @@ fn run(
         ($k:expr) => {{
             let k = $k;
             debug_assert!(k < stk.buf.len());
-            // SAFETY: `k <= top <= buf.len()` and `k` is an index of a written entry.
+            // SAFETY: `k < top <= buf.len()`; or `k` is where the top was before a pop, one
+            // below it.
             unsafe { *base.add(k) }
         }};
     }
@@ -810,7 +812,7 @@ fn run(
                 Op::AnyCharStar => {
                     pc = pc.wrapping_add(1);
                     while s < right_range {
-                        push_alt!(pc as usize, s);
+                        push_alt!(pc.addr(), s);
                         let n = enc.mbc_enc_len(str, s);
                         if s + n > right_range || enc.is_mbc_newline(str, s, end) {
                             break 'fail;
@@ -823,7 +825,7 @@ fn run(
                 Op::AnyCharMlStar => {
                     pc = pc.wrapping_add(1);
                     while s < right_range {
-                        push_alt!(pc as usize, s);
+                        push_alt!(pc.addr(), s);
                         let n = enc.mbc_enc_len(str, s);
                         if n > 1 && s + n > right_range {
                             break 'fail;
@@ -838,7 +840,7 @@ fn run(
                     pc = pc.wrapping_add(1);
                     while s < right_range {
                         if c == byte(str, s) {
-                            push_alt!(pc as usize, s);
+                            push_alt!(pc.addr(), s);
                         }
                         let n = enc.mbc_enc_len(str, s);
                         if s + n > right_range || enc.is_mbc_newline(str, s, end) {
@@ -854,7 +856,7 @@ fn run(
                     pc = pc.wrapping_add(1);
                     while s < right_range {
                         if c == byte(str, s) {
-                            push_alt!(pc as usize, s);
+                            push_alt!(pc.addr(), s);
                         }
                         let n = enc.mbc_enc_len(str, s);
                         if n > 1 && s + n > right_range {
@@ -1265,7 +1267,7 @@ fn run(
                 // operation that follows it. It fails out of the loop as that would, with
                 // the last `ALT` for the pop to take.
                 Op::PushLoop { addr } => {
-                    let exit = rel(pc, *addr) as usize;
+                    let exit = rel(pc, *addr).addr();
                     macro_rules! go_round {
                         ($step:expr) => {
                             loop {
@@ -1300,7 +1302,7 @@ fn run(
                 }
 
                 Op::PushPopLoop { addr } => {
-                    let exit = rel(pc, *addr) as usize;
+                    let exit = rel(pc, *addr).addr();
                     macro_rules! go_round {
                         ($step:expr) => {
                             loop {
@@ -1336,13 +1338,13 @@ fn run(
                 }
 
                 Op::Push { addr } => {
-                    push_alt!(rel(pc, *addr) as usize, s);
+                    push_alt!(rel(pc, *addr).addr(), s);
                     pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
 
                 Op::PushSuper { addr } => {
-                    push!(STK_SUPER_ALT, 0, rel(pc, *addr) as usize, s, 0);
+                    push!(STK_SUPER_ALT, 0, rel(pc, *addr).addr(), s, 0);
                     pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
@@ -1381,7 +1383,7 @@ fn run(
 
                 Op::PushOrJumpExact1 { addr, c } => {
                     if s < right_range && *c == byte(str, s) {
-                        push_alt!(rel(pc, *addr) as usize, s);
+                        push_alt!(rel(pc, *addr).addr(), s);
                         pc = pc.wrapping_add(1);
                     } else {
                         pc = rel(pc, *addr);
@@ -1391,7 +1393,7 @@ fn run(
 
                 Op::PushIfPeekNext { addr, c } => {
                     if s < right_range && *c == byte(str, s) {
-                        push_alt!(rel(pc, *addr) as usize, s);
+                        push_alt!(rel(pc, *addr).addr(), s);
                     }
                     pc = pc.wrapping_add(1);
                     continue 'vm;
@@ -1400,7 +1402,7 @@ fn run(
                 Op::Repeat { id, addr } => {
                     push!(STK_REPEAT_INC, *id as u32, 0, 0, 0);
                     if reg.repeat_range[*id as usize].lower == 0 {
-                        push_alt!(rel(pc, *addr) as usize, s);
+                        push_alt!(rel(pc, *addr).addr(), s);
                     }
                     pc = pc.wrapping_add(1);
                     continue 'vm;
@@ -1409,7 +1411,7 @@ fn run(
                 Op::RepeatNg { id, addr } => {
                     push!(STK_REPEAT_INC, *id as u32, 0, 0, 0);
                     if reg.repeat_range[*id as usize].lower == 0 {
-                        push_alt!(pc.wrapping_add(1) as usize, s);
+                        push_alt!(pc.wrapping_add(1).addr(), s);
                         pc = rel(pc, *addr);
                     } else {
                         pc = pc.wrapping_add(1);
@@ -1434,7 +1436,7 @@ fn run(
                             // end of repeat
                             pc = this.wrapping_add(1);
                         } else if n as i64 >= i64::from(range.lower) {
-                            push_alt!(this.wrapping_add(1) as usize, s);
+                            push_alt!(this.wrapping_add(1).addr(), s);
                             pc = at(range.pcode);
                         } else {
                             pc = at(range.pcode);
@@ -1464,7 +1466,7 @@ fn run(
                     if n as i64 == i64::from(range.upper) {
                         pc = pc.wrapping_add(1);
                     } else if n as i64 >= i64::from(range.lower) {
-                        push_alt!(at(range.pcode) as usize, s);
+                        push_alt!(at(range.pcode).addr(), s);
                         pc = pc.wrapping_add(1);
                     } else {
                         pc = at(range.pcode);
@@ -1477,7 +1479,7 @@ fn run(
                         break 'fail;
                     }
                     nest += 1;
-                    push!(STK_CALL_FRAME, 0, pc.wrapping_add(1) as usize, 0, 0);
+                    push!(STK_CALL_FRAME, 0, pc.wrapping_add(1).addr(), 0, 0);
                     pc = at(*addr);
                     continue 'vm;
                 }
@@ -1498,7 +1500,7 @@ fn run(
                     let ret = entry!(k).a;
                     // no frame would be `FINISH`, at the bottom
                     assert!(ret != FINISH);
-                    pc = ret as *const Op;
+                    pc = first.with_addr(ret);
                     push!(STK_RETURN, 0, 0, 0, 0);
                     nest = nest.wrapping_sub(1);
                     continue 'vm;
@@ -1537,7 +1539,7 @@ fn run(
                         }
                     }
                     if *remaining != 0 {
-                        push!(STK_ALT, *remaining, pc.wrapping_add(1) as usize, s, 0);
+                        push!(STK_ALT, *remaining, pc.wrapping_add(1).addr(), s, 0);
                         pc = rel(pc, *addr);
                     } else {
                         pc = pc.wrapping_add(1);
@@ -1557,7 +1559,7 @@ fn run(
                         None => break 'fail,
                     }
                     if left != 0 {
-                        push!(STK_ALT, left, pc as usize, s, 0);
+                        push!(STK_ALT, left, pc.addr(), s, 0);
                     }
                     pc = pc.wrapping_add(1);
                     continue 'vm;
@@ -1580,7 +1582,8 @@ fn run(
                             }
                         }
                     }
-                    if *restore_pos {
+                    // the compiler has always put a mark there; `k == top` is an empty stack
+                    if *restore_pos && k < top {
                         s = entry!(k).b;
                     }
                     pc = pc.wrapping_add(1);
@@ -1739,7 +1742,7 @@ fn run(
             }
             break 'vm;
         }
-        pc = next as *const Op;
+        pc = first.with_addr(next);
     }
 
     ret!(best_len)
