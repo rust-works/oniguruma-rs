@@ -3,10 +3,14 @@ name = "oniguruma-rs"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89.0"
-description = "A pure Rust port of Oniguruma, matching the commit jq 1.7.1 bundles"
+description = "Pure Rust port of the Oniguruma regex engine, with the behaviour of the commit jq 1.7.1 bundles"
 license = "BSD-2-Clause"
 repository = "https://github.com/rust-works/oniguruma-rs"
-publish = false
+documentation = "https://docs.rs/oniguruma-rs"
+readme = "README.md"
+keywords = ["regex", "oniguruma", "jq", "backtracking", "no_std"]
+categories = ["text-processing", "no-std"]
+# The examples are the tools' and need tools/ and reference/, which are not in the package.
 include = ["/src/**/*", "/Cargo.toml", "/LICENSE", "/README.md"]
 
 [dependencies]

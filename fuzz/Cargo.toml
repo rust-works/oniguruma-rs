@@ -1,0 +1,38 @@
+[package]
+name = "oniguruma-rs-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oniguruma-rs = { path = ".." }
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+# The port alone, for what a sanitizer or an assertion finds.
+[[bin]]
+name = "search"
+path = "fuzz_targets/search.rs"
+test = false
+doc = false
+bench = false
+
+# The port beside reference/src.
+[[bin]]
+name = "diff"
+path = "fuzz_targets/diff.rs"
+test = false
+doc = false
+bench = false

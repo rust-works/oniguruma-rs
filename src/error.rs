@@ -6,91 +6,176 @@ use alloc::vec::Vec;
 
 use crate::enc::Encoding;
 
-/// The return codes, also re-exported by [`crate::types`].
+/// The codes an [`Error`](crate::Error) can carry, by their C names. Each is described by the
+/// message `onig_error_code_to_str` has for it, where `%n` stands for a quoted name.
 pub mod codes {
+    /// Success.
     pub const ONIG_NORMAL: i32 = 0;
+    /// As an error of `Regex::new`: C returns it for a few patterns, such as `(?<=a{0}b{0})`.
     pub const ONIG_VALUE_IS_NOT_SET: i32 = 1;
+    /// `mismatch`
     pub const ONIG_MISMATCH: i32 = -1;
+    /// `no support in this configuration`
     pub const ONIG_NO_SUPPORT_CONFIG: i32 = -2;
+    /// `abort`
     pub const ONIG_ABORT: i32 = -3;
+    /// `fail to memory allocation`
     pub const ONIGERR_MEMORY: i32 = -5;
+    /// `undefined type (bug)`
     pub const ONIGERR_TYPE_BUG: i32 = -6;
+    /// `internal parser error (bug)`
     pub const ONIGERR_PARSER_BUG: i32 = -11;
+    /// `stack error (bug)`
     pub const ONIGERR_STACK_BUG: i32 = -12;
+    /// `undefined bytecode (bug)`
     pub const ONIGERR_UNDEFINED_BYTECODE: i32 = -13;
+    /// `unexpected bytecode (bug)`
     pub const ONIGERR_UNEXPECTED_BYTECODE: i32 = -14;
+    /// `match-stack limit over`
     pub const ONIGERR_MATCH_STACK_LIMIT_OVER: i32 = -15;
+    /// `parse depth limit over`
     pub const ONIGERR_PARSE_DEPTH_LIMIT_OVER: i32 = -16;
+    /// `retry-limit-in-match over`
     pub const ONIGERR_RETRY_LIMIT_IN_MATCH_OVER: i32 = -17;
+    /// `retry-limit-in-search over`
     pub const ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER: i32 = -18;
+    /// `subexp-call-limit-in-search over`
     pub const ONIGERR_SUBEXP_CALL_LIMIT_IN_SEARCH_OVER: i32 = -19;
+    /// `default multibyte-encoding is not set`
     pub const ONIGERR_DEFAULT_ENCODING_IS_NOT_SET: i32 = -21;
+    /// `can't convert to wide-char on specified multibyte-encoding`
     pub const ONIGERR_SPECIFIED_ENCODING_CANT_CONVERT_TO_WIDE_CHAR: i32 = -22;
+    /// `fail to initialize`
     pub const ONIGERR_FAIL_TO_INITIALIZE: i32 = -23;
+    /// `invalid argument`
     pub const ONIGERR_INVALID_ARGUMENT: i32 = -30;
+    /// `end pattern at left brace`
     pub const ONIGERR_END_PATTERN_AT_LEFT_BRACE: i32 = -100;
+    /// `end pattern at left bracket`
     pub const ONIGERR_END_PATTERN_AT_LEFT_BRACKET: i32 = -101;
+    /// `empty char-class`
     pub const ONIGERR_EMPTY_CHAR_CLASS: i32 = -102;
+    /// `premature end of char-class`
     pub const ONIGERR_PREMATURE_END_OF_CHAR_CLASS: i32 = -103;
+    /// `end pattern at escape`
     pub const ONIGERR_END_PATTERN_AT_ESCAPE: i32 = -104;
+    /// `end pattern at meta`
     pub const ONIGERR_END_PATTERN_AT_META: i32 = -105;
+    /// `end pattern at control`
     pub const ONIGERR_END_PATTERN_AT_CONTROL: i32 = -106;
+    /// `invalid meta-code syntax`
     pub const ONIGERR_META_CODE_SYNTAX: i32 = -108;
+    /// `invalid control-code syntax`
     pub const ONIGERR_CONTROL_CODE_SYNTAX: i32 = -109;
+    /// `char-class value at end of range`
     pub const ONIGERR_CHAR_CLASS_VALUE_AT_END_OF_RANGE: i32 = -110;
+    /// `char-class value at start of range`
     pub const ONIGERR_CHAR_CLASS_VALUE_AT_START_OF_RANGE: i32 = -111;
+    /// `unmatched range specifier in char-class`
     pub const ONIGERR_UNMATCHED_RANGE_SPECIFIER_IN_CHAR_CLASS: i32 = -112;
+    /// `target of repeat operator is not specified`
     pub const ONIGERR_TARGET_OF_REPEAT_OPERATOR_NOT_SPECIFIED: i32 = -113;
+    /// `target of repeat operator is invalid`
     pub const ONIGERR_TARGET_OF_REPEAT_OPERATOR_INVALID: i32 = -114;
+    /// `nested repeat operator`
     pub const ONIGERR_NESTED_REPEAT_OPERATOR: i32 = -115;
+    /// `unmatched close parenthesis`
     pub const ONIGERR_UNMATCHED_CLOSE_PARENTHESIS: i32 = -116;
+    /// `end pattern with unmatched parenthesis`
     pub const ONIGERR_END_PATTERN_WITH_UNMATCHED_PARENTHESIS: i32 = -117;
+    /// `end pattern in group`
     pub const ONIGERR_END_PATTERN_IN_GROUP: i32 = -118;
+    /// `undefined group option`
     pub const ONIGERR_UNDEFINED_GROUP_OPTION: i32 = -119;
+    /// `invalid group option`
     pub const ONIGERR_INVALID_GROUP_OPTION: i32 = -120;
+    /// `invalid POSIX bracket type`
     pub const ONIGERR_INVALID_POSIX_BRACKET_TYPE: i32 = -121;
+    /// `invalid pattern in look-behind`
     pub const ONIGERR_INVALID_LOOK_BEHIND_PATTERN: i32 = -122;
+    /// `invalid repeat range {lower,upper}`
     pub const ONIGERR_INVALID_REPEAT_RANGE_PATTERN: i32 = -123;
+    /// `too big number`
     pub const ONIGERR_TOO_BIG_NUMBER: i32 = -200;
+    /// `too big number for repeat range`
     pub const ONIGERR_TOO_BIG_NUMBER_FOR_REPEAT_RANGE: i32 = -201;
+    /// `upper is smaller than lower in repeat range`
     pub const ONIGERR_UPPER_SMALLER_THAN_LOWER_IN_REPEAT_RANGE: i32 = -202;
+    /// `empty range in char class`
     pub const ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS: i32 = -203;
+    /// `mismatch multibyte code length in char-class range`
     pub const ONIGERR_MISMATCH_CODE_LENGTH_IN_CLASS_RANGE: i32 = -204;
+    /// `too many multibyte code ranges are specified`
     pub const ONIGERR_TOO_MANY_MULTI_BYTE_RANGES: i32 = -205;
+    /// `too short multibyte code string`
     pub const ONIGERR_TOO_SHORT_MULTI_BYTE_STRING: i32 = -206;
+    /// `too big backref number`
     pub const ONIGERR_TOO_BIG_BACKREF_NUMBER: i32 = -207;
+    /// `invalid backref number/name`
     pub const ONIGERR_INVALID_BACKREF: i32 = -208;
+    /// `numbered backref/call is not allowed. (use name)`
     pub const ONIGERR_NUMBERED_BACKREF_OR_CALL_NOT_ALLOWED: i32 = -209;
+    /// `too many captures`
     pub const ONIGERR_TOO_MANY_CAPTURES: i32 = -210;
+    /// `too long wide-char value`
     pub const ONIGERR_TOO_LONG_WIDE_CHAR_VALUE: i32 = -212;
+    /// `undefined operator`
     pub const ONIGERR_UNDEFINED_OPERATOR: i32 = -213;
+    /// `group name is empty`
     pub const ONIGERR_EMPTY_GROUP_NAME: i32 = -214;
+    /// `invalid group name <%n>`
     pub const ONIGERR_INVALID_GROUP_NAME: i32 = -215;
+    /// `invalid char in group name <%n>`
     pub const ONIGERR_INVALID_CHAR_IN_GROUP_NAME: i32 = -216;
+    /// `undefined name <%n> reference`
     pub const ONIGERR_UNDEFINED_NAME_REFERENCE: i32 = -217;
+    /// `undefined group <%n> reference`
     pub const ONIGERR_UNDEFINED_GROUP_REFERENCE: i32 = -218;
+    /// `multiplex defined name <%n>`
     pub const ONIGERR_MULTIPLEX_DEFINED_NAME: i32 = -219;
+    /// `multiplex definition name <%n> call`
     pub const ONIGERR_MULTIPLEX_DEFINITION_NAME_CALL: i32 = -220;
+    /// `never ending recursion`
     pub const ONIGERR_NEVER_ENDING_RECURSION: i32 = -221;
+    /// `group number is too big for capture history`
     pub const ONIGERR_GROUP_NUMBER_OVER_FOR_CAPTURE_HISTORY: i32 = -222;
+    /// `invalid character property name {%n}`
     pub const ONIGERR_INVALID_CHAR_PROPERTY_NAME: i32 = -223;
+    /// `invalid if-else syntax`
     pub const ONIGERR_INVALID_IF_ELSE_SYNTAX: i32 = -224;
+    /// `invalid absent group pattern`
     pub const ONIGERR_INVALID_ABSENT_GROUP_PATTERN: i32 = -225;
+    /// `invalid absent group generator pattern`
     pub const ONIGERR_INVALID_ABSENT_GROUP_GENERATOR_PATTERN: i32 = -226;
+    /// `invalid callout pattern`
     pub const ONIGERR_INVALID_CALLOUT_PATTERN: i32 = -227;
+    /// `invalid callout name`
     pub const ONIGERR_INVALID_CALLOUT_NAME: i32 = -228;
+    /// `undefined callout name`
     pub const ONIGERR_UNDEFINED_CALLOUT_NAME: i32 = -229;
+    /// `invalid callout body`
     pub const ONIGERR_INVALID_CALLOUT_BODY: i32 = -230;
+    /// `invalid callout tag name`
     pub const ONIGERR_INVALID_CALLOUT_TAG_NAME: i32 = -231;
+    /// `invalid callout arg`
     pub const ONIGERR_INVALID_CALLOUT_ARG: i32 = -232;
+    /// `invalid code point value`
     pub const ONIGERR_INVALID_CODE_POINT_VALUE: i32 = -400;
+    /// The same code as [`ONIGERR_INVALID_CODE_POINT_VALUE`]: `invalid code point value`.
     pub const ONIGERR_INVALID_WIDE_CHAR_VALUE: i32 = -400;
+    /// `too big wide-char value`
     pub const ONIGERR_TOO_BIG_WIDE_CHAR_VALUE: i32 = -401;
+    /// `not supported encoding combination`
     pub const ONIGERR_NOT_SUPPORTED_ENCODING_COMBINATION: i32 = -402;
+    /// `invalid combination of options`
     pub const ONIGERR_INVALID_COMBINATION_OF_OPTIONS: i32 = -403;
+    /// `undefined error code`, as C words it.
     pub const ONIGERR_TOO_MANY_USER_DEFINED_OBJECTS: i32 = -404;
+    /// `undefined error code`, as C words it.
     pub const ONIGERR_TOO_LONG_PROPERTY_NAME: i32 = -405;
+    /// `very inefficient pattern`
     pub const ONIGERR_VERY_INEFFICIENT_PATTERN: i32 = -406;
+    /// `library is not initialized`
     pub const ONIGERR_LIBRARY_IS_NOT_INITIALIZED: i32 = -500;
 }
 pub use codes::*;

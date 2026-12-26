@@ -7,6 +7,7 @@ pub type OnigCodePoint = u32;
 pub type OnigCtype = u32;
 /// A distance in bytes; `INFINITE_LEN` is unbounded.
 pub type OnigLen = u32;
+/// The type of a set of `ONIG_OPTION_*` bits.
 pub type OnigOptionType = u32;
 pub type OnigCaseFoldType = u32;
 /// One bit per capture group up to 31; bit 0 stands for all the higher ones.
@@ -38,29 +39,50 @@ pub const ONIGENC_CTYPE_ASCII: OnigCtype = 14;
 pub const ONIGENC_MAX_STD_CTYPE: OnigCtype = ONIGENC_CTYPE_ASCII;
 
 // options
+/// The same as [`ONIG_OPTION_NONE`].
 pub const ONIG_OPTION_DEFAULT: OnigOptionType = ONIG_OPTION_NONE;
+/// No options.
 pub const ONIG_OPTION_NONE: OnigOptionType = 0;
+/// `(?i)`: case is ignored, by Unicode case folding.
 pub const ONIG_OPTION_IGNORECASE: OnigOptionType = 1;
+/// `(?x)`: white space and `#` comments in the pattern are ignored.
 pub const ONIG_OPTION_EXTEND: OnigOptionType = ONIG_OPTION_IGNORECASE << 1;
+/// `.` also matches a newline: Perl's `(?s)`.
 pub const ONIG_OPTION_MULTILINE: OnigOptionType = ONIG_OPTION_EXTEND << 1;
+/// `^` and `$` match only at the start of the subject and at its end (or before a newline that
+/// ends it), not at every line. Perl_NG always has it, unless
+/// [`ONIG_OPTION_NEGATE_SINGLELINE`] or `(?m)` takes it away.
 pub const ONIG_OPTION_SINGLELINE: OnigOptionType = ONIG_OPTION_MULTILINE << 1;
+/// Finds the longest match, not the first one that the pattern leads to.
 pub const ONIG_OPTION_FIND_LONGEST: OnigOptionType = ONIG_OPTION_SINGLELINE << 1;
+/// Empty matches are passed over.
 pub const ONIG_OPTION_FIND_NOT_EMPTY: OnigOptionType = ONIG_OPTION_FIND_LONGEST << 1;
+/// Clears [`ONIG_OPTION_SINGLELINE`] where the syntax sets it.
 pub const ONIG_OPTION_NEGATE_SINGLELINE: OnigOptionType = ONIG_OPTION_FIND_NOT_EMPTY << 1;
+/// `(...)` does not capture; only named groups do.
 pub const ONIG_OPTION_DONT_CAPTURE_GROUP: OnigOptionType = ONIG_OPTION_NEGATE_SINGLELINE << 1;
+/// `(...)` captures even in a pattern that has named groups, where by default only those
+/// do. jq always sets it.
 pub const ONIG_OPTION_CAPTURE_GROUP: OnigOptionType = ONIG_OPTION_DONT_CAPTURE_GROUP << 1;
 pub const ONIG_OPTION_NOTBOL: OnigOptionType = ONIG_OPTION_CAPTURE_GROUP << 1;
 pub const ONIG_OPTION_NOTEOL: OnigOptionType = ONIG_OPTION_NOTBOL << 1;
 pub const ONIG_OPTION_POSIX_REGION: OnigOptionType = ONIG_OPTION_NOTEOL << 1;
 pub const ONIG_OPTION_CHECK_VALIDITY_OF_STRING: OnigOptionType = ONIG_OPTION_POSIX_REGION << 1;
+/// `(?I)`: only ASCII letters are matched without regard to case.
 pub const ONIG_OPTION_IGNORECASE_IS_ASCII: OnigOptionType =
     ONIG_OPTION_CHECK_VALIDITY_OF_STRING << 3;
+/// `(?W)`: `\w`, `\b` and `[[:word:]]` are ASCII only.
 pub const ONIG_OPTION_WORD_IS_ASCII: OnigOptionType = ONIG_OPTION_IGNORECASE_IS_ASCII << 1;
+/// `(?D)`: `\d` and `[[:digit:]]` are ASCII only.
 pub const ONIG_OPTION_DIGIT_IS_ASCII: OnigOptionType = ONIG_OPTION_WORD_IS_ASCII << 1;
+/// `(?S)`: `\s` and `[[:space:]]` are ASCII only.
 pub const ONIG_OPTION_SPACE_IS_ASCII: OnigOptionType = ONIG_OPTION_DIGIT_IS_ASCII << 1;
+/// `(?P)`: all the POSIX brackets, `\w`, `\d` and `\s` are ASCII only.
 pub const ONIG_OPTION_POSIX_IS_ASCII: OnigOptionType = ONIG_OPTION_SPACE_IS_ASCII << 1;
+/// `(?y{g})`: `\X` and `\y` go by extended grapheme clusters, as they do by default.
 pub const ONIG_OPTION_TEXT_SEGMENT_EXTENDED_GRAPHEME_CLUSTER: OnigOptionType =
     ONIG_OPTION_POSIX_IS_ASCII << 1;
+/// `(?y{w})`: `\X` and `\y` go by words.
 pub const ONIG_OPTION_TEXT_SEGMENT_WORD: OnigOptionType =
     ONIG_OPTION_TEXT_SEGMENT_EXTENDED_GRAPHEME_CLUSTER << 1;
 pub const ONIG_OPTION_NOT_BEGIN_STRING: OnigOptionType = ONIG_OPTION_TEXT_SEGMENT_WORD << 1;
@@ -77,6 +99,7 @@ pub const ONIG_MAX_CAPTURE_HISTORY_GROUP: i32 = 31;
 pub const ONIG_REGION_NOTPOS: i32 = -1;
 pub const ONIG_NREGION: usize = 10;
 
+/// The parse depth limit of [`Regex::new`](crate::Regex::new).
 pub const DEFAULT_PARSE_DEPTH_LIMIT: u32 = 4096;
 pub const INIT_MATCH_STACK_SIZE: usize = 160;
 /// 0 is unlimited, here and in the three limits below.

@@ -1,6 +1,5 @@
 //! The interface a Rust caller wants: a compiled [`Regex`] that any number of threads can search,
-//! and a [`Scratch`] per searching thread. UTF-8 and Perl_NG, as jq compiles; the parts under
-//! [`crate::compile`] and [`crate::exec`] take other encodings.
+//! and a [`Scratch`] per searching thread. UTF-8 and Perl_NG, as jq compiles.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -18,11 +17,13 @@ pub const ONIGURUMA_VERSION: &str = "6.9.8";
 /// The span of a group as byte offsets into the subject; `None` for one that took no part.
 pub type Span = Option<(usize, usize)>;
 
-/// An Oniguruma error: its code and the message `onig_error_code_to_str` writes, as bytes. A
-/// message that quotes a name can cut it inside a multibyte character.
+/// An Oniguruma error, from compiling a pattern or from a search that ran into a limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
+    /// One of [`codes`](crate::codes), or the code of a `(*ERROR{-n})` in the pattern.
     pub code: i32,
+    /// The message `onig_error_code_to_str` writes. It is bytes because a message that quotes a
+    /// name can cut it inside a multibyte character; `Display` replaces what is not UTF-8.
     pub message: Vec<u8>,
 }
 
@@ -56,12 +57,24 @@ pub struct Regex {
 }
 
 impl Regex {
-    /// `onig_new` with `ONIG_OPTION_*` bits and the C library's default parse depth limit.
+    /// Compiles `pattern` with the [`options`](crate::options) `options`, 0 for none, as
+    /// `onig_new` does, and with the C library's default parse depth limit of 4096.
+    ///
+    /// # Errors
+    ///
+    /// What the C library refuses, with its code and message.
     pub fn new(pattern: &[u8], options: OnigOptionType) -> Result<Self, Error> {
         Self::with_parse_depth_limit(pattern, options, DEFAULT_PARSE_DEPTH_LIMIT)
     }
 
-    /// [`new`](Self::new) with `onig_set_parse_depth_limit`; 0 is the default.
+    /// [`new`](Self::new) with the limit on nesting that is `onig_set_parse_depth_limit` in C;
+    /// 0 is the default. A group takes two levels and a quantifier one. A pattern past the limit
+    /// is refused with [`ONIGERR_PARSE_DEPTH_LIMIT_OVER`](crate::codes::ONIGERR_PARSE_DEPTH_LIMIT_OVER);
+    /// how much stack a limit needs is told in the [crate documentation](crate#untrusted-patterns).
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new).
     pub fn with_parse_depth_limit(
         pattern: &[u8],
         options: OnigOptionType,
@@ -106,7 +119,12 @@ impl Regex {
     }
 
     /// Searches forward from byte `start`, which may be inside a character. Returns the spans of
-    /// the whole match and of each group, or `None` when nothing matches.
+    /// the whole match and of each group, or `None` when nothing matches or `start` is past the end.
+    /// `\K` can move the start of the whole match, and look-behind sees what is before `start`.
+    ///
+    /// # Errors
+    ///
+    /// A limit that was reached (see [`Scratch`]), or a `(*ERROR)` in the pattern.
     pub fn search(&self, subject: &[u8], start: usize) -> Result<Option<Vec<Span>>, Error> {
         let mut scratch = Scratch::new();
         if !self.search_in(&mut scratch, subject, start)? {
@@ -157,13 +175,19 @@ impl Regex {
         .map_err(Error::from_code)
     }
 
-    /// The compiled pattern, for [`onig_search_with_param`].
+    /// The compiled pattern, for the comparison tools.
+    #[doc(hidden)]
     pub fn compiled(&self) -> &compile::Regex {
         &self.re
     }
 }
 
-/// The region, limits and match stack of a search, kept for the next one.
+/// The spans, limits and match stack of a search, kept for the next one. It can serve any number
+/// of patterns in turn.
+///
+/// The match stack that a search has grown is kept, and is not limited again until it
+/// has to grow further. So whether a search runs into [the stack
+/// limit](Self::set_match_stack_limit) can depend on the searches before it.
 #[derive(Debug, Clone, Default)]
 pub struct Scratch {
     region: Region,
@@ -171,6 +195,7 @@ pub struct Scratch {
 }
 
 impl Scratch {
+    /// An empty one, with the default limits.
     pub fn new() -> Self {
         Self::default()
     }
@@ -196,6 +221,7 @@ impl Scratch {
         self.region.num_regs()
     }
 
+    /// Whether there has been no search yet.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

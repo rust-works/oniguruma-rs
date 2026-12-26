@@ -1,6 +1,6 @@
 # Porting rules
 
-The goal is the behaviour of `reference/` (Oniguruma `d2f1a14ced` plus `reference/patches/`), in safe Rust.
+The goal is the behaviour of `reference/` (Oniguruma `d2f1a14ced` plus `reference/patches/`), in Rust that is safe but for the matcher's loop.
 Answers, refusals, error messages and the order errors are found in must be the C library's.
 Translate; do not redesign. Keep quirks and upstream bugs, and keep function names so the two can be read side by side.
 
@@ -37,6 +37,27 @@ Translate; do not redesign. Keep quirks and upstream bugs, and keep function nam
 
 ## Working
 
-- Commit straight to `main` and push after each piece that compiles. There is no CI.
+- Commit straight to `main` and push after each piece that compiles. CI (`.github/workflows/ci.yml`) then runs the tests on
+  x86_64 and aarch64, clippy, rustfmt, the MSRV, a `no_std` target, Miri and the comparisons below with fixed seeds;
+  once a week it runs the comparisons with a new seed.
+- The public API is what `src/lib.rs` documents. The other modules are `#[doc(hidden)]`: public for the tools, and free to change.
 - No AI attribution in commit messages.
 - Keep files under about 3,000 lines.
+
+## Comparing with the C
+
+On Linux, with gcc:
+
+- `tools/parse_diff.py`: the parse tree or the error; with `--compile`, the byte code and the search hints.
+- `tools/search_diff.py`: the result and spans from every start; with `--shared`, one match parameter for all the cases.
+- `cargo +nightly fuzz run diff`: port and C in one process, on inputs that coverage of the port guides (`fuzz/src/lib.rs` has
+  how bytes become patterns). `cargo +nightly fuzz run search` is the port alone under AddressSanitizer.
+- `tools/bench.py`: the speed of both. A change to `src/exec/vm.rs` wants a run before and after.
+
+What any of them finds becomes a test in `tests/`.
+
+## Stack
+
+Parsing and compiling recurse with the nesting of the pattern. `tests/stack_depth.rs` holds that a parse depth limit of 1024 fits a
+2 MiB thread in debug builds too, where every temporary has its own place in the frame: keep what does not recurse
+in functions of its own (`#[inline(never)]`), out of the frames of those that do.
