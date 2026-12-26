@@ -42,3 +42,6 @@ It relies on a check of the program that every compilation ends with, and runs u
 ## Licence
 
 BSD-2-Clause, as Oniguruma is, with its copyright notice: see [LICENSE](LICENSE).
+
+The tables in `src/enc/tables` are derived from the Unicode Character Database, which is under the
+Unicode License v3: see [LICENSE-UNICODE](LICENSE-UNICODE).
