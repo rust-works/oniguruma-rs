@@ -1,0 +1,105 @@
+# Private repository: every job is billed by the started minute, so there are few jobs and each
+# does much. There are no dependencies to cache.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'LICENSE']
+  pull_request:
+    paths-ignore: ['**.md', 'LICENSE']
+  schedule:
+    - cron: '17 3 * * 1' # weekly: the comparison with new random cases
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  MSRV: 1.89.0
+  # Pinned, so that a new nightly does not break the build of an unchanged tree.
+  NIGHTLY: nightly-2026-07-15
+
+jobs:
+  x86_64:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Toolchains
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup toolchain install "$MSRV" --profile minimal
+          rustup default stable
+          rustup target add thumbv7em-none-eabi
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo test --release
+      - name: MSRV
+        run: cargo "+$MSRV" test
+      - name: no_std (a target without std)
+        run: cargo build --lib --release --target thumbv7em-none-eabi
+      - name: Documentation
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Comparison with the C reference
+        run: |
+          python3 tools/parse_diff.py --count 200000
+          python3 tools/parse_diff.py --compile --count 200000
+          python3 tools/search_diff.py --count 60000
+          python3 tools/search_diff.py --count 20000 --shared
+
+  aarch64:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test
+      - run: cargo test --release
+
+  miri:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
+      - name: The matcher under Miri
+        run: cargo "+$NIGHTLY" miri test --test vm_ops
+        env:
+          # The stack holds program positions as addresses.
+          MIRIFLAGS: -Zmiri-permissive-provenance
+
+  weekly:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Comparison with the C reference on new cases
+        env:
+          SEED: ${{ github.run_number }}
+        run: |
+          python3 tools/parse_diff.py --count 1000000 --seed "$SEED"
+          python3 tools/parse_diff.py --compile --count 1000000 --seed "$SEED"
+          python3 tools/search_diff.py --count 500000 --seed "$SEED"
+          python3 tools/search_diff.py --count 100000 --seed "$SEED" --shared
