@@ -124,6 +124,7 @@ AIMED = [p.encode() for p in (
     r'(?<n>x(?<m>a|b|)*\g<n>?y)', r'(?<n>(?<m>a*)*\g<n>?\k<m>)', r'(?<n>(?<m>|a)*?b\g<n>??\k<m+1>)',
     r'(?<n>(?:(?<m>)|(?<o>a))*\k<m>x\g<n>?)', r'(?<n>(?<m>\g<n>?)*z)\k<m>', r'(?<n>(?:a|\g<n>b){0,3}c)',
     r'(?<n>(?:a(?=\g<n>)|b){2,4}?)', r'(?<n>(?>a\g<n>?)b?)', r'(?<n>(?<=a)b|a\g<n>)', r'(?<n>(?~ab)c\g<n>?)',
+    r'\((?<n>\((?:\g<n>)?\))\)', r'(?<n>\(\g<n>?\))', r'(?<n>(?<m>\()\g<n>?\)\k<m+0>?)',
     r'(a*)*\1', r'(a*|b)*\1', r'(?:()|())*\1\2', r'(?:(a)|())*?\2', r'((a)*)*\2', r'(a|()){2,}\2',
     r'(?:(a)|(b)|())*\1\2\3x', r'((?:(a)|b|)*?)\2c', r'(?:(a*)|(b*))+\1\2', r'(?:x()|y()){2,5}\1\2',
     r'(?<n>a)(?<n>b)?\k<n>+', r'(?i)(?<n>a)(?<n>s)\k<n>', r'(?<n>a)|(?<n>b)c\k<n>',
@@ -142,6 +143,10 @@ AIMED_SUBJECTS = ['', 'a', 'b', 'ab', 'aab', 'aabb', 'abab', 'abba', 'aaabbbccc'
                   'xaxbyy', 'aaaa', 'aaabc', 'bbc', 'abbbc', 'aaxy', 'ccd', 'ab\\nabc', '(xax)', 'ssSſ', 'sssß', 'xyxy', 'abcabcabc', 'ababc\n', 'zabc\n', 'abc\nabc', 'aaaxbbbbx',
                   'abccba', 'level', 'xxxabcd@abc', 'ss ß st ﬆ', 'xxあいい', 'ééé', 'aaaaaaaaaaaaaaaaaaaaaaaab',
                   'cccczzzz', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbabc']
+
+
+# Around the nesting limit of calls, 20.
+AIMED_SUBJECTS += ['(' * n + ')' * n for n in range(17, 25)]
 
 
 def subject(r, pat):

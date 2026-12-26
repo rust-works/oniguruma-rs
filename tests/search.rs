@@ -159,3 +159,16 @@ fn one_regex_serves_several_threads() {
         }
     });
 }
+
+/// `DEFAULT_SUBEXP_CALL_MAX_NEST_LEVEL`: past 20 calls inside each other a call fails, as a
+/// mismatch and not an error. The answers are the C library's.
+#[test]
+fn calls_nest_twenty_deep() {
+    let re = compile(r"\A(?<n>\(\g<n>?\))\z");
+    let nested = |n: usize| format!("{}{}", "(".repeat(n), ")".repeat(n));
+    assert_eq!(
+        re.search(nested(20).as_bytes(), 0).unwrap(),
+        Some(vec![Some((0, 40)), Some((0, 40))])
+    );
+    assert_eq!(re.search(nested(21).as_bytes(), 0).unwrap(), None);
+}

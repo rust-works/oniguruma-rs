@@ -21,6 +21,7 @@ const TOKENS: &[&str] = &[
     "(*FAIL)", "(*MISMATCH)", "(*MAX{2})", "(*MAX[t]{3,<})", "(*MAX{t})", "(*MAX{1,X})", "(*COUNT[t]{X})", "(*COUNT[u])",
     "(*TOTAL_COUNT[u]{<})", "(*CMP{t,<,u})", "(*CMP{t,==,1})", "(*CMP{1,>=,2})", "(*ERROR)", "(*ERROR{-3})", "(*ERROR{-1})",
     "(?{c})", "(?{c}[t]<)", "(?{{c}}X)", "(*", "(?@", "(?@<h>", "aaaaaaaa", "abcdefgh", "x", "y", "z",
+    "\\(", "\\)", "(?<n>\\(\\g<n>?\\))",
 ];
 
 /// Pieces of subjects, for the same mode.
@@ -28,7 +29,7 @@ const TOKENS: &[&str] = &[
 const PIECES: &[&[u8]] = &[
     b"a", b"a", b"a", b"b", b"b", b"c", b"ab", b"abc", b"x", b"y", b"z", b"s", b"S", b"ss", b"k", b"K", b"A", b"B", b"0", b"1", b"-",
     b" ", b"\n", b"\r\n", b"\r", b"\t", b"(", b")", b"\x00", b"\xff", b"\x80", b"\xc3", b"\xe3\x81", b"\xf0\x9f", b"\xc0\x80",
-    b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"aaaaaaaa", b"abcdefgh", b"abababab",
+    b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"aaaaaaaa", b"abcdefgh", b"abababab", b"((((((", b"))))))", b"(((((((((((((((((((", b")))))))))))))))))))",
     "é".as_bytes(), "É".as_bytes(), "ß".as_bytes(), "ẞ".as_bytes(), "あ".as_bytes(), "漢".as_bytes(), "ﬀ".as_bytes(),
     "ſ".as_bytes(), "\u{212a}".as_bytes(), "İ".as_bytes(), "ı".as_bytes(), "\u{301}".as_bytes(), "\u{200d}".as_bytes(),
     "\u{1f468}".as_bytes(), "\u{1f1fa}".as_bytes(), "\u{1100}".as_bytes(), "\u{1161}".as_bytes(), "\u{2028}".as_bytes(),
