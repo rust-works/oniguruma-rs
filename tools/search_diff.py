@@ -187,6 +187,9 @@ def cases(count, seed):
             if pool is None:
                 pool = list(compile_cases(20000, seed))
             enc, copt, _, pat = r.choice(pool)
+            # A thousand possessive loops, one in another, take both sides a minute or more to
+            # search with, whatever the retry limit; parse_diff.py has them at full length.
+            pat = re.sub(rb'(?:\*\+){100,}', b'*+' * 100, pat)
         else:
             pat = pattern(r).encode()
             if r.random() < 0.02:
