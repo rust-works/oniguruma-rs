@@ -54,7 +54,7 @@ main(int argc, char** argv)
   pat = (const UChar* )argv[1];
   options = (unsigned int )atoi(argv[2]);
   mode = argv[4][0]; /* w: the whole file, l: each line, c: compile the pattern */
-  seconds = atof(argv[5]);
+  seconds = atof(argv[5]); /* or, negated, how many passes */
 
   onig_initialize(encs, 1);
   if (onig_new(&reg, pat, pat + strlen((const char* )pat), options, ONIG_ENCODING_UTF8,
@@ -98,7 +98,7 @@ main(int argc, char** argv)
     }
     passes++;
     t1 = now();
-  } while (t1 - t0 < seconds);
+  } while (seconds < 0 ? passes < -seconds : t1 - t0 < seconds);
 
   printf("%.1f %ld\n", (t1 - t0) * 1e9 / (double )passes, n);
   return 0;

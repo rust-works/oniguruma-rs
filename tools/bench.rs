@@ -1,5 +1,5 @@
 //! One workload of tools/bench.py with the port: `bench <pattern> <options> <file> <mode>
-//! <seconds>`. Prints the nanoseconds of one pass and a checksum of what it found.
+//! <seconds>`, or a number of passes, negated. Prints the nanoseconds of one pass and a checksum of what it found.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -52,7 +52,12 @@ fn main() {
                 .sum(),
         };
         passes += 1;
-        if t0.elapsed().as_secs_f64() >= seconds {
+        let done = if seconds < 0.0 {
+            passes as f64 >= -seconds
+        } else {
+            t0.elapsed().as_secs_f64() >= seconds
+        };
+        if done {
             break;
         }
     }

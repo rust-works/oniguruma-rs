@@ -54,8 +54,12 @@ impl Region {
     /// `onig_region_clear`.
     #[inline]
     pub(crate) fn clear(&mut self) {
-        for x in self.beg.iter_mut().chain(&mut self.end) {
-            *x = ONIG_REGION_NOTPOS as isize;
+        const NONE: isize = ONIG_REGION_NOTPOS as isize;
+        if let ([b], [e]) = (&mut self.beg[..], &mut self.end[..]) {
+            (*b, *e) = (NONE, NONE);
+        } else {
+            self.beg.fill(NONE);
+            self.end.fill(NONE);
         }
     }
 }

@@ -240,13 +240,14 @@ fn run(out: &mut String, enc: Encoding, options: u32, depth: u32, pattern: &[u8]
     .unwrap();
     hex(out, &re.exact);
     out.push_str(" map=");
-    for b in re.map {
+    let (map, map_offset) = re.map();
+    for b in map {
         write!(out, "{b:02x}").unwrap();
     }
     write!(
         out,
         " off={} dist={},{} names:",
-        re.map_offset, re.dist_min, re.dist_max
+        map_offset, re.dist_min, re.dist_max
     )
     .unwrap();
     for e in re.names() {

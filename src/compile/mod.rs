@@ -22,6 +22,7 @@ use crate::syntax::*;
 use crate::types::*;
 
 pub use ops::*;
+pub use optimize::Exact;
 
 /// A compiled pattern: a [`Program`] that has passed `Program::verify`, and that nothing can
 /// change since. The matcher does not check again what `verify` did, so there is no other way to
@@ -82,10 +83,9 @@ pub struct Program {
     pub anc_dist_max: OnigLen,
     pub sub_anchor: u32,
     /// `exact..exact_end`; empty when there is none.
-    pub exact: Vec<u8>,
-    /// The BMH skip table, or the character map.
-    pub map: [u8; CHAR_MAP_SIZE],
-    pub map_offset: i32,
+    pub exact: Exact,
+    /// Offsets of the two bytes of `exact` that `find_exact` looks for.
+    pub exact_pair: (u8, u8),
     /// The character map as a set, when `optimize` is `Map`.
     pub map_set: BitSet,
     pub dist_min: OnigLen,
@@ -204,6 +204,10 @@ pub fn onig_number_of_captures(reg: &Regex) -> i32 {
     reg.num_mem
 }
 
+/// The options with which a match is not simply the first way through the program.
+pub(crate) const NOT_FIRST_MATCH: OnigOptionType =
+    ONIG_OPTION_FIND_LONGEST | ONIG_OPTION_FIND_NOT_EMPTY | ONIG_OPTION_MATCH_WHOLE_STRING;
+
 impl Program {
     /// For `is_literal`.
     fn only_literal(&self) -> bool {
@@ -217,7 +221,9 @@ impl Program {
             && self.exact.len() == n
             && self.dist_min == 0
             && self.dist_max == 0
+            && self.anchor == 0
             && self.sub_anchor == 0
+            && self.options & NOT_FIRST_MATCH == 0
     }
 
     fn empty(reg: &ParseReg) -> Program {
@@ -244,14 +250,28 @@ impl Program {
             anc_dist_min: 0,
             anc_dist_max: 0,
             sub_anchor: 0,
-            exact: Vec::new(),
-            map: [0; CHAR_MAP_SIZE],
-            map_offset: 0,
+            exact: Exact::default(),
+            exact_pair: (0, 0),
             map_set: BitSet::default(),
             dist_min: 0,
             dist_max: 0,
             callouts: Vec::new(),
             callout_tags: Vec::new(),
+        }
+    }
+
+    /// `map` and `map_offset`: the character map, or the skip table of the quick search. The
+    /// search only needs them for a string that cannot be searched for backward, so they are
+    /// made when they are asked for.
+    pub fn map(&self) -> ([u8; CHAR_MAP_SIZE], i32) {
+        match self.optimize {
+            OptimizeType::StrFast | OptimizeType::StrFastStepForward => {
+                optimize::skip_table(self.enc, &self.exact)
+            }
+            _ => (
+                core::array::from_fn(|c| u8::from(bitset_at(&self.map_set, c as u32))),
+                0,
+            ),
         }
     }
 

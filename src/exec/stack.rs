@@ -113,6 +113,12 @@ impl Stack {
         }
     }
 
+    /// What a search with one match leaves, if the stack never had to grow: `search_start`,
+    /// `match_start`, `match_end` and `search_end`.
+    pub(super) fn search_without_growing(&mut self, ptr_num: usize) {
+        self.kept.get_or_insert((INIT_MATCH_STACK_SIZE, ptr_num));
+    }
+
     /// `STACK_INIT`.
     pub(super) fn match_start(&mut self, ptr_num: usize) -> Result<(), i32> {
         self.top = 0;

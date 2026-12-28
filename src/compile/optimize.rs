@@ -14,6 +14,57 @@ use crate::parse::*;
 use crate::types::*;
 
 const OPT_EXACT_MAXLEN: usize = 24;
+
+/// `exact..exact_end`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Exact {
+    len: u8,
+    s: [u8; OPT_EXACT_MAXLEN],
+}
+
+impl core::ops::Deref for Exact {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.s[..usize::from(self.len)]
+    }
+}
+
+/// The offsets of the two bytes of `s` to look for, the lower one first: those that text has the
+/// fewest of. For one byte they are the same.
+fn rarest_two(s: &[u8]) -> (u8, u8) {
+    /// How common a byte is in text, roughly, and in order only.
+    fn common(c: u8) -> u8 {
+        match c {
+            b' ' | b'e' => 9,
+            b'a' | b'i' | b'n' | b'o' | b'r' | b's' | b't' => 8,
+            b'c' | b'd' | b'h' | b'l' | b'm' | b'u' | b'p' => 6,
+            b'f' | b'g' | b'b' | b'w' | b'y' | b'.' | b',' | b'"' | b'0' | b'1' | b'\n' => 5,
+            b'2'..=b'9' | b'_' | b'-' | b'/' | b':' | b'v' | b'k' => 4,
+            // the lead bytes, of which there are few, and the others in text that has them
+            0xc2..=0xf4 => 7,
+            0x80..=0xbf => 4,
+            b'A'..=b'Z' => 3,
+            _ => 2,
+        }
+    }
+    let (mut a, mut b) = (0, s.len() - 1);
+    if b > 1 {
+        if common(s[a]) < common(s[b]) {
+            core::mem::swap(&mut a, &mut b);
+        }
+        // `a` is not rarer than `b`
+        for i in 1..s.len() - 1 {
+            if common(s[i]) < common(s[b]) {
+                (a, b) = (b, i);
+            } else if common(s[i]) < common(s[a]) {
+                a = i;
+            }
+        }
+    }
+    (a.min(b) as u8, a.max(b) as u8)
+}
 const MAX_ND_OPT_INFO_REF_COUNT: i32 = 5;
 const ANCR_ANYCHAR_INF_MASK: u32 = ANCR_ANYCHAR_INF | ANCR_ANYCHAR_INF_ML;
 
@@ -107,24 +158,13 @@ struct OptStr {
 }
 
 /// `OptMap`: the bytes a match can have at a position.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct OptMap {
     mm: MinMaxLen,
     anc: OptAnc,
     /// Weighted value.
     value: i32,
-    map: [u8; CHAR_MAP_SIZE],
-}
-
-impl Default for OptMap {
-    fn default() -> Self {
-        OptMap {
-            mm: MinMaxLen::default(),
-            anc: OptAnc::default(),
-            value: 0,
-            map: [0; CHAR_MAP_SIZE],
-        }
-    }
+    map: BitSet,
 }
 
 /// `OptNode`.
@@ -341,8 +381,8 @@ fn select_opt_exact(now: &mut OptStr, alt: &OptStr) {
 }
 
 fn add_char_opt_map(m: &mut OptMap, c: u8) {
-    if m.map[c as usize] == 0 {
-        m.map[c as usize] = 1;
+    if !bitset_at(&m.map, u32::from(c)) {
+        bitset_set_bit(&mut m.map, u32::from(c));
         m.value += map_position_value(c);
     }
 }
@@ -389,12 +429,12 @@ fn alt_merge_opt_map(to: &mut OptMap, add: &OptMap) {
     to.mm.alt_merge(&add.mm);
 
     let mut val = 0;
-    for i in 0..CHAR_MAP_SIZE {
-        if add.map[i] != 0 {
-            to.map[i] = 1;
-        }
-        if to.map[i] != 0 {
-            val += map_position_value(i as u8);
+    for (i, (word, &more)) in to.map.iter_mut().zip(&add.map).enumerate() {
+        *word |= more;
+        let mut left = *word;
+        while left != 0 {
+            val += map_position_value((i * 32) as u8 + left.trailing_zeros() as u8);
+            left &= left - 1;
         }
     }
     to.value = val;
@@ -461,7 +501,7 @@ fn alt_merge_node_opt_info(to: &mut OptNode, add: &OptNode, enc: Encoding) {
 }
 
 /// `set_sunday_quick_search_or_bmh_skip_table`, without case expansion. Returns the offset.
-fn set_skip_table(enc: Encoding, s: &[u8], skip: &mut [u8; CHAR_MAP_SIZE]) -> Result<i32, i32> {
+pub(super) fn skip_table(enc: Encoding, s: &[u8]) -> ([u8; CHAR_MAP_SIZE], i32) {
     let mut offset = enc.skip_offset() as i32;
     if offset == 7 {
         // ENC_SKIP_OFFSET_1_OR_0
@@ -476,12 +516,8 @@ fn set_skip_table(enc: Encoding, s: &[u8], skip: &mut [u8; CHAR_MAP_SIZE]) -> Re
         }
     }
 
-    let len = s.len() as i32;
-    if len + offset >= 255 {
-        return Err(ONIGERR_PARSER_BUG);
-    }
-
-    skip.fill((len + offset) as u8);
+    // C refuses a string for which this is more than 254; `OPT_EXACT_MAXLEN` is below that
+    let mut skip = [(s.len() as i32 + offset) as u8; CHAR_MAP_SIZE];
 
     let mut p = 0;
     while p < s.len() {
@@ -496,7 +532,7 @@ fn set_skip_table(enc: Encoding, s: &[u8], skip: &mut [u8; CHAR_MAP_SIZE]) -> Re
         }
         p += clen;
     }
-    Ok(offset)
+    (skip, offset)
 }
 
 impl Compiler<'_> {
@@ -889,19 +925,22 @@ impl Compiler<'_> {
         }
     }
 
-    fn set_optimize_exact(&mut self, e: &OptStr) -> Result<(), i32> {
+    fn set_optimize_exact(&mut self, e: &OptStr) {
         if e.len == 0 {
-            return Ok(());
+            return;
         }
         let enc = self.reg.enc;
         let s = &e.s[..e.len];
-        self.re.exact = s.to_vec();
+        self.re.exact = Exact {
+            len: e.len as u8,
+            s: e.s,
+        };
 
         let allow_reverse = enc.is_allowed_reverse_match(s, 0, s.len());
 
         if e.len >= 2 || allow_reverse {
-            self.re.map_offset = set_skip_table(enc, s, &mut self.re.map)?;
             self.re.optimize = if allow_reverse {
+                self.re.exact_pair = rarest_two(s);
                 OptimizeType::StrFast
             } else {
                 OptimizeType::StrFastStepForward
@@ -916,14 +955,10 @@ impl Compiler<'_> {
         if self.re.dist_min != INFINITE_LEN {
             self.re.threshold_len = self.re.dist_min.wrapping_add(e.len as OnigLen) as i32;
         }
-        Ok(())
     }
 
     fn set_optimize_map(&mut self, m: &OptMap) {
-        self.re.map = m.map;
-        for (c, _) in m.map.iter().enumerate().filter(|(_, &v)| v != 0) {
-            bitset_set_bit(&mut self.re.map_set, c as u32);
-        }
+        self.re.map_set = m.map;
         self.re.optimize = OptimizeType::Map;
         self.re.dist_min = m.mm.min;
         self.re.dist_max = m.mm.max;
@@ -969,7 +1004,7 @@ impl Compiler<'_> {
                 self.set_optimize_map(&opt.map);
                 self.set_sub_anchor(opt.map.anc);
             } else {
-                self.set_optimize_exact(&opt.sb)?;
+                self.set_optimize_exact(&opt.sb);
                 self.set_sub_anchor(opt.sb.anc);
             }
         } else if opt.map.value > 0 {
