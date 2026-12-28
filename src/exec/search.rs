@@ -94,41 +94,85 @@ fn sunday_quick_search_step_forward(
     None
 }
 
-fn sunday_quick_search(
-    reg: &Regex,
-    target: &[u8],
-    str: &[u8],
-    text: usize,
-    text_range: usize,
-) -> Option<usize> {
-    let text_end = str.len() as isize;
-    let map_offset = reg.map_offset as isize;
-    let target_len = target.len();
-    let end = if target_len as isize > text_end - text_range as isize {
-        if target_len as isize > text_end - text as isize {
-            return None;
+/// What `sunday_quick_search` finds: the first place at `text` or after it and before
+/// `text_range` where `target` is.
+///
+/// Not C's algorithm, which looks up how far to skip a place at a time. This looks for the first
+/// and the last byte of `target` at many places at once, and compares the rest where both are.
+#[inline(never)]
+fn find_exact(target: &[u8], str: &[u8], text: usize, text_range: usize) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const WORD: usize = 8;
+    const BLOCK: usize = 32;
+
+    let tail = target.len() - 1;
+    let (first, last) = (target[0], target[tail]);
+    // the end of the places it can start at
+    let end = str.len().saturating_sub(tail).min(text_range);
+    if text >= end {
+        return None;
+    }
+    let (heads, tails) = (&str[..end], &str[tail..end + tail]);
+    let is_at = |p: usize| str[p..].starts_with(target);
+
+    // The candidates among the 8 places at `s`: the lowest bit set is that of the first one, and
+    // those above it can be wrong.
+    let word = |s: usize| {
+        let a = heads[s..].first_chunk::<WORD>()?;
+        let b = tails[s..].first_chunk::<WORD>()?;
+        let x = (u64::from_le_bytes(*a) ^ (LO * u64::from(first)))
+            | (u64::from_le_bytes(*b) ^ (LO * u64::from(last)));
+        Some(x.wrapping_sub(LO) & !x & (LO << 7))
+    };
+    let check = |s: usize, mut m: u64| {
+        while m != 0 {
+            let p = s + m.trailing_zeros() as usize / 8;
+            if is_at(p) {
+                return Some(p);
+            }
+            m &= m - 1;
         }
-        str.len()
-    } else {
-        text_range + target_len
+        None
     };
 
-    let last = target[target_len - 1];
-    let mut s = text + target_len - 1;
-    while s < end {
-        if str[s] == last && ends_at(str, s, target) {
-            return Some(s + 1 - target_len);
+    let mut s = text;
+    // most searches that find anything find it near
+    let mut near = BLOCK / WORD;
+    loop {
+        while near != 0 {
+            let Some(m) = word(s) else {
+                // fewer than 8 places are left: the last 8, without those looked at
+                return match end.checked_sub(WORD).filter(|&e| e >= text) {
+                    Some(e) if s < end => check(e, word(e)? & (u64::MAX << ((s - e) * 8))),
+                    Some(_) => None,
+                    None => (s..end).find(|&p| is_at(p)),
+                };
+            };
+            if m != 0 {
+                let found = check(s, m);
+                if found.is_some() {
+                    return found;
+                }
+            }
+            s += WORD;
+            near -= 1;
         }
-        if text_end - s as isize <= map_offset {
-            break;
+        // compilers make vector instructions of the inner loop
+        while let (Some(a), Some(b)) = (
+            heads[s..].first_chunk::<BLOCK>(),
+            tails[s..].first_chunk::<BLOCK>(),
+        ) {
+            let mut any = 0u8;
+            for (&x, &y) in a.iter().zip(b) {
+                any |= u8::from(x == first) & u8::from(y == last);
+            }
+            if any != 0 {
+                break;
+            }
+            s += BLOCK;
         }
-        let skip = usize::from(reg.map[usize::from(str[s + map_offset as usize])]);
-        if skip >= end - s {
-            break;
-        }
-        s += skip;
+        near = BLOCK / WORD;
     }
-    None
 }
 
 fn map_search(
@@ -201,7 +245,7 @@ fn forward_search(reg: &Regex, str: &[u8], start: usize, range: usize) -> Option
     loop {
         let found = match reg.optimize {
             OptimizeType::Str => slow_search(enc, &reg.exact, str, p, range),
-            OptimizeType::StrFast => sunday_quick_search(reg, &reg.exact, str, p, range),
+            OptimizeType::StrFast => find_exact(&reg.exact, str, p, range),
             OptimizeType::StrFastStepForward => {
                 sunday_quick_search_step_forward(reg, &reg.exact, str, p, range)
             }
@@ -527,6 +571,12 @@ fn search_loop(
     let end = str.len();
     let enc = reg.enc;
     let threshold_len = i64::from(reg.threshold_len);
+    let literal = reg.is_literal
+        && msa.options
+            & (ONIG_OPTION_FIND_LONGEST
+                | ONIG_OPTION_FIND_NOT_EMPTY
+                | ONIG_OPTION_MATCH_WHOLE_STRING)
+            == 0;
 
     macro_rules! try_at {
         ($s:expr, $upper:expr) => {
@@ -560,6 +610,19 @@ fn search_loop(
                     };
                     if s < low {
                         s = low;
+                    }
+                    if literal && s + reg.exact.len() <= data_range {
+                        // `match_at` would only compare it again
+                        if let Err(e) = msa.stack.match_start(ptr_num(reg)) {
+                            return (e as isize, s);
+                        }
+                        msa.stack.match_end();
+                        let n = reg.exact.len();
+                        if let Some(region) = msa.region.as_deref_mut() {
+                            region.beg[0] = s as isize;
+                            region.end[0] = (s + n) as isize;
+                        }
+                        return (n as isize, s);
                     }
                     while s <= high {
                         try_at!(s, data_range);
@@ -667,5 +730,39 @@ fn search_loop(
             at = prev(p);
         }
         MISMATCH
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `find_exact` against a search one byte at a time, around the sizes of its blocks.
+    #[test]
+    fn find_exact_finds_the_first_place() {
+        let mut x = 12345u32;
+        let mut next = |n: u32| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (x >> 16) % n
+        };
+        let bytes = [b'a', b'b', b'a' + 1, 0x80, 0x00, 0xff, 0x7f, 0x81];
+        for _ in 0..60_000 {
+            let kinds = 1 + next(8);
+            let str: alloc::vec::Vec<u8> = (0..next(130))
+                .map(|_| bytes[next(kinds) as usize])
+                .collect();
+            let target: alloc::vec::Vec<u8> = (0..1 + next(6))
+                .map(|_| bytes[next(kinds) as usize])
+                .collect();
+            let n = str.len() as u32;
+            let text = next(n + 1) as usize;
+            let range = text + next(n - text as u32 + 1) as usize;
+            let want = (text..range).find(|&p| str[p..].starts_with(&target));
+            assert_eq!(
+                find_exact(&target, &str, text, range),
+                want,
+                "{target:?} {str:?}"
+            );
+        }
     }
 }

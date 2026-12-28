@@ -63,6 +63,8 @@ pub struct Program {
     pub push_mem_end: MemStatusType,
     pub stack_pop_level: StackPopLevel,
     pub repeat_range: Vec<RepeatRange>,
+    /// The program is only the string `exact`, so that where the search finds it is the match.
+    pub is_literal: bool,
 
     pub enc: Encoding,
     pub options: OnigOptionType,
@@ -175,6 +177,7 @@ pub fn onig_compile(
             re.callouts = core::mem::take(&mut reg.callouts);
             re.callout_tags = core::mem::take(&mut reg.callout_tags);
             re.specialize();
+            re.is_literal = re.only_literal();
             Regex::verified(re).ok_or_else(|| OnigError {
                 code: ONIGERR_PARSER_BUG,
                 info: OnigErrorInfo {
@@ -200,10 +203,26 @@ pub fn onig_number_of_captures(reg: &Regex) -> i32 {
 }
 
 impl Program {
+    /// For `is_literal`.
+    fn only_literal(&self) -> bool {
+        let n = match &self.ops[..] {
+            [Op::Str1 { .. }, Op::End] => 1,
+            [Op::Str2 { .. }, Op::End] => 2,
+            [Op::Str { s, .. }, Op::End] => s.len(),
+            _ => return false,
+        };
+        self.optimize == OptimizeType::StrFast
+            && self.exact.len() == n
+            && self.dist_min == 0
+            && self.dist_max == 0
+            && self.sub_anchor == 0
+    }
+
     fn empty(reg: &ParseReg) -> Program {
         Program {
             ops: Vec::new(),
             num_mem: 0,
+            is_literal: false,
             num_repeat: 0,
             num_empty_check: 0,
             num_call: 0,

@@ -904,6 +904,13 @@ fn run(
                 }
 
                 Op::WordBoundary { mode } => {
+                    if let Some((a, b)) = ascii_pair(str, s) {
+                        if ascii_word(a) == ascii_word(b) {
+                            break 'fail;
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
                     let word = |p| is_word(enc, str, p, end, *mode);
                     match onigenc_get_prev_char_head(enc, str, 0, s) {
                         None => {
@@ -1811,6 +1818,18 @@ fn step_word(enc: Encoding, str: &[u8], s: usize, right_range: usize) -> Option<
 #[inline]
 fn rel(pc: *const Op, addr: i32) -> *const Op {
     pc.wrapping_offset(addr as isize)
+}
+
+/// The bytes on both sides of `s`, if both are ASCII characters.
+#[inline(always)]
+fn ascii_pair(str: &[u8], s: usize) -> Option<(u8, u8)> {
+    let (a, b) = (*str.get(s.wrapping_sub(1))?, *str.get(s)?);
+    ((a | b) < 0x80).then_some((a, b))
+}
+
+#[inline(always)]
+fn ascii_word(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
 }
 
 /// `IS_MBC_WORD_ASCII_MODE`.
