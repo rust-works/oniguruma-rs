@@ -2,8 +2,8 @@
 
 use super::callout::{CalloutData, Callouts, ONIG_CALLOUT_FAIL, ONIG_CALLOUT_SUCCESS};
 use super::stack::*;
-use super::Region;
-use crate::compile::{CheckPositionType, Op, Regex, StackPopLevel, TextSegmentBoundaryType};
+use super::{fill, Region};
+use crate::compile::{CheckPositionType, Next, Op, Regex, StackPopLevel, TextSegmentBoundaryType};
 use crate::enc::{
     onig_is_in_code_range, onigenc_egcb_is_break_position, onigenc_get_prev_char_head,
     onigenc_step_back, onigenc_wb_is_break_position, Encoding, ONIGENC_MBC_CASE_FOLD_MAXLEN,
@@ -384,8 +384,8 @@ pub(super) fn match_at(msa: &mut MatchArg<'_>, in_right_range: usize, sstart: us
     }
     let num_mem = msa.reg.num_mem as usize;
     if num_mem != 0 {
-        msa.mem_start[1..=num_mem].fill(INVALID);
-        msa.mem_end[1..=num_mem].fill(INVALID);
+        fill(&mut msa.mem_start[1..=num_mem], INVALID);
+        fill(&mut msa.mem_end[1..=num_mem], INVALID);
     }
 
     let mut retry_in_match_counter = 0u64;
@@ -589,6 +589,21 @@ fn run(
         };
     }
 
+    // Counts `$n` failures of which nothing else is left to do.
+    macro_rules! backtracks {
+        ($n:expr) => {{
+            retries += $n;
+            if retries > retry_limit_in_match {
+                retries = retry_limit_in_match + 1;
+                ret!(if retries > msa.retry_limit_in_match {
+                    ONIGERR_RETRY_LIMIT_IN_MATCH_OVER
+                } else {
+                    ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER
+                });
+            }
+        }};
+    }
+
     push!(STK_ALT, 0, FINISH, 0, 0);
 
     // Where the dispatch lands in a 64-byte line decides how fast this loop runs on some
@@ -656,31 +671,31 @@ fn run(
                     ret!(best_len);
                 }
 
-                Op::Str1 { c } => match step_byte(str, s, right_range, *c) {
-                    Some(next) => {
-                        s = next;
-                        pc = pc.wrapping_add(1);
+                Op::Str1 { c, next } => match step_byte(str, s, right_range, *c) {
+                    Some(e) => {
+                        s = e;
+                        pc = go(pc, *next);
                         continue 'vm;
                     }
                     None => break 'fail,
                 },
 
-                Op::Str2 { c, d, .. } => {
+                Op::Str2 { c, d, next, .. } => {
                     if s + 2 > right_range || byte(str, s) != *c || byte(str, s + 1) != *d {
                         break 'fail;
                     }
                     s += 2;
-                    pc = pc.wrapping_add(1);
+                    pc = go(pc, *next);
                     continue 'vm;
                 }
 
-                Op::Str { s: lit, .. } => {
+                Op::Str { s: lit, next, .. } => {
                     let n = lit.len();
                     if s + n > right_range {
                         break 'fail;
                     }
                     match str.get(s..s + n) {
-                        Some(t) if t == &lit[..] => {}
+                        Some(t) if simd::starts_with(t, lit) => {}
                         Some(_) => break 'fail,
                         None => {
                             if (0..n).any(|i| byte(str, s + i) != lit[i]) {
@@ -689,14 +704,14 @@ fn run(
                         }
                     }
                     s += n;
-                    pc = pc.wrapping_add(1);
+                    pc = go(pc, *next);
                     continue 'vm;
                 }
 
-                Op::CClass { bs } => match step_cclass(enc, str, s, right_range, bs) {
-                    Some(next) => {
-                        s = next;
-                        pc = pc.wrapping_add(1);
+                Op::CClass { bs, next } => match step_cclass(enc, str, s, right_range, bs) {
+                    Some(e) => {
+                        s = e;
+                        pc = go(pc, *next);
                         continue 'vm;
                     }
                     None => break 'fail,
@@ -719,19 +734,21 @@ fn run(
                     continue 'vm;
                 }
 
-                Op::CClassMix { bs, mb } => match step_mix(enc, str, s, right_range, bs, mb) {
-                    Some(next) => {
-                        s = next;
-                        pc = pc.wrapping_add(1);
-                        continue 'vm;
+                Op::CClassMix { bs, mb, next } => {
+                    match step_mix(enc, str, s, right_range, bs, mb) {
+                        Some(e) => {
+                            s = e;
+                            pc = go(pc, *next);
+                            continue 'vm;
+                        }
+                        None => break 'fail,
                     }
-                    None => break 'fail,
-                },
+                }
 
-                Op::CClassNot { bs } => match step_cclass_not(enc, str, s, right_range, bs) {
-                    Some(next) => {
-                        s = next;
-                        pc = pc.wrapping_add(1);
+                Op::CClassNot { bs, next } => match step_cclass_not(enc, str, s, right_range, bs) {
+                    Some(e) => {
+                        s = e;
+                        pc = go(pc, *next);
                         continue 'vm;
                     }
                     None => break 'fail,
@@ -868,10 +885,10 @@ fn run(
                     continue 'vm;
                 }
 
-                Op::Word => match step_word(enc, str, s, right_range) {
-                    Some(next) => {
-                        s = next;
-                        pc = pc.wrapping_add(1);
+                Op::Word { next } => match step_word(enc, str, s, right_range) {
+                    Some(e) => {
+                        s = e;
+                        pc = go(pc, *next);
                         continue 'vm;
                     }
                     None => break 'fail,
@@ -1083,22 +1100,16 @@ fn run(
                     continue 'vm;
                 }
 
-                Op::MemEndPush { num } => {
+                Op::MemEndPush { num, next } => {
                     push_mem!(STK_MEM_END, *num, s);
                     set_end!(*num as usize, top - 1);
-                    pc = pc.wrapping_add(1);
+                    pc = go(pc, *next);
                     continue 'vm;
                 }
 
-                Op::MemEnd { num } => {
+                Op::MemEnd { num, next } => {
                     set_end!(*num as usize, s);
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::MemEndJump { num, addr } => {
-                    set_end!(*num as usize, s);
-                    pc = rel(pc, *addr);
+                    pc = go(pc, *next);
                     continue 'vm;
                 }
 
@@ -1303,13 +1314,15 @@ fn run(
                     debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
                     // SAFETY: `verify` checked that there is an operation after this one.
                     match unsafe { &*pc.wrapping_add(1) } {
-                        Op::Str1 { c } => go_round!(step_byte(str, s, right_range, *c)),
-                        Op::CClass { bs } => go_round!(step_cclass(enc, str, s, right_range, bs)),
-                        Op::CClassMix { bs, mb } => {
+                        Op::Str1 { c, .. } => go_round!(step_byte(str, s, right_range, *c)),
+                        Op::CClass { bs, .. } => {
+                            go_round!(step_cclass(enc, str, s, right_range, bs))
+                        }
+                        Op::CClassMix { bs, mb, .. } => {
                             go_round!(step_mix(enc, str, s, right_range, bs, mb))
                         }
-                        Op::Word => go_round!(step_word(enc, str, s, right_range)),
-                        Op::CClassNot { bs } => {
+                        Op::Word { .. } => go_round!(step_word(enc, str, s, right_range)),
+                        Op::CClassNot { bs, .. } => {
                             go_round!(step_cclass_not(enc, str, s, right_range, bs))
                         }
                         // as a `Push`
@@ -1346,6 +1359,65 @@ fn run(
                 Op::Push { addr } => {
                     push_alt!(rel(pc, *addr).addr(), s);
                     pc = pc.wrapping_add(1);
+                    continue 'vm;
+                }
+
+                // The three below leave out an `ALT` that the operation after them would only take
+                // off again; not where the stack is full, as pushing it makes that grow.
+                Op::PushStr1 { addr, c, next } => {
+                    let to = rel(pc, *addr);
+                    match step_byte(str, s, right_range, *c) {
+                        Some(e) => {
+                            push_alt!(to.addr(), s);
+                            s = e;
+                            pc = go(pc, *next);
+                        }
+                        None if top < lim => {
+                            backtracks!(1);
+                            pc = to;
+                        }
+                        None => {
+                            push_alt!(to.addr(), s);
+                            break 'fail;
+                        }
+                    }
+                    continue 'vm;
+                }
+
+                Op::PushSet { addr, set } => {
+                    let to = rel(pc, *addr);
+                    if (s < right_range && bitset_at(set, u32::from(byte(str, s)))) || top >= lim {
+                        push_alt!(to.addr(), s);
+                        pc = pc.wrapping_add(1);
+                    } else {
+                        backtracks!(1);
+                        pc = to;
+                    }
+                    continue 'vm;
+                }
+
+                Op::PushTable { addr, table } => {
+                    if top >= lim {
+                        push_alt!(rel(pc, *addr).addr(), s);
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+                    let branches = &table.branches[..];
+                    let j = if s < right_range {
+                        usize::from(table.by_byte[usize::from(byte(str, s))])
+                    } else {
+                        branches.len() - 1
+                    };
+                    backtracks!(j as u64);
+                    debug_assert!(j < branches.len());
+                    // SAFETY: `verify` checked the numbers in the table.
+                    let branch = go(pc, *unsafe { branches.get_unchecked(j) });
+                    if let Some(after) = branches.get(j + 1) {
+                        push_alt!(go(pc, *after).addr(), s);
+                        pc = branch.wrapping_add(1);
+                    } else {
+                        pc = branch;
+                    }
                     continue 'vm;
                 }
 
@@ -1465,7 +1537,7 @@ fn run(
                         if pc.wrapping_add(1) == this {
                             debug_assert!(ops.as_ptr_range().contains(&pc));
                             // SAFETY: `pc` is `range.pcode`, which `verify` checked.
-                            if let Op::Str1 { c } = unsafe { &*pc } {
+                            if let Op::Str1 { c, .. } = unsafe { &*pc } {
                                 match step_byte(str, s, right_range, *c) {
                                     Some(next) => s = next,
                                     None => break 'fail,
@@ -1746,14 +1818,7 @@ fn run(
         let e = entry!(top);
         let next = e.a;
         s = e.b;
-        retries += 1;
-        if retries > retry_limit_in_match {
-            ret!(if retries > msa.retry_limit_in_match {
-                ONIGERR_RETRY_LIMIT_IN_MATCH_OVER
-            } else {
-                ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER
-            });
-        }
+        backtracks!(1);
         if next == FINISH {
             if has(ONIG_OPTION_FIND_LONGEST) {
                 best_len = ONIG_MISMATCH as isize;
@@ -1785,7 +1850,11 @@ fn step_cclass(
     right_range: usize,
     bs: &BitSet,
 ) -> Option<usize> {
-    let ok = s < right_range && bitset_at(bs, u32::from(byte(str, s))) && !enc.is_mbc_head(str, s);
+    if s >= right_range {
+        return None;
+    }
+    let c = byte(str, s);
+    let ok = bitset_at(bs, u32::from(c)) && (c < 0x80 || !enc.is_mbc_head(str, s));
     ok.then(|| s + 1)
 }
 
@@ -1797,11 +1866,20 @@ fn step_cclass_not(
     right_range: usize,
     bs: &BitSet,
 ) -> Option<usize> {
-    let ok = s < right_range && !bitset_at(bs, u32::from(byte(str, s)));
-    ok.then(|| s + enc.mbc_enc_len(str, s))
+    if s >= right_range {
+        return None;
+    }
+    let c = byte(str, s);
+    if bitset_at(bs, u32::from(c)) {
+        None
+    } else if c < 0x80 {
+        Some(s + 1)
+    } else {
+        Some(s + enc.mbc_enc_len(str, s))
+    }
 }
 
-#[inline]
+#[inline(always)]
 fn step_mix(
     enc: Encoding,
     str: &[u8],
@@ -1810,20 +1888,53 @@ fn step_mix(
     bs: &BitSet,
     mb: &[u32],
 ) -> Option<usize> {
+    /// What is not ASCII.
+    #[inline(never)]
+    fn other(
+        enc: Encoding,
+        str: &[u8],
+        s: usize,
+        right_range: usize,
+        bs: &BitSet,
+        mb: &[u32],
+    ) -> Option<usize> {
+        if enc.is_mbc_head(str, s) {
+            let next = s + enc.mbc_enc_len(str, s);
+            (next <= right_range && onig_is_in_code_range(mb, enc.mbc_to_code(str, s, next)))
+                .then_some(next)
+        } else {
+            bitset_at(bs, u32::from(byte(str, s))).then(|| s + 1)
+        }
+    }
+
     if s >= right_range {
-        None
-    } else if enc.is_mbc_head(str, s) {
-        let next = s + enc.mbc_enc_len(str, s);
-        (next <= right_range && onig_is_in_code_range(mb, enc.mbc_to_code(str, s, next)))
-            .then_some(next)
+        return None;
+    }
+    let c = byte(str, s);
+    if c < 0x80 {
+        bitset_at(bs, u32::from(c)).then(|| s + 1)
     } else {
-        bitset_at(bs, u32::from(byte(str, s))).then(|| s + 1)
+        other(enc, str, s, right_range, bs, mb)
     }
 }
 
-#[inline]
+#[inline(always)]
 fn step_word(enc: Encoding, str: &[u8], s: usize, right_range: usize) -> Option<usize> {
-    (s < right_range && enc.is_mbc_word(str, s, str.len())).then(|| s + enc.mbc_enc_len(str, s))
+    #[inline(never)]
+    fn other(enc: Encoding, str: &[u8], s: usize) -> Option<usize> {
+        enc.is_mbc_word(str, s, str.len())
+            .then(|| s + enc.mbc_enc_len(str, s))
+    }
+
+    if s >= right_range {
+        return None;
+    }
+    let c = byte(str, s);
+    if c < 0x80 {
+        ascii_word(c).then(|| s + 1)
+    } else {
+        other(enc, str, s)
+    }
 }
 
 /// Where `body`, an operation that takes one character, first fails when it is repeated from `s`
@@ -1857,11 +1968,13 @@ fn end_of_run(body: &Op, enc: Encoding, str: &[u8], s: usize, right_range: usize
 
     let skip = |s| skip_ascii(body, str, s, right_range);
     Some(match body {
-        Op::Str1 { c } => run(s, |s| step_byte(str, s, right_range, *c), skip),
-        Op::CClass { bs } => run(s, |s| step_cclass(enc, str, s, right_range, bs), skip),
-        Op::CClassMix { bs, mb } => run(s, |s| step_mix(enc, str, s, right_range, bs, mb), skip),
-        Op::Word => run(s, |s| step_word(enc, str, s, right_range), skip),
-        Op::CClassNot { bs } => run(s, |s| step_cclass_not(enc, str, s, right_range, bs), skip),
+        Op::Str1 { c, .. } => run(s, |s| step_byte(str, s, right_range, *c), skip),
+        Op::CClass { bs, .. } => run(s, |s| step_cclass(enc, str, s, right_range, bs), skip),
+        Op::CClassMix { bs, mb, .. } => {
+            run(s, |s| step_mix(enc, str, s, right_range, bs, mb), skip)
+        }
+        Op::Word { .. } => run(s, |s| step_word(enc, str, s, right_range), skip),
+        Op::CClassNot { bs, .. } => run(s, |s| step_cclass_not(enc, str, s, right_range, bs), skip),
         _ => return None,
     })
 }
@@ -1880,14 +1993,14 @@ fn skip_ascii(body: &Op, str: &[u8], s: usize, right_range: usize) -> usize {
     // what it does not take, and all that is not ASCII
     let mut stop: BitSet = [!0; BITSET_REAL_SIZE];
     match body {
-        Op::Str1 { c } if c.is_ascii() => bitset_clear_bit(&mut stop, u32::from(*c)),
-        Op::CClass { bs } | Op::CClassMix { bs, .. } => {
+        Op::Str1 { c, .. } if c.is_ascii() => bitset_clear_bit(&mut stop, u32::from(*c)),
+        Op::CClass { bs, .. } | Op::CClassMix { bs, .. } => {
             for i in 0..ASCII_WORDS {
                 stop[i] = !bs[i];
             }
         }
-        Op::CClassNot { bs } => stop[..ASCII_WORDS].copy_from_slice(&bs[..ASCII_WORDS]),
-        Op::Word => {
+        Op::CClassNot { bs, .. } => stop[..ASCII_WORDS].copy_from_slice(&bs[..ASCII_WORDS]),
+        Op::Word { .. } => {
             for i in 0..ASCII_WORDS {
                 stop[i] = !ASCII_WORD[i];
             }
@@ -1903,6 +2016,11 @@ fn rel(pc: *const Op, addr: i32) -> *const Op {
     pc.wrapping_offset(addr as isize)
 }
 
+#[inline(always)]
+fn go(pc: *const Op, next: Next) -> *const Op {
+    pc.wrapping_byte_offset(next.0 as isize)
+}
+
 /// The bytes on both sides of `s`, if both are ASCII characters.
 #[inline(always)]
 fn ascii_pair(str: &[u8], s: usize) -> Option<(u8, u8)> {
@@ -1912,7 +2030,7 @@ fn ascii_pair(str: &[u8], s: usize) -> Option<(u8, u8)> {
 
 #[inline(always)]
 fn ascii_word(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
+    c < 0x80 && ASCII_WORD[usize::from(c >> 5)] & 1 << (c & 0x1f) != 0
 }
 
 /// `IS_MBC_WORD_ASCII_MODE`.

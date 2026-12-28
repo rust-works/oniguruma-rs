@@ -401,6 +401,7 @@ pub fn onig_search_with_param(
 ) -> Result<Option<usize>, i32> {
     mp.adjust(reg);
 
+    const CHECKS: OnigOptionType = ONIG_OPTION_POSIX_REGION | ONIG_OPTION_CHECK_VALIDITY_OF_STRING;
     if option & ONIG_OPTION_POSIX_REGION != 0 {
         return Err(ONIGERR_INVALID_ARGUMENT);
     }
@@ -410,9 +411,7 @@ pub fn onig_search_with_param(
     if start > str.len() || range > str.len() {
         return Ok(None);
     }
-    if option & ONIG_OPTION_CHECK_VALIDITY_OF_STRING != 0
-        && !reg.enc.is_valid_mbc_string(str, 0, str.len())
-    {
+    if option & CHECKS != 0 && !reg.enc.is_valid_mbc_string(str, 0, str.len()) {
         return Err(ONIGERR_INVALID_WIDE_CHAR_VALUE);
     }
 
@@ -428,6 +427,27 @@ pub fn onig_search_with_param(
             }
         }
         return Ok(found);
+    }
+
+    let anchored = if str.is_empty() {
+        Anchored::Empty
+    } else if reg.anchor == 0 {
+        Anchored::Range(start, range)
+    } else {
+        apply_anchor(reg, str, start, range)
+    };
+    // What a search that comes to no attempt leaves is what it was given.
+    match anchored {
+        Anchored::Mismatch => return Ok(None),
+        Anchored::Empty if reg.threshold_len != 0 => return Ok(None),
+        Anchored::Range(start, range)
+            if range > start
+                && reg.optimize != OptimizeType::None
+                && ((str.len() - start) as i64) < i64::from(reg.threshold_len) =>
+        {
+            return Ok(None)
+        }
+        _ => {}
     }
 
     let data_range = if range > start { range } else { str.len() };
@@ -458,12 +478,9 @@ pub fn onig_search_with_param(
         mem_end,
     };
 
-    let found = match apply_anchor(reg, str, start, range) {
+    let found = match anchored {
         Anchored::Mismatch => return Ok(None),
         Anchored::Empty => {
-            if reg.threshold_len != 0 {
-                return Ok(None);
-            }
             msa.str = &[];
             msa.start = 0;
             msa.stack.search_start(ptr_num(reg));
@@ -514,68 +531,19 @@ enum Anchored {
     Range(usize, usize),
 }
 
-/// What the anchors of the pattern say about where a match can start.
+/// What the anchors of the pattern, which has some, say about where a match can start in `str`,
+/// which is not empty.
 fn apply_anchor(reg: &Regex, str: &[u8], start: usize, range: usize) -> Anchored {
     use Anchored::{Mismatch, Range};
 
     let end = str.len();
-    if reg.anchor == 0 || end == 0 {
-        return if end == 0 {
-            Anchored::Empty
-        } else {
-            Range(start, range)
-        };
-    }
     let enc = reg.enc;
     let forward = range > start;
-    let begin_position = || Range(start, if forward { start + 1 } else { start });
-
-    // The `(SEMI_)END_BUF` cases.
-    let end_buf = |min_semi_end: usize, max_semi_end: usize| {
-        let (mut start, mut range) = (start, range);
-        let dmin = i64::from(reg.anc_dist_min);
-        let dmax = i64::from(reg.anc_dist_max);
-        let (min_semi_end, max_semi_end) = (min_semi_end as i64, max_semi_end as i64);
-        if max_semi_end < dmin {
-            return Mismatch;
-        }
-        if forward {
-            if reg.anc_dist_max != INFINITE_LEN && min_semi_end - start as i64 > dmax {
-                start = (min_semi_end - dmax) as usize;
-                if start < end {
-                    start = onigenc_get_right_adjust_char_head(enc, str, 0, start);
-                }
-            }
-            if max_semi_end - (range as i64 - 1) < dmin {
-                if max_semi_end + 1 < dmin {
-                    return Mismatch;
-                }
-                range = (max_semi_end - dmin + 1) as usize;
-            }
-            if start > range {
-                return Mismatch;
-            }
-            // With `start == range` an empty match at the end is found by searching backward.
-        } else {
-            if reg.anc_dist_max != INFINITE_LEN && min_semi_end - range as i64 > dmax {
-                range = (min_semi_end - dmax) as usize;
-            }
-            if max_semi_end - (start as i64) < dmin {
-                if max_semi_end < dmin {
-                    return Mismatch;
-                }
-                start = enc.left_adjust_char_head(str, 0, (max_semi_end - dmin) as usize);
-            }
-            if range > start {
-                return Mismatch;
-            }
-        }
-        Range(start, range)
-    };
+    let begin_position = Range(start, if forward { start + 1 } else { start });
 
     if reg.anchor & ANCR_BEGIN_POSITION != 0 {
         // search start-position only
-        begin_position()
+        begin_position
     } else if reg.anchor & ANCR_BEGIN_BUF != 0 {
         // search str-position only
         if forward {
@@ -590,23 +558,76 @@ fn apply_anchor(reg: &Regex, str: &[u8], start: usize, range: usize) -> Anchored
             Mismatch
         }
     } else if reg.anchor & ANCR_END_BUF != 0 {
-        end_buf(end, end)
+        end_buf(reg, str, start, range, end)
     } else if reg.anchor & ANCR_SEMI_END_BUF != 0 {
         match onigenc_step_back(enc, str, 0, end, 1) {
             Some(pre_end) if enc.is_mbc_newline(str, pre_end, end) => {
                 if pre_end > 0 && start <= pre_end {
-                    end_buf(pre_end, end)
+                    end_buf(reg, str, start, range, pre_end)
                 } else {
                     Range(start, range)
                 }
             }
-            _ => end_buf(end, end),
+            _ => end_buf(reg, str, start, range, end),
         }
     } else if reg.anchor & ANCR_ANYCHAR_INF_ML != 0 && forward {
-        begin_position()
+        begin_position
     } else {
         Range(start, range)
     }
+}
+
+/// The `(SEMI_)END_BUF` cases of `apply_anchor`.
+#[inline(never)]
+fn end_buf(
+    reg: &Regex,
+    str: &[u8],
+    mut start: usize,
+    mut range: usize,
+    min_semi_end: usize,
+) -> Anchored {
+    use Anchored::{Mismatch, Range};
+
+    let (enc, end) = (reg.enc, str.len());
+    let forward = range > start;
+    let dmin = i64::from(reg.anc_dist_min);
+    let dmax = i64::from(reg.anc_dist_max);
+    let (min_semi_end, max_semi_end) = (min_semi_end as i64, str.len() as i64);
+    if max_semi_end < dmin {
+        return Mismatch;
+    }
+    if forward {
+        if reg.anc_dist_max != INFINITE_LEN && min_semi_end - start as i64 > dmax {
+            start = (min_semi_end - dmax) as usize;
+            if start < end {
+                start = onigenc_get_right_adjust_char_head(enc, str, 0, start);
+            }
+        }
+        if max_semi_end - (range as i64 - 1) < dmin {
+            if max_semi_end + 1 < dmin {
+                return Mismatch;
+            }
+            range = (max_semi_end - dmin + 1) as usize;
+        }
+        if start > range {
+            return Mismatch;
+        }
+        // With `start == range` an empty match at the end is found by searching backward.
+    } else {
+        if reg.anc_dist_max != INFINITE_LEN && min_semi_end - range as i64 > dmax {
+            range = (min_semi_end - dmax) as usize;
+        }
+        if max_semi_end - (start as i64) < dmin {
+            if max_semi_end < dmin {
+                return Mismatch;
+            }
+            start = enc.left_adjust_char_head(str, 0, (max_semi_end - dmin) as usize);
+        }
+        if range > start {
+            return Mismatch;
+        }
+    }
+    Range(start, range)
 }
 
 /// The positions `match_at` is tried at. Returns its first answer that is not a mismatch, and

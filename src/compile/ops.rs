@@ -5,6 +5,7 @@
 //! `Regex::ops`.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use crate::types::*;
 
@@ -54,6 +55,36 @@ pub struct RepeatRange {
     pub pcode: usize,
 }
 
+/// Where the matcher goes after an operation that succeeds, in bytes from it: `Program::specialize`
+/// makes it go straight to the target of the jump that follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Next(pub(crate) i32);
+
+impl Next {
+    /// The size of an operation.
+    pub(crate) const STEP: i32 = core::mem::size_of::<Op>() as i32;
+
+    /// `n` operations on.
+    pub(crate) fn by(n: i32) -> Option<Next> {
+        n.checked_mul(Self::STEP).map(Next)
+    }
+}
+
+impl Default for Next {
+    fn default() -> Self {
+        Next(Self::STEP)
+    }
+}
+
+/// An alternation of which most branches can be ruled out by the next byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AltTable {
+    /// The first branch that can match, by the next byte.
+    pub(crate) by_byte: [u8; CHAR_MAP_SIZE],
+    /// The branches: each but the last one is the `Push` before it.
+    pub(crate) branches: Vec<Next>,
+}
+
 /// `Operation`. The names are those of `enum OpCode` without `OP_`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
@@ -66,19 +97,23 @@ pub enum Op {
         mb_len: u32,
         n: u32,
         s: Box<[u8]>,
+        next: Next,
     },
     /// The `Str` of one byte, and that of two, apart so that the matcher need not look at
     /// the length, and so that they are held in the operation. `mb_len` is as in `Str`.
     Str1 {
         c: u8,
+        next: Next,
     },
     Str2 {
         c: u8,
         d: u8,
         mb_len: u8,
+        next: Next,
     },
     CClass {
         bs: BitSet,
+        next: Next,
     },
     /// A `Push` whose next operation takes one character and whose next but one jumps back
     /// to it: the greedy loop of `x*`, which `Regex::specialize` makes so that the matcher
@@ -97,8 +132,27 @@ pub enum Op {
         addr: i32,
         c: u8,
     },
+    /// A `Push` whose next operation can only succeed on a byte of `set`: on another one its
+    /// failure takes the `ALT` off again. This and the two below are made by
+    /// `Regex::specialize` as well, and leave the other operations where they are.
+    PushSet {
+        addr: i32,
+        set: BitSet,
+    },
+    /// The same with the `Str1` after it.
+    PushStr1 {
+        addr: i32,
+        c: u8,
+        next: Next,
+    },
+    /// The first `Push` of an alternation.
+    PushTable {
+        addr: i32,
+        table: Box<AltTable>,
+    },
     CClassNot {
         bs: BitSet,
+        next: Next,
     },
     /// `mb` is `[n, from1, to1, ..]`.
     CClassMb {
@@ -110,6 +164,7 @@ pub enum Op {
     CClassMix {
         bs: BitSet,
         mb: Box<[OnigCodePoint]>,
+        next: Next,
     },
     CClassMixNot {
         bs: BitSet,
@@ -125,7 +180,9 @@ pub enum Op {
     AnyCharMlStarPeekNext {
         c: u8,
     },
-    Word,
+    Word {
+        next: Next,
+    },
     WordAscii,
     NoWord,
     NoWordAscii,
@@ -190,20 +247,16 @@ pub enum Op {
     MemStartPush {
         num: i32,
     },
-    /// A `MemEnd` and the `Jump` after it, which stays where it is: the end of a round of
-    /// `(x)*`. `addr` is from here. Made by `Regex::specialize`.
-    MemEndJump {
-        num: i32,
-        addr: i32,
-    },
     MemEndPush {
         num: i32,
+        next: Next,
     },
     MemEndPushRec {
         num: i32,
     },
     MemEnd {
         num: i32,
+        next: Next,
     },
     MemEndRec {
         num: i32,

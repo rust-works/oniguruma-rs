@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use super::tune::MinMaxCharLen;
 use super::{CheckPositionType, TextSegmentBoundaryType};
-use super::{Compiler, Op, RepeatRange};
+use super::{Compiler, Next, Op, RepeatRange};
 use crate::enc::Encoding;
 use crate::parse::*;
 use crate::types::*;
@@ -91,16 +91,21 @@ fn add_string(ops: &mut Vec<Op>, s: &[u8], mb_len: usize, n: usize) {
     // what is missing of a cut off character reads as zero
     let at = |i: usize| s.get(i).copied().unwrap_or(0);
     ops.push(match byte_len {
-        1 => Op::Str1 { c: at(0) },
+        1 => Op::Str1 {
+            c: at(0),
+            next: Next::default(),
+        },
         2 => Op::Str2 {
             c: at(0),
             d: at(1),
             mb_len: mb_len as u8,
+            next: Next::default(),
         },
         _ => Op::Str {
             mb_len: mb_len as u32,
             n: n as u32,
             s: (0..byte_len).map(at).collect(),
+            next: Next::default(),
         },
     });
 }
@@ -461,9 +466,10 @@ impl Compiler<'_> {
         let cc = self.env.tree[node].cclass();
         let not = cc.is_not();
         let bs = cc.bs;
+        let next = Next::default();
         let op = match &cc.mbuf {
-            None if not => Op::CClassNot { bs },
-            None => Op::CClass { bs },
+            None if not => Op::CClassNot { bs, next },
+            None => Op::CClass { bs, next },
             Some(m) => {
                 // mbuf->used: the count and the ranges
                 let used = m
@@ -480,7 +486,7 @@ impl Compiler<'_> {
                 } else if not {
                     Op::CClassMixNot { bs, mb }
                 } else {
-                    Op::CClassMix { bs, mb }
+                    Op::CClassMix { bs, mb, next }
                 }
             }
         };
@@ -498,7 +504,9 @@ impl Compiler<'_> {
             }
         } else if c.ctype == ONIGENC_CTYPE_WORD as i32 {
             match (c.ascii_mode, c.not) {
-                (false, false) => Op::Word,
+                (false, false) => Op::Word {
+                    next: Next::default(),
+                },
                 (false, true) => Op::NoWord,
                 (true, false) => Op::WordAscii,
                 (true, true) => Op::NoWordAscii,
@@ -791,11 +799,12 @@ impl Compiler<'_> {
         let recursion = self.env.tree[node].has_status(ND_ST_RECURSION);
         let push = mem_status_at0(self.re.push_mem_end, regnum);
         let num = regnum;
+        let next = Next::default();
         self.add_op(match (push, recursion) {
             (true, true) => Op::MemEndPushRec { num },
-            (true, false) => Op::MemEndPush { num },
+            (true, false) => Op::MemEndPush { num, next },
             (false, true) => Op::MemEndRec { num },
-            (false, false) => Op::MemEnd { num },
+            (false, false) => Op::MemEnd { num, next },
         });
         if self.env.tree[node].has_status(ND_ST_CALLED) {
             self.add_op(Op::Return);

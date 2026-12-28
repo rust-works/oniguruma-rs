@@ -49,24 +49,28 @@ fn op(out: &mut String, op: &Op) {
     match op {
         Op::Finish => p!("finish"),
         Op::End => p!("end"),
-        Op::Str { mb_len, n, s } => {
+        Op::Str { mb_len, n, s, .. } => {
             p!("str {mb_len} {n} ");
             hex(out, s);
         }
-        Op::PushLoop { addr } | Op::PushPopLoop { addr } => p!("push {addr}"),
-        Op::Str1 { c } => {
+        Op::PushLoop { addr }
+        | Op::PushPopLoop { addr }
+        | Op::PushSet { addr, .. }
+        | Op::PushStr1 { addr, .. }
+        | Op::PushTable { addr, .. } => p!("push {addr}"),
+        Op::Str1 { c, .. } => {
             p!("str 1 1 ");
             hex(out, &[*c]);
         }
-        Op::Str2 { c, d, mb_len } => {
+        Op::Str2 { c, d, mb_len, .. } => {
             p!("str {mb_len} {} ", 2 / u32::from(*mb_len));
             hex(out, &[*c, *d]);
         }
-        Op::CClass { bs } => {
+        Op::CClass { bs, .. } => {
             p!("cc");
             bits(out, bs);
         }
-        Op::CClassNot { bs } => {
+        Op::CClassNot { bs, .. } => {
             p!("cc-not");
             bits(out, bs);
         }
@@ -78,7 +82,7 @@ fn op(out: &mut String, op: &Op) {
             p!("cc-mb-not");
             mb(out, m);
         }
-        Op::CClassMix { bs, mb: m } => {
+        Op::CClassMix { bs, mb: m, .. } => {
             p!("cc-mix");
             bits(out, bs);
             mb(out, m);
@@ -94,7 +98,7 @@ fn op(out: &mut String, op: &Op) {
         Op::AnyCharMlStar => p!("any-ml-star"),
         Op::AnyCharStarPeekNext { c } => p!("any-star-peek {c}"),
         Op::AnyCharMlStarPeekNext { c } => p!("any-ml-star-peek {c}"),
-        Op::Word => p!("word"),
+        Op::Word { .. } => p!("word"),
         Op::WordAscii => p!("word-ascii"),
         Op::NoWord => p!("no-word"),
         Op::NoWordAscii => p!("no-word-ascii"),
@@ -139,9 +143,9 @@ fn op(out: &mut String, op: &Op) {
         }
         Op::MemStart { num } => p!("mem-start {num}"),
         Op::MemStartPush { num } => p!("mem-start-push {num}"),
-        Op::MemEndPush { num } => p!("mem-end-push {num}"),
+        Op::MemEndPush { num, .. } => p!("mem-end-push {num}"),
         Op::MemEndPushRec { num } => p!("mem-end-push-rec {num}"),
-        Op::MemEnd { num } | Op::MemEndJump { num, .. } => p!("mem-end {num}"),
+        Op::MemEnd { num, .. } => p!("mem-end {num}"),
         Op::MemEndRec { num } => p!("mem-end-rec {num}"),
         Op::Fail => p!("fail"),
         Op::Jump { addr } => p!("jump {addr}"),

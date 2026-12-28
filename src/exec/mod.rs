@@ -23,6 +23,19 @@ use crate::types::*;
 use callout::CalloutData;
 use stack::Stack;
 
+/// `x.fill(v)`, without a call where there are few: there mostly are.
+#[inline(always)]
+fn fill<T: Copy>(x: &mut [T], v: T) {
+    match x {
+        [] => {}
+        [a] => *a = v,
+        [a, b] => (*a, *b) = (v, v),
+        [a, b, c] => (*a, *b, *c) = (v, v, v),
+        [a, b, c, d] => (*a, *b, *c, *d) = (v, v, v, v),
+        _ => x.fill(v),
+    }
+}
+
 /// `OnigRegion`: the spans of the last match. An entry that took no part is
 /// `ONIG_REGION_NOTPOS`.
 #[derive(Debug, Clone, Default)]
@@ -55,12 +68,8 @@ impl Region {
     #[inline]
     pub(crate) fn clear(&mut self) {
         const NONE: isize = ONIG_REGION_NOTPOS as isize;
-        if let ([b], [e]) = (&mut self.beg[..], &mut self.end[..]) {
-            (*b, *e) = (NONE, NONE);
-        } else {
-            self.beg.fill(NONE);
-            self.end.fill(NONE);
-        }
+        fill(&mut self.beg, NONE);
+        fill(&mut self.end, NONE);
     }
 }
 

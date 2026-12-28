@@ -7,6 +7,7 @@
 //! the API that nothing in scope calls are left out.
 
 mod codegen;
+mod fuse;
 mod ops;
 mod optimize;
 mod passes;
@@ -290,106 +291,6 @@ impl Program {
         &self.repeat_range
     }
 
-    /// Turns the `Push` of each simple greedy loop into the operation that goes round it
-    /// without dispatching. It changes no jump and no behaviour.
-    fn specialize(&mut self) {
-        let takes_one = |op: &Op| {
-            matches!(
-                op,
-                Op::Str1 { .. }
-                    | Op::CClass { .. }
-                    | Op::CClassNot { .. }
-                    | Op::CClassMix { .. }
-                    | Op::Word
-            )
-        };
-        for i in 0..self.ops.len() {
-            if let Op::PushOrJumpExact1 { addr, c } = self.ops[i] {
-                if let Some([Op::Str1 { c: d }, Op::Jump { addr: -2 }, ..]) = self.ops.get(i + 1..)
-                {
-                    if c == *d {
-                        self.ops[i] = Op::PushOrJumpLoop { addr, c };
-                    }
-                }
-                continue;
-            }
-            if let Op::MemEnd { num } = self.ops[i] {
-                if let Some(Op::Jump { addr }) = self.ops.get(i + 1) {
-                    if let Some(addr) = addr.checked_add(1) {
-                        self.ops[i] = Op::MemEndJump { num, addr };
-                    }
-                }
-                continue;
-            }
-            let Op::Push { addr } = self.ops[i] else {
-                continue;
-            };
-            if !self.ops.get(i + 1).is_some_and(takes_one) {
-                continue;
-            }
-            match self.ops.get(i + 2..) {
-                Some([Op::Jump { addr: -2 }, ..]) => self.ops[i] = Op::PushLoop { addr },
-                Some([Op::Pop, Op::Jump { addr: -3 }, ..]) => {
-                    self.ops[i] = Op::PushPopLoop { addr };
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// What the matcher's unchecked accesses rest on: every operation it can go to from
-    /// another is one of `ops` (the next one, the last being `End`; the one after that where
-    /// an empty loop skips; the targets of jumps, calls and repeats), and every group number
-    /// it indexes the captures with is at most `num_mem`.
-    ///
-    /// The numbers of repeats and callouts are checked too, though the matcher indexes with
-    /// those as usual.
-    fn verify(&self) -> bool {
-        let len = self.ops.len();
-        let inside = |i: usize, addr: i32| i.wrapping_add_signed(addr as isize) < len;
-        let groups = self.num_mem;
-        let group = |n: i32| 0 <= n && n <= groups;
-        let repeat = |id: i32| usize::try_from(id).is_ok_and(|id| id < self.repeat_range.len());
-        let callout = |num: i32| num >= 1 && num as usize <= self.callouts.len();
-        groups >= 0
-            && matches!(self.ops.last(), Some(Op::End))
-            && self.repeat_range.iter().all(|r| r.pcode < len)
-            && self.ops.iter().enumerate().all(|(i, op)| match *op {
-                // and the operation that the loop reads is there
-                Op::PushLoop { addr } | Op::PushPopLoop { addr } => inside(i, addr) && i + 1 < len,
-                Op::Jump { addr }
-                | Op::Push { addr }
-                | Op::PushSuper { addr }
-                | Op::PushOrJumpExact1 { addr, .. }
-                | Op::PushOrJumpLoop { addr, .. }
-                | Op::PushIfPeekNext { addr, .. }
-                | Op::StepBackStart { addr, .. } => inside(i, addr),
-                Op::Repeat { id, addr } | Op::RepeatNg { id, addr } => {
-                    inside(i, addr) && repeat(id)
-                }
-                Op::RepeatInc { id } | Op::RepeatIncNg { id } => repeat(id),
-                Op::CalloutName { num, .. } => callout(num),
-                Op::Call { addr } => addr < len,
-                Op::EmptyCheckEnd { .. }
-                | Op::EmptyCheckEndMemst { .. }
-                | Op::EmptyCheckEndMemstPush { .. } => i + 2 < len,
-                Op::MemEndJump { num, addr } => group(num) && inside(i, addr),
-                Op::MemStart { num }
-                | Op::MemStartPush { num }
-                | Op::MemEnd { num }
-                | Op::MemEndPush { num }
-                | Op::MemEndRec { num }
-                | Op::MemEndPushRec { num } => group(num),
-                Op::Backref1 => groups >= 1,
-                Op::Backref2 => groups >= 2,
-                Op::BackrefN { n } | Op::BackrefNIc { n } => group(n),
-                Op::BackrefMulti { ref ns }
-                | Op::BackrefMultiIc { ref ns }
-                | Op::BackrefCheck { ref ns } => ns.iter().all(|&n| group(n)),
-                _ => true,
-            })
-    }
-
     /// `onig_number_of_captures`.
     pub fn number_of_captures(&self) -> i32 {
         self.num_mem
@@ -524,7 +425,15 @@ mod tests {
                 Op::PushPopLoop { addr },
                 Op::PushOrJumpExact1 { addr, c: 0 },
                 Op::PushOrJumpLoop { addr, c: 0 },
-                Op::MemEndJump { num: 0, addr },
+                Op::PushSet {
+                    addr,
+                    set: BitSet::default(),
+                },
+                Op::PushStr1 {
+                    addr,
+                    c: 0,
+                    next: Next::default(),
+                },
                 Op::PushIfPeekNext { addr, c: 0 },
                 Op::Repeat { id: 0, addr },
                 Op::RepeatNg { id: 0, addr },
@@ -537,6 +446,29 @@ mod tests {
                 assert!(!accepts(core::slice::from_ref(&op)), "{op:?}");
             }
         }
+        for next in [Next(0).0 + 2 * Next::STEP, -Next::STEP, 1, i32::MAX].map(Next) {
+            for op in [
+                Op::Str1 { c: 0, next },
+                Op::Word { next },
+                Op::MemEnd { num: 0, next },
+                Op::PushStr1 {
+                    addr: 1,
+                    c: 0,
+                    next,
+                },
+            ] {
+                assert!(!accepts(core::slice::from_ref(&op)), "{op:?}");
+            }
+        }
+        // a branch, the number of the last one, and whether that is right
+        for (branch, last, right) in [(0, 1, true), (1, 1, false), (0, 2, false)] {
+            let table = AltTable {
+                by_byte: [last; CHAR_MAP_SIZE],
+                branches: [branch, 1].map(|b| Next(b * Next::STEP)).to_vec(),
+            };
+            let table = table.into();
+            assert_eq!(accepts(&[Op::PushTable { addr: 1, table }]), right);
+        }
         for addr in [2, usize::MAX] {
             assert!(!accepts(&[Op::Call { addr }]));
         }
@@ -545,7 +477,9 @@ mod tests {
         assert!(accepts(&[Op::EmptyCheckEnd { mem: 0 }, Op::Fail]));
         for num in [-1, 3] {
             assert!(!accepts(&[Op::MemStart { num }]));
-            assert!(!accepts(&[Op::MemEndJump { num, addr: 1 }]));
+            let next = Next::default();
+            assert!(!accepts(&[Op::MemEnd { num, next }]));
+            assert!(!accepts(&[Op::MemEndPush { num, next }]));
             assert!(!accepts(&[Op::MemEndPushRec { num }]));
             assert!(!accepts(&[Op::BackrefN { n: num }]));
             assert!(!accepts(&[Op::BackrefCheck {
