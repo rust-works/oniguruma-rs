@@ -190,6 +190,34 @@ fn cut(back: &mut [Back], n_back: &mut usize, id: usize) -> Option<usize> {
     None
 }
 
+/// If there is a `(?(1)..|..)` at `i`: whether the group is set, and where it goes on.
+#[inline(always)]
+fn condition(ops: &[Op], i: usize, mem: &[[usize; 2]]) -> Option<(bool, usize)> {
+    let [Op::Mark {
+        id,
+        save_pos: false,
+    }, Op::Push { addr }, Op::BackrefCheck { ns }, cut, ..] = ops.get(i..)?
+    else {
+        return None;
+    };
+    let no = (i + 1).wrapping_add_signed(*addr as isize);
+    for op in [cut, ops.get(no)?] {
+        match op {
+            Op::CutToMark {
+                id: of,
+                restore_pos: false,
+            } if of == id => {}
+            _ => return None,
+        }
+    }
+    let mut is_set = false;
+    for &n in ns {
+        let [start, end] = mem[n as usize];
+        is_set |= start != INVALID && end != INVALID;
+    }
+    Some((is_set, if is_set { i + 4 } else { no + 1 }))
+}
+
 /// The calls that an attempt is in.
 struct Calls {
     /// The entry of the last, or `usize::MAX`.
@@ -361,36 +389,41 @@ impl<'a> Light<'a> {
     }
 
     /// How to make the attempts of a search.
-    #[inline]
+    #[inline(always)]
     pub(super) fn attempt(&mut self, way: OnePass) -> Attempt {
         match (self.reg.enc, way.mode) {
             (Encoding::Utf8, Mode::NONE) => run::<true, { Mode::NONE }>,
             (Encoding::Utf8, Mode::SOME) => run::<true, { Mode::SOME }>,
             (Encoding::Ascii, Mode::NONE) => run::<false, { Mode::NONE }>,
             (Encoding::Ascii, Mode::SOME) => run::<false, { Mode::SOME }>,
-            (enc, _) => {
-                let room = self.bounds.stack.max(MIN_BACK);
-                if self.work.back.len() < room {
-                    self.work.back.resize(room, Back::default());
-                }
-                if self.reg.options & ONIG_OPTION_FIND_LONGEST != 0 {
-                    if way.most != 0
-                        && self.bounds.choices > MOST_TRIED
-                        && self.bounds.stack > MOST_TRIED_OPS
-                    {
-                        self.most = isize::from(way.most);
-                    }
-                    if enc == Encoding::Utf8 {
-                        longest::<true, { Mode::ALL }>
-                    } else {
-                        longest::<false, { Mode::ALL }>
-                    }
-                } else if enc == Encoding::Utf8 {
-                    run::<true, { Mode::ALL }>
-                } else {
-                    run::<false, { Mode::ALL }>
-                }
+            _ => self.attempt_with_all(way),
+        }
+    }
+
+    /// The same for `Mode::ALL`, and makes room for it.
+    #[inline(never)]
+    fn attempt_with_all(&mut self, way: OnePass) -> Attempt {
+        let enc = self.reg.enc;
+        let room = self.bounds.stack.max(MIN_BACK);
+        if self.work.back.len() < room {
+            self.work.back.resize(room, Back::default());
+        }
+        if self.reg.options & ONIG_OPTION_FIND_LONGEST != 0 {
+            if way.most != 0
+                && self.bounds.choices > MOST_TRIED
+                && self.bounds.stack > MOST_TRIED_OPS
+            {
+                self.most = isize::from(way.most);
             }
+            if enc == Encoding::Utf8 {
+                longest::<true, { Mode::ALL }>
+            } else {
+                longest::<false, { Mode::ALL }>
+            }
+        } else if enc == Encoding::Utf8 {
+            run::<true, { Mode::ALL }>
+        } else {
+            run::<false, { Mode::ALL }>
         }
     }
 
@@ -1304,6 +1337,13 @@ fn run<const UTF8: bool, const MODE: u8>(light: &mut Light<'_>, start: usize) ->
                 i += 1;
             }
             Op::Mark { id, .. } if MODE == Mode::SOME => {
+                if let Some((is_set, to)) = condition(ops, i, mem) {
+                    // it is known which way it goes: C's mark and its choice
+                    pushed += 2;
+                    others += u64::from(!is_set);
+                    i = to;
+                    continue;
+                }
                 marks[*id as usize] = s;
                 ways.mark(*id as usize);
                 pushed += 1;
@@ -1519,7 +1559,7 @@ fn last_byte(c: u8, str: &[u8]) -> Option<usize> {
 
 /// The step of an operation that takes one character.
 #[inline]
-fn step_one(body: &Op, enc: Encoding, str: &[u8], s: usize) -> Option<usize> {
+pub(super) fn step_one(body: &Op, enc: Encoding, str: &[u8], s: usize) -> Option<usize> {
     if s >= str.len() {
         return None;
     }

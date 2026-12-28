@@ -47,8 +47,14 @@ impl Deref for Regex {
 }
 
 impl Regex {
+    #[inline(always)]
     fn verified(program: Program) -> Option<Regex> {
-        program.verify().then_some(Regex(program))
+        // not `then_some`, which would move all of it once more
+        if program.verify() {
+            Some(Regex(program))
+        } else {
+            None
+        }
     }
 }
 
@@ -59,6 +65,8 @@ pub enum Literal {
     Anywhere,
     /// It ends with `\z`.
     AtEnd,
+    /// It ends with `\Z`, and has no newline.
+    AtLastLine,
 }
 
 /// `regex_t` (`struct re_pattern_buffer`) with `extp`, as the compiler builds it.
@@ -204,7 +212,10 @@ pub fn onig_compile(
             re.callout_tags = core::mem::take(&mut reg.callout_tags);
             re.specialize();
             re.literal = re.only_literal();
-            Regex::verified(re).ok_or_else(|| OnigError {
+            if let Some(re) = Regex::verified(re) {
+                return Ok(re);
+            }
+            Err(OnigError {
                 code: ONIGERR_PARSER_BUG,
                 info: OnigErrorInfo {
                     enc,
@@ -238,6 +249,9 @@ impl Program {
         let (string, anchor, kind) = match &self.ops[..] {
             [string, Op::End] => (string, 0, Literal::Anywhere),
             [string, Op::EndBuf, Op::End] => (string, ANCR_END_BUF, Literal::AtEnd),
+            [string, Op::SemiEndBuf, Op::End] if !self.exact.contains(&b'\n') => {
+                (string, ANCR_SEMI_END_BUF, Literal::AtLastLine)
+            }
             _ => return Literal::No,
         };
         let n = match string {

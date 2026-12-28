@@ -24,9 +24,30 @@ pub struct OnePass {
     pub(crate) most: u8,
     /// Whether something looks at what is before the place where the attempt starts.
     pub(crate) goes_back: bool,
+    /// Bits of `Found`, of which the methods below are.
+    routes: u32,
+}
+
+impl OnePass {
     /// Whether every search forward starts with an attempt where it starts, or at the first place
     /// that the optimization finds, and the first match ends it.
-    pub(crate) is_simple: bool,
+    #[inline(always)]
+    pub(crate) fn is_simple(self) -> bool {
+        self.routes & Found::SIMPLE != 0
+    }
+
+    /// Whether it is so, and the program is an operation that takes one character, and no more.
+    #[inline(always)]
+    pub(crate) fn is_one_char(self) -> bool {
+        self.routes & Found::ONE_CHAR != 0
+    }
+
+    /// Whether every search forward starts with what the optimization finds, a match starts no
+    /// more than so far before that, and the first match ends it.
+    #[inline(always)]
+    pub(crate) fn is_near(self) -> bool {
+        self.routes & Found::NEAR != 0
+    }
 }
 
 /// What `exec::one_pass` has to know of what it has passed.
@@ -111,6 +132,10 @@ impl Found {
     const LINE: u32 = 1 << 25;
     /// `OnePass::is_simple`.
     const SIMPLE: u32 = 1 << 26;
+    /// `OnePass::is_one_char`.
+    const ONE_CHAR: u32 = 1 << 27;
+    /// `OnePass::is_near`.
+    const NEAR: u32 = 1 << 28;
 }
 
 impl Clone for Found {
@@ -249,7 +274,7 @@ impl Program {
             mode: (found / Found::MODE % 4) as u8,
             most: (found / Found::MOST) as u8,
             goes_back: found & Found::GOES_BACK != 0,
-            is_simple: found & Found::SIMPLE != 0,
+            routes: found,
         })
     }
 
@@ -285,11 +310,20 @@ impl Program {
                     let mode = u32::from(one.mode) * Found::MODE;
                     let steps_back = |op: &Op| matches!(op, Op::StepBackStart { .. });
                     let back = u32::from(self.ops.iter().any(steps_back)) * Found::GOES_BACK;
-                    let is_simple = self.anchor == 0
-                        && self.options & ONIG_OPTION_FIND_LONGEST == 0
+                    let ends_at_first =
+                        self.anchor == 0 && self.options & ONIG_OPTION_FIND_LONGEST == 0;
+                    let is_simple = ends_at_first
                         && (self.optimize == OptimizeType::None || self.finds_start());
+                    let is_near = ends_at_first
+                        && !is_simple
+                        && self.dist_max != INFINITE_LEN
+                        && matches!(self.optimize, OptimizeType::StrFast | OptimizeType::Map);
+                    let is_one_char =
+                        is_simple && matches!(&self.ops[..], [op, Op::End] if takes_one(op));
                     Found::YES
                         | if is_simple { Found::SIMPLE } else { 0 }
+                        | if is_one_char { Found::ONE_CHAR } else { 0 }
+                        | if is_near { Found::NEAR } else { 0 }
                         | back
                         | mode
                         | (u32::from(one.room) * Found::ROOM)
@@ -473,7 +507,7 @@ impl Program {
             },
             most: 0,
             goes_back: false,
-            is_simple: false,
+            routes: 0,
         })
     }
 
@@ -555,7 +589,7 @@ impl Program {
                 0
             },
             goes_back: false,
-            is_simple: false,
+            routes: 0,
         })
     }
 

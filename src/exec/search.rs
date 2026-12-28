@@ -121,15 +121,24 @@ fn find_exact(
     let hay = &str[text..text + places + target.len() - 1];
     let at = if places <= WORD {
         find_exact_near(target, hay, places)?
+    } else if let (&[c], Some(near)) = (target, hay.first_chunk()) {
+        // it often is one of the next
+        match first_of(u64::from_le_bytes(*near), c) {
+            Some(at) => at,
+            None => simd::find_exact(target, pair, hay)?,
+        }
     } else {
         simd::find_exact(target, pair, hay)?
     };
     Some(text + at)
 }
 
-/// The same where `\z` comes after it, for a search from `start`.
+/// The same where `\z` or `\Z` comes after it, for a search from `start`.
 fn find_at_end(reg: &Regex, str: &[u8], start: usize) -> Option<usize> {
-    let at = str.len().checked_sub(reg.exact.len())?;
+    let has_newline = reg.literal == Literal::AtLastLine && str.last() == Some(&b'\n');
+    // It has no newline, so this is the one place.
+    let end = str.len() - usize::from(has_newline);
+    let at = end.checked_sub(reg.exact.len())?;
     let is_there = at >= start && simd::starts_with(&str[at..], &reg.exact);
     // A string can start inside of a character, where `end_buf` does not.
     let is_head = || at == start || onigenc_get_right_adjust_char_head(reg.enc, str, 0, at) == at;
@@ -137,6 +146,17 @@ fn find_at_end(reg: &Regex, str: &[u8], start: usize) -> Option<usize> {
 }
 
 const WORD: usize = 8;
+
+/// The first of the bytes of `word` that is `c`.
+#[inline(always)]
+fn first_of(word: u64, c: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+
+    let x = word ^ (LO * u64::from(c));
+    // the bits above the first can be wrong
+    let zeros = x.wrapping_sub(LO) & !x & LO << 7;
+    (zeros != 0).then(|| zeros.trailing_zeros() as usize / 8)
+}
 
 /// `find_exact` where there are no more than 8 places, the first `places` of `hay`, and no byte
 /// after what the last one needs.
@@ -474,8 +494,9 @@ pub fn onig_search_with_param(
     }
 
     const BEGIN: u32 = ANCR_BEGIN_BUF | ANCR_BEGIN_POSITION;
-    let is_at_begin = reg.anchor & BEGIN == ANCR_BEGIN_BUF && range > start;
-    if is_at_begin && start != 0 {
+    // whether there is a place to start at, and no other
+    let is_at_begin = reg.anchor & BEGIN != 0 && range > start;
+    if is_at_begin && start != 0 && reg.anchor & ANCR_BEGIN_POSITION == 0 {
         return Ok(None);
     }
 
@@ -487,8 +508,52 @@ pub fn onig_search_with_param(
     } else {
         None
     };
-    if let Some(way) = one_pass.filter(|way| way.is_simple && start < range) {
+    // Where only the one at the start of the text can match, and there is a stack from a search
+    // before, a search that fails leaves nothing. The attempt can then as well be made as looking
+    // whether what it needs is there, unless it could go back and try more.
+    if let (Some(way), true) = (one_pass, is_at_begin && mp.stack.has_kept()) {
+        if reg.optimize != OptimizeType::None
+            && ((str.len() - start) as i64) < i64::from(reg.threshold_len)
+        {
+            return Ok(None);
+        }
+        if can_start_at(reg, mp, &str[start..]) == Some(false) {
+            return Ok(None);
+        }
+        if way.mode < Mode::ALL {
+            let area = Area {
+                from: start,
+                start,
+                range: start + 1,
+                data_range,
+                places: None,
+            };
+            let region = region.as_deref_mut();
+            let at = Some(start);
+            if let Ok(found) = light_first(reg, str, &area, region, mp, way, at, Then::Stop) {
+                return found;
+            }
+            one_pass = None;
+        }
+    }
+    let simple = match one_pass {
+        Some(way) if !is_at_begin && way.is_simple() && start < range => Some(way),
+        _ => None,
+    };
+    if let Some(way) = simple {
         // most searches, and nothing of what follows is of use to them
+        if way.is_one_char() {
+            if let Ok(found) = find_one_char(reg, str, start, range, mp) {
+                let Some((s, e)) = found else {
+                    return Ok(None);
+                };
+                if let Some(region) = region {
+                    region.beg[0] = s as isize;
+                    region.end[0] = e as isize;
+                }
+                return Ok(Some(s));
+            }
+        }
         let mut area = Area {
             from: start,
             start,
@@ -509,8 +574,8 @@ pub fn onig_search_with_param(
         } else {
             let first_cap = mp.stack.first_cap(ptr_num(reg));
             let has_room = has_room_for_first(mp.retry_limit_in_match, first_cap);
-            match reg.first_of_attempts().filter(|_| has_room) {
-                Some(first) if !first.of_line && !first.is_at(&str[start..]) => {
+            match reg.first_of_attempts() {
+                Some(first) if has_room && !first.of_line && !first.is_at(&str[start..]) => {
                     let at = next_start(&first, reg.enc, str, start, range);
                     if at >= range {
                         then = Then::Stop;
@@ -536,67 +601,77 @@ pub fn onig_search_with_param(
     }
     // Where there may be a match right at the start, to see that is less than to look where the
     // optimization finds the first. If there is one, it does find it.
-    if reg.optimize == OptimizeType::Map
-        && reg.anchor == 0
-        && start < range
-        && reg.dist_max != INFINITE_LEN
-        && reg.options & ONIG_OPTION_FIND_LONGEST == 0
-    {
-        let first_cap = mp.stack.first_cap(ptr_num(reg));
-        let has_room = has_room_for_first(mp.retry_limit_in_match, first_cap);
-        let way = one_pass
-            .filter(|_| has_room)
-            .filter(|_| (str.len() - start) as i64 >= i64::from(reg.threshold_len))
-            .filter(|_| {
-                reg.first_of_attempts()
-                    .is_some_and(|first| first.is_at(&str[start..]))
-            })
-            .filter(|_| {
-                // else it may not, in text that is not well-formed
-                let past = (start + reg.dist_max as usize).saturating_add(4);
-                str[start..past.min(str.len())].is_ascii()
-            });
-        if let Some(way) = way {
+    if let (OptimizeType::Map, Some(way)) = (reg.optimize, one_pass) {
+        if reg.anchor == 0
+            && start < range
+            && reg.dist_max != INFINITE_LEN
+            && reg.options & ONIG_OPTION_FIND_LONGEST == 0
+            && (str.len() - start) as i64 >= i64::from(reg.threshold_len)
+            && can_start_at(reg, mp, &str[start..]) == Some(true)
+        {
+            // else it may not, in text that is not well-formed
+            let past = (start + reg.dist_max as usize).saturating_add(4);
+            if str[start..past.min(str.len())].is_ascii() {
+                let area = Area {
+                    from: start,
+                    start,
+                    range,
+                    data_range,
+                    places: None,
+                };
+                let region = region.as_deref_mut();
+                let at = Some(start);
+                if let Ok(found) = light_first(reg, str, &area, region, mp, way, at, Then::Forget) {
+                    return found;
+                }
+            }
+        }
+    }
+    if let Some(way) = one_pass {
+        if way.is_near() && start < range {
+            // so no anchor, and all of `str`
+            if ((str.len() - start) as i64) < i64::from(reg.threshold_len) {
+                return Ok(None);
+            }
+            let is_plain_map =
+                reg.optimize == OptimizeType::Map && reg.dist_min == 0 && reg.sub_anchor == 0;
+            let places = if let Some(places) = looked {
+                places
+            } else if is_plain_map {
+                // all of `forward_search` that there is for it
+                match map_search(reg, str, start, str.len()) {
+                    Some(p) => starts_of(reg, str, start, p),
+                    None => return Ok(None),
+                }
+            } else {
+                match forward_search(reg, str, start, str.len()) {
+                    Some(places) => places,
+                    None => return Ok(None),
+                }
+            };
             let area = Area {
                 from: start,
                 start,
                 range,
                 data_range,
-                places: None,
+                places: Some(places),
             };
-            let region = region.as_deref_mut();
-            let at = Some(start);
-            if let Ok(found) = light_first(reg, str, &area, region, mp, way, at, Then::Forget) {
-                return found;
-            }
+            let at = start.max(places.low);
+            let at = if at <= places.high { Some(at) } else { None };
+            let region_too = region.as_deref_mut();
+            return match light_first(reg, str, &area, region_too, mp, way, at, Then::Go) {
+                Ok(found) => found,
+                Err(left_at) => {
+                    general_search(reg, str, &area, region, option, mp, is_plain, left_at)
+                }
+            };
         }
     }
 
-    // Where only the one at the start of the text can match, and there is a stack from a search
-    // before, a search that fails leaves nothing. The attempt can then as well be made as looking
-    // whether what it needs is there, unless it could go back and try more.
-    if let Some(way) = one_pass
-        .filter(|way| is_at_begin && way.mode < Mode::ALL)
-        .filter(|_| mp.stack.has_kept())
-    {
-        if reg.optimize != OptimizeType::None && (str.len() as i64) < i64::from(reg.threshold_len) {
-            return Ok(None);
-        }
-        let area = Area {
-            from: 0,
-            start: 0,
-            range: 1,
-            data_range,
-            places: None,
-        };
-        let region = region.as_deref_mut();
-        if let Ok(found) = light_first(reg, str, &area, region, mp, way, Some(0), Then::Stop) {
-            return found;
-        }
-        one_pass = None;
-    }
     let from = start;
-    let anchored = if str.is_empty() {
+    let anchored = if is_at_begin {
+        Anchored::Range(start, start + 1)
+    } else if str.is_empty() {
         Anchored::Empty
     } else if reg.anchor == 0 {
         Anchored::Range(start, range)
@@ -624,7 +699,10 @@ pub fn onig_search_with_param(
     };
     // Where something is needed that is not there, C makes no attempt either.
     if has_optimize {
-        area.places = looked.or_else(|| first_places(reg, str, start, range));
+        area.places = match looked {
+            None => first_places(reg, str, start, range),
+            looked => looked,
+        };
         if area.places.is_none() {
             return Ok(None);
         }
@@ -760,6 +838,19 @@ fn make_room(mem: &mut Vec<[usize; 2]>, n: usize) {
 #[inline(always)]
 fn has_room_for_first(retry_limit: u64, first_cap: usize) -> bool {
     retry_limit > u64::from(MOST_BEFORE) && first_cap > MOST_BEFORE as usize
+}
+
+/// Whether an attempt at the start of `str` can come to anything, if that is known and the limits
+/// are far.
+#[inline(always)]
+fn can_start_at(reg: &Regex, mp: &MatchParam, str: &[u8]) -> Option<bool> {
+    let first_cap = mp.stack.first_cap(ptr_num(reg));
+    match reg.first_of_attempts() {
+        Some(first) if has_room_for_first(mp.retry_limit_in_match, first_cap) => {
+            Some(first.is_at(str))
+        }
+        _ => None,
+    }
 }
 
 /// A search with `match_at`, from where the light matcher has left it.
@@ -1063,6 +1154,43 @@ fn find_start(reg: &Regex, str: &[u8], s: usize, range: usize) -> Option<usize> 
     } else {
         map_search(reg, str, s, range)
     }
+}
+
+/// A search of a program that is one operation that takes a character, whose one attempt that
+/// counts is at the first place that the optimization finds, or that `First` has. `Err` if that
+/// fails, or is not known to leave nothing.
+#[inline(never)]
+fn find_one_char(
+    reg: &Regex,
+    str: &[u8],
+    start: usize,
+    range: usize,
+    mp: &mut MatchParam,
+) -> Result<Option<(usize, usize)>, ()> {
+    let ptr_num = ptr_num(reg);
+    if !has_room_for_first(mp.retry_limit_in_match, mp.stack.first_cap(ptr_num)) {
+        return Err(());
+    }
+    let step = |s| one_pass::step_one(&reg.ops[0], reg.enc, str, s).map(|e| (s, e));
+    let found = if reg.optimize != OptimizeType::None {
+        match find_start(reg, str, start, range) {
+            Some(s) => Some(step(s).ok_or(())?),
+            None => return Ok(None),
+        }
+    } else if let Some(found) = step(start) {
+        Some(found)
+    } else {
+        let first = reg.first_of_attempts().ok_or(())?;
+        let s = next_start(&first, reg.enc, str, start, range);
+        // at the end there is no character
+        if s < range {
+            Some(step(s).ok_or(())?)
+        } else {
+            None
+        }
+    };
+    mp.stack.search_without_growing(ptr_num);
+    Ok(found)
 }
 
 /// How far `forward_search` looks.

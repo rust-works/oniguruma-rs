@@ -634,14 +634,45 @@ pub(super) enum WbType {
     ZWJ,
 }
 
-/// The type of the range holding `code`, in a sorted list of ranges.
-fn range_type<T: Copy>(ranges: &[(u32, u32, T)], code: OnigCodePoint) -> Option<T> {
-    let low = ranges.partition_point(|r| code > r.1);
-    ranges.get(low).filter(|r| code >= r.0).map(|r| r.2)
+/// How many blocks of 256 code points `Blocks` has: up to U+1FFFF, past which there are few ranges.
+const BLOCKS: usize = 0x200;
+
+/// For the start of each block, and for the end of the last, the first range that does not end
+/// before it. It leaves little to search for: C goes through all the ranges.
+type Blocks = [u16; BLOCKS + 1];
+
+const fn blocks<T: Copy>(ranges: &[(u32, u32, T)]) -> Blocks {
+    let mut first = [0; BLOCKS + 1];
+    let (mut b, mut i) = (0, 0);
+    while b <= BLOCKS {
+        while i < ranges.len() && ranges[i].1 < (b << 8) as u32 {
+            i += 1;
+        }
+        first[b] = i as u16;
+        b += 1;
+    }
+    first
+}
+
+/// The type of the range holding `code`, in a sorted list of ranges with its `blocks`.
+#[inline]
+fn range_type<T: Copy>(
+    ranges: &[(u32, u32, T)],
+    blocks: &Blocks,
+    code: OnigCodePoint,
+) -> Option<T> {
+    let b = (code >> 8) as usize;
+    let (low, high) = match blocks.get(b..b + 2) {
+        Some(&[low, high]) => (usize::from(low), usize::from(high)),
+        _ => (usize::from(blocks[BLOCKS]), ranges.len()),
+    };
+    let i = low + ranges[low..high].partition_point(|r| code > r.1);
+    ranges.get(i).filter(|r| code >= r.0).map(|r| r.2)
 }
 
 fn wb_get_type(code: OnigCodePoint) -> WbType {
-    range_type(&WB_RANGES, code).unwrap_or(WbType::Any)
+    static FIRST: Blocks = blocks(&WB_RANGES);
+    range_type(&WB_RANGES, &FIRST, code).unwrap_or(WbType::Any)
 }
 
 fn is_wb_ignore_tail(t: WbType) -> bool {
@@ -861,7 +892,8 @@ pub(super) enum EgcbType {
 }
 
 fn egcb_get_type(code: OnigCodePoint) -> EgcbType {
-    range_type(&EGCB_RANGES, code).unwrap_or(EgcbType::Other)
+    static FIRST: Blocks = blocks(&EGCB_RANGES);
+    range_type(&EGCB_RANGES, &FIRST, code).unwrap_or(EgcbType::Other)
 }
 
 enum EgcbBreak {
@@ -978,5 +1010,35 @@ pub fn onigenc_egcb_is_break_position(
             }
             n % 2 != 0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_that_of_all<T: Copy + PartialEq + core::fmt::Debug>(ranges: &[(u32, u32, T)]) {
+        let first = blocks(ranges);
+        let all = |code| {
+            let mut holds = ranges.iter().filter(|r| (r.0..=r.1).contains(&code));
+            holds.next().map(|r| r.2)
+        };
+        let ends = ranges.iter().step_by(if cfg!(miri) { 97 } else { 1 });
+        let starts = (0..=BLOCKS as u32 + 1).step_by(if cfg!(miri) { 64 } else { 1 });
+        for code in ends
+            .flat_map(|r| [r.0, r.1])
+            .chain(starts.map(|b| b << 8))
+            .chain([0x10ffff, u32::MAX - 1])
+        {
+            for code in [code.saturating_sub(1), code, code + 1] {
+                assert_eq!(range_type(ranges, &first, code), all(code), "{code:x}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_blocks_lead_to_the_range() {
+        is_that_of_all(&EGCB_RANGES);
+        is_that_of_all(&WB_RANGES);
     }
 }

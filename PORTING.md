@@ -34,9 +34,10 @@ Translate; do not redesign. Keep quirks and upstream bugs, and keep function nam
 What is done in another way than in C, and where it is argued that nobody can tell:
 
 - **Looking for a start** (`src/exec/search.rs`, `src/simd.rs`): strings, bytes of a set and pairs of bytes are looked for a block at
-  a time. A pattern that is only a string has no attempt made at all. Where something is needed that is not in the text, the search ends
-  before anything is set up. C goes from character to character, and in malformed text the places it tries depend on where it began. So
-  where C would look for its string or byte first, places are only passed over if all before them is ASCII.
+  a time. A pattern that is only a string, or an operation for one character, has no attempt made at all. Where something is needed that
+  is not in the text, the search ends before anything is set up. C goes from character to character, and in malformed text the places it
+  tries depend on where it began. So where C would look for its string or byte first, places are only passed over if all before them is
+  ASCII.
 - **Skipping attempts** (`compile::one_pass::First`): what the first two bytes of a match can be is worked out once, and attempts at other
   places are not made. C makes them, but they take a bounded number of backtracks and entries, which the limits have to have room for.
 - **The light matcher** (`src/exec/one_pass.rs`, analysis in `src/compile/one_pass.rs`): most programs are run by a second matcher that

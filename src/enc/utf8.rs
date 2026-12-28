@@ -33,6 +33,9 @@ pub(super) fn mbc_enc_len(c: u8) -> usize {
 }
 
 pub(super) fn is_valid_mbc_string(s: &[u8], mut p: usize, end: usize) -> bool {
+    if s.get(p..end).is_some_and(<[u8]>::is_ascii) {
+        return true;
+    }
     while p < end {
         let c = byte_at(s, p);
         if !is_lead(c) {

@@ -186,6 +186,12 @@ fn known_cases() {
         (r"$(?!a)(?=\W)", b"\xc3", 10_000, 0),
         // a look behind that ends before the start
         (r"(?<=a)\w*", b"a\xe3\x81", 10_000, 0),
+        // a condition is one step, and an operation for one character no attempt
+        (r"(a)?(?(1)b|c)", b"aab ac cb aaab", 10_000, 0),
+        (r"(?:(a)?(?(1)b|c))+", b"abcabab aac", 6, 0),
+        (r".", b"\xe3\x81\n\xc3", 10_000, 0),
+        (r"[^a]", b"aa\xc3\xa9a\xe3", 10_000, 0),
+        (r"\G\w", b"ab c\xc3", 10_000, 0),
         // from which character the search for `b` goes on, where one takes the byte after it
         (
             r"ababaaab|b?abab|a?b",
@@ -203,4 +209,25 @@ fn known_cases() {
     let re = compile(r"(?<n>(?:a(?=\g<n>)|b){2,4}?)", ONIG_OPTION_CAPTURE_GROUP).unwrap();
     let found = search(&re, &mut Scratch::new(), b"aabb", 1);
     assert_eq!(found, Ok(Some(vec![Some((1, 3)), Some((1, 3))])));
+}
+
+/// Which are found without an attempt, with a limit for the search as well.
+#[test]
+fn strings_at_the_end_of_the_last_line() {
+    let cases: &[(&str, &[u8], usize, Span)] = &[
+        (r"ab$", b"ab ab\n", 0, Some((3, 5))),
+        (r"ab$", b"ab ab", 0, Some((3, 5))),
+        (r"ab$", b"ab\n\n", 0, None),
+        (r"ab$", b"ab\nab", 0, Some((3, 5))),
+        (r"ab$", b"ab\n", 1, None),
+        (r"ab$", b"\n", 0, None),
+        (r"ab$", b"", 0, None),
+        (r"\n$", b"a\n\n", 0, Some((1, 2))),
+        (r"a\z", b"a\n", 0, None),
+    ];
+    for &(pattern, subject, start, span) in cases {
+        let re = compile(pattern, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let found = search(&re, &mut Scratch::new(), subject, start);
+        assert_eq!(found, Ok(span.map(|_| vec![span])), "{pattern} {subject:?}");
+    }
 }
