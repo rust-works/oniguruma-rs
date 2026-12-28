@@ -218,11 +218,14 @@ def cases(count, seed):
             yield enc, copt, sopt, retm, rets, stack, mode, pat, s
 
 
-def run(program, lines, timeout, args=()):
-    """One output line per input line; a crashed or hung line is reported as CRASH."""
-    out = []
+def run(program, lines, timeout, args=(), starts=()):
+    """One output line per input line; a crashed or hung line is reported as CRASH. Also returns
+    the lines at which a process started; one starts at each of `starts` in any case."""
+    out, started = [], []
     while len(out) < len(lines):
-        rest = lines[len(out):len(out) + 2000]
+        first = len(out)
+        started.append(first)
+        rest = lines[first:min([first + 2000] + [i for i in starts if i > first])]
         try:
             p = subprocess.run([program, *args], input=''.join(rest).encode(), capture_output=True,
                                timeout=timeout)
@@ -235,7 +238,7 @@ def run(program, lines, timeout, args=()):
             if status == 0:
                 sys.exit('%s stopped early' % program)
             out.append('CRASH %s' % status)
-    return out
+    return out, started
 
 
 def main():
@@ -257,8 +260,11 @@ def main():
                      for c in all_cases]
     lines = ['%s %d %d %d %d %d %d %s %s\n' % (c[:7] + (c[7].hex() or '-', c[8].hex() or '-'))
              for c in all_cases]
-    c = run(os.path.join(OUT, 'search_dump'), lines, 120, extra)
-    rs = run(os.path.join(ROOT, 'target', 'release', 'examples', 'search_dump'), lines, 300, extra)
+    c, started = run(os.path.join(OUT, 'search_dump'), lines, 120, extra)
+    # A shared match parameter lasts as long as its process, and what it has kept decides later
+    # results: after a crash or a hang of the C, the port has to start anew where the C did.
+    rs, _ = run(os.path.join(ROOT, 'target', 'release', 'examples', 'search_dump'), lines, 300,
+                extra, started)
 
     crashes, diffs, refused, searches, matches, errors = [], [], 0, 0, 0, {}
     for case, a, b in zip(all_cases, c, rs):
