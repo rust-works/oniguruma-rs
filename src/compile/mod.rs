@@ -86,6 +86,8 @@ pub struct Program {
     /// The BMH skip table, or the character map.
     pub map: [u8; CHAR_MAP_SIZE],
     pub map_offset: i32,
+    /// The character map as a set, when `optimize` is `Map`.
+    pub map_set: BitSet,
     pub dist_min: OnigLen,
     pub dist_max: OnigLen,
 
@@ -245,6 +247,7 @@ impl Program {
             exact: Vec::new(),
             map: [0; CHAR_MAP_SIZE],
             map_offset: 0,
+            map_set: BitSet::default(),
             dist_min: 0,
             dist_max: 0,
             callouts: Vec::new(),

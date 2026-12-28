@@ -13,6 +13,7 @@ use crate::parse::{
     UPDATE_VAR_RIGHT_RANGE_FROM_STACK, UPDATE_VAR_RIGHT_RANGE_FROM_S_STACK,
     UPDATE_VAR_RIGHT_RANGE_INIT, UPDATE_VAR_RIGHT_RANGE_TO_S, UPDATE_VAR_S_FROM_STACK,
 };
+use crate::simd;
 use crate::types::*;
 
 /// The byte code position of the entry at the bottom of the stack (`FinishCode`).
@@ -1308,40 +1309,25 @@ fn run(
                     break 'fail;
                 }
 
+                // The same with a `Pop` after the step: each round leaves the stack as it was, so
+                // only the last `ALT` is pushed.
                 Op::PushPopLoop { addr } => {
                     let exit = rel(pc, *addr).addr();
-                    macro_rules! go_round {
-                        ($step:expr) => {
-                            loop {
-                                push_alt!(exit, s);
-                                match $step {
-                                    Some(next) => s = next,
-                                    None => break,
-                                }
-                                // the `Pop`: never the bottom entry, the one just pushed
-                                top -= 1;
-                            }
-                        };
-                    }
                     debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
                     // SAFETY: `verify` checked that there is an operation after this one.
-                    match unsafe { &*pc.wrapping_add(1) } {
-                        Op::Str1 { c } => go_round!(step_byte(str, s, right_range, *c)),
-                        Op::CClass { bs } => go_round!(step_cclass(enc, str, s, right_range, bs)),
-                        Op::CClassMix { bs, mb } => {
-                            go_round!(step_mix(enc, str, s, right_range, bs, mb))
+                    let body = unsafe { &*pc.wrapping_add(1) };
+                    match end_of_run(body, enc, str, s, right_range) {
+                        Some(e) => {
+                            push_alt!(exit, e);
+                            break 'fail;
                         }
-                        Op::Word => go_round!(step_word(enc, str, s, right_range)),
-                        Op::CClassNot { bs } => {
-                            go_round!(step_cclass_not(enc, str, s, right_range, bs))
-                        }
-                        _ => {
+                        // as a `Push`
+                        None => {
                             push_alt!(exit, s);
                             pc = pc.wrapping_add(1);
                             continue 'vm;
                         }
                     }
-                    break 'fail;
                 }
 
                 Op::Push { addr } => {
@@ -1815,6 +1801,78 @@ fn step_word(enc: Encoding, str: &[u8], s: usize, right_range: usize) -> Option<
     (s < right_range && enc.is_mbc_word(str, s, str.len())).then(|| s + enc.mbc_enc_len(str, s))
 }
 
+/// Where `body`, an operation that takes one character, first fails when it is repeated from `s`
+/// on; `None` if it is not one that this knows.
+///
+/// Not in the matcher's loop: more code there makes other operations slower.
+#[inline(never)]
+fn end_of_run(body: &Op, enc: Encoding, str: &[u8], s: usize, right_range: usize) -> Option<usize> {
+    /// After how many bytes to look for the end many bytes at a time.
+    const NEAR: usize = 16;
+
+    #[inline(always)]
+    fn run(
+        mut s: usize,
+        step: impl Fn(usize) -> Option<usize>,
+        skip: impl Fn(usize) -> usize,
+    ) -> usize {
+        let (mut wait, mut skip_at) = (NEAR, s + NEAR);
+        while let Some(next) = step(s) {
+            s = next;
+            if s >= skip_at {
+                let from = s;
+                s = skip(s);
+                // in text that is not ASCII it gets nowhere: try less often
+                wait = if s - from < NEAR { wait * 2 } else { NEAR };
+                skip_at = s + wait;
+            }
+        }
+        s
+    }
+
+    let skip = |s| skip_ascii(body, str, s, right_range);
+    Some(match body {
+        Op::Str1 { c } => run(s, |s| step_byte(str, s, right_range, *c), skip),
+        Op::CClass { bs } => run(s, |s| step_cclass(enc, str, s, right_range, bs), skip),
+        Op::CClassMix { bs, mb } => run(s, |s| step_mix(enc, str, s, right_range, bs, mb), skip),
+        Op::Word => run(s, |s| step_word(enc, str, s, right_range), skip),
+        Op::CClassNot { bs } => run(s, |s| step_cclass_not(enc, str, s, right_range, bs), skip),
+        _ => return None,
+    })
+}
+
+/// The words of a `BitSet` that have the ASCII characters.
+const ASCII_WORDS: usize = 4;
+
+/// The ASCII characters of `Op::Word`.
+const ASCII_WORD: [u32; ASCII_WORDS] = [0, 0x03ff_0000, 0x87ff_fffe, 0x07ff_fffe];
+
+/// The first place at `s` or after it that has no ASCII character which `body` takes, or
+/// `right_range`. `body` is as for `end_of_run`.
+#[cold]
+#[inline(never)]
+fn skip_ascii(body: &Op, str: &[u8], s: usize, right_range: usize) -> usize {
+    // what it does not take, and all that is not ASCII
+    let mut stop: BitSet = [!0; BITSET_REAL_SIZE];
+    match body {
+        Op::Str1 { c } if c.is_ascii() => bitset_clear_bit(&mut stop, u32::from(*c)),
+        Op::CClass { bs } | Op::CClassMix { bs, .. } => {
+            for i in 0..ASCII_WORDS {
+                stop[i] = !bs[i];
+            }
+        }
+        Op::CClassNot { bs } => stop[..ASCII_WORDS].copy_from_slice(&bs[..ASCII_WORDS]),
+        Op::Word => {
+            for i in 0..ASCII_WORDS {
+                stop[i] = !ASCII_WORD[i];
+            }
+        }
+        _ => return s,
+    }
+    let rest = str.get(s..right_range).unwrap_or(&[]);
+    s + simd::find(&stop, rest).unwrap_or(rest.len())
+}
+
 #[inline]
 fn rel(pc: *const Op, addr: i32) -> *const Op {
     pc.wrapping_offset(addr as isize)
@@ -1839,5 +1897,20 @@ fn is_word(enc: Encoding, s: &[u8], p: usize, end: usize, ascii: bool) -> bool {
         enc.is_mbc_word_ascii(s, p, end)
     } else {
         enc.is_mbc_word(s, p, end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_word_has_the_ascii_characters_of_word() {
+        let bs = [ASCII_WORD, [0; 4]].concat();
+        let bs: BitSet = bs.try_into().unwrap();
+        for c in 0..128u8 {
+            let word = step_word(Encoding::Utf8, &[c], 0, 1).is_some();
+            assert_eq!(bitset_at(&bs, u32::from(c)), word, "{c:#x}");
+        }
     }
 }

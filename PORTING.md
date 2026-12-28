@@ -14,11 +14,12 @@ Translate; do not redesign. Keep quirks and upstream bugs, and keep function nam
 
 ## Code
 
-- `no_std` with `alloc`. No dependencies. `#![deny(unsafe_code)]`, with two exceptions, both in `exec::vm::run`: the matcher reads its
+- `no_std` with `alloc`. No dependencies. `#![deny(unsafe_code)]`, with three exceptions. Two are in `exec::vm::run`: the matcher reads its
   program, stack and captures without bounds checks (the argument is on the function;
   `Program::verify` is what it rests on, and only a program that passed it becomes a `Regex`;
   `tests/vm_ops.rs` runs under Miri, with strict provenance), and one assembler directive
-  aligns it.
+  aligns it. The third is `src/simd.rs`: loads of whole blocks and calls of functions for processor features, behind a safe function
+  that Miri and other targets run a byte at a time.
 - Rust 1.89.
 - Positions are byte offsets (`usize`), never pointers. Subjects and patterns are `&[u8]`.
 - No global mutable state: what C keeps in globals becomes a parameter or a field.

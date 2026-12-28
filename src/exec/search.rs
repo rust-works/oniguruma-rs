@@ -7,6 +7,7 @@ use crate::compile::{OptimizeType, Regex};
 use crate::enc::{
     onigenc_get_prev_char_head, onigenc_get_right_adjust_char_head, onigenc_step_back, Encoding,
 };
+use crate::simd;
 use crate::types::*;
 
 fn slow_search(
@@ -175,23 +176,57 @@ fn find_exact(target: &[u8], str: &[u8], text: usize, text_range: usize) -> Opti
     }
 }
 
-fn map_search(
-    enc: Encoding,
-    map: &[u8; CHAR_MAP_SIZE],
-    str: &[u8],
-    text: usize,
-    text_range: usize,
-) -> Option<usize> {
-    let mut s = text;
+/// The first character at `text` or after it and before `text_range` whose first byte is in the
+/// map.
+///
+/// C looks at one character after another. This does so for a few, and then looks for the next
+/// byte of the map wherever it is, and checks that C would have come by there: it steps over the
+/// length that a lead byte announces, whatever follows, so in text that is not valid UTF-8 a
+/// byte of the map can be inside a character.
+fn map_search(reg: &Regex, str: &[u8], text: usize, text_range: usize) -> Option<usize> {
+    /// As many as it takes for `simd::find` to be worth the call.
+    const NEAR: usize = 4;
+
+    let (enc, map) = (reg.enc, &reg.map);
     let range = text_range.min(str.len());
-    while s < range {
-        let c = str[s];
-        if map[usize::from(c)] != 0 {
-            return Some(s);
+    let mut s = text;
+    loop {
+        for _ in 0..NEAR {
+            if s >= range {
+                return None;
+            }
+            if map[usize::from(str[s])] != 0 {
+                return Some(s);
+            }
+            s += enc.mbc_enc_len(str, s);
         }
-        s += enc.mbc_enc_len(str, s);
+        let p = s + simd::find(&reg.map_set, str.get(s..range)?)?;
+        s = char_head_from(enc, str, s, p);
+        if s == p {
+            return Some(p);
+        }
     }
-    None
+}
+
+/// Where going from character to character from `s`, which is not above `p`, first gets to `p`
+/// or past it.
+fn char_head_from(enc: Encoding, str: &[u8], s: usize, p: usize) -> usize {
+    let longest = enc.max_enc_len();
+    let before = &str[s.max(p.saturating_sub(longest - 1))..p];
+    if before.iter().all(|&c| c < 0x80) {
+        return p;
+    }
+    // Back to a place that no byte before it reaches over: the way from `s` goes through it.
+    let mut q = p;
+    while let Some(over) =
+        (s.max(q.saturating_sub(longest - 1))..q).find(|&i| i + enc.mbc_enc_len(str, i) > q)
+    {
+        q = over;
+    }
+    while q < p {
+        q += enc.mbc_enc_len(str, q);
+    }
+    q
 }
 
 fn map_search_backward(
@@ -249,7 +284,7 @@ fn forward_search(reg: &Regex, str: &[u8], start: usize, range: usize) -> Option
             OptimizeType::StrFastStepForward => {
                 sunday_quick_search_step_forward(reg, &reg.exact, str, p, range)
             }
-            OptimizeType::Map => map_search(enc, &reg.map, str, p, range),
+            OptimizeType::Map => map_search(reg, str, p, range),
             OptimizeType::None => Some(p),
         };
         p = found.filter(|&p| p < range)?;
@@ -736,6 +771,8 @@ fn search_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile::onig_new;
+    use crate::syntax::ONIG_SYNTAX_PERL_NG;
 
     /// `find_exact` against a search one byte at a time, around the sizes of its blocks.
     #[test]
@@ -763,6 +800,46 @@ mod tests {
                 want,
                 "{target:?} {str:?}"
             );
+        }
+    }
+
+    /// `map_search` against C's: a character after another.
+    #[test]
+    fn map_search_finds_what_c_does_in_text_that_is_not_valid_too() {
+        let mut x = 12345u32;
+        let mut next = |n: usize| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (x >> 16) as usize % n
+        };
+        let bytes = [
+            b'.', b'.', b'.', b'a', 0x80, 0xc3, 0xe3, 0xf0, 0xf4, 0xff, 0xa9,
+        ];
+        for pattern in ["[ab]", "é|0", "é|あ", "[@#%.]"] {
+            let reg = onig_new(
+                pattern.as_bytes(),
+                0,
+                Encoding::Utf8,
+                &ONIG_SYNTAX_PERL_NG,
+                0,
+            )
+            .unwrap();
+            assert_eq!(reg.optimize, OptimizeType::Map, "{pattern}");
+            for _ in 0..if cfg!(miri) { 20 } else { 40_000 } {
+                let kinds = 1 + next(bytes.len());
+                let str: alloc::vec::Vec<u8> = (0..next(150)).map(|_| bytes[next(kinds)]).collect();
+                let text = next(str.len() + 1);
+                let range = text + next(str.len() - text + 1);
+                let mut want = text;
+                while want < range && reg.map[usize::from(str[want])] == 0 {
+                    want += reg.enc.mbc_enc_len(&str, want);
+                }
+                let want = (want < range).then_some(want);
+                assert_eq!(
+                    map_search(&reg, &str, text, range),
+                    want,
+                    "{pattern} {str:?}"
+                );
+            }
         }
     }
 }

@@ -921,6 +921,9 @@ impl Compiler<'_> {
 
     fn set_optimize_map(&mut self, m: &OptMap) {
         self.re.map = m.map;
+        for (c, _) in m.map.iter().enumerate().filter(|(_, &v)| v != 0) {
+            bitset_set_bit(&mut self.re.map_set, c as u32);
+        }
         self.re.optimize = OptimizeType::Map;
         self.re.dist_min = m.mm.min;
         self.re.dist_max = m.mm.max;

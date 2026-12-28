@@ -172,3 +172,33 @@ fn calls_nest_twenty_deep() {
     );
     assert_eq!(re.search(nested(21).as_bytes(), 0).unwrap(), None);
 }
+
+#[test]
+fn a_possessive_loop_ends_where_its_characters_do() {
+    // the loop looks for the end of a long run many bytes at a time
+    for (pattern, run, stop) in [
+        ("x++", "x", "y"),
+        ("[a-z]++", "q", "Q"),
+        ("[^,]++", "é.", ","),
+        ("[^,]++", ".", ","),
+        (r"\w++", "aé_9", "-"),
+        ("[a-zé]++", "é", "è"),
+        ("[a-zé]++", "aaaaaaaaaaaaaaaaaaaaaaaaaaé", "\u{7f}"),
+    ] {
+        let re = compile(pattern);
+        for n in 1..100 {
+            let run = run.repeat(n);
+            for subject in [
+                run.clone(),
+                format!("{run}{stop}"),
+                format!("{run}{stop}{run}"),
+            ] {
+                assert_eq!(
+                    re.search(subject.as_bytes(), 0).unwrap(),
+                    Some(vec![Some((0, run.len()))]),
+                    "{pattern} {subject}"
+                );
+            }
+        }
+    }
+}

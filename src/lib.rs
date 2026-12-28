@@ -80,6 +80,7 @@ pub mod options;
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub mod parse;
+mod simd;
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub mod syntax;
