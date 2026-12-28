@@ -1,7 +1,7 @@
 //! `onig_search_with_param`: where a match can start, found with the optimization info, and
 //! `match_at` at each such place.
 
-use super::vm::{match_at, ptr_num, MatchArg};
+use super::vm::{match_at, ptr_num, MatchArg, Now};
 use super::{MatchParam, Region};
 use crate::compile::{OptimizeType, Regex};
 use crate::enc::{
@@ -454,10 +454,9 @@ pub fn onig_search_with_param(
 
     // `match_at` initializes these; they only have to be long enough.
     let n = reg.num_mem as usize + 1;
-    if mp.mem.len() < n * 2 {
-        mp.mem.resize(n * 2, 0);
+    if mp.mem.len() < n {
+        mp.mem.resize(n, [0; 2]);
     }
-    let (mem_start, mem_end) = mp.mem[..n * 2].split_at_mut(n);
 
     let mut msa = MatchArg {
         reg,
@@ -474,8 +473,8 @@ pub fn onig_search_with_param(
         retry_limit_in_search_counter: 0,
         best_len: ONIG_MISMATCH as isize,
         best_s: 0,
-        mem_start,
-        mem_end,
+        mem: &mut mp.mem[..n],
+        now: Now::default(),
     };
 
     let found = match anchored {
@@ -667,6 +666,44 @@ fn search_loop(
 
             if ((end - start) as i64) < threshold_len {
                 return MISMATCH;
+            }
+
+            if reg.dist_max == 0 && reg.dist_min == 0 && reg.sub_anchor == 0 {
+                // What it finds is where a match starts.
+                match reg.optimize {
+                    OptimizeType::StrFast => loop {
+                        let found = find_exact(&reg.exact, reg.exact_pair, str, s, range);
+                        s = match found {
+                            Some(p) => p,
+                            None => return MISMATCH,
+                        };
+                        loop {
+                            try_at!(s, data_range);
+                            s += enc.mbc_enc_len(str, s);
+                            if s >= range {
+                                return MISMATCH;
+                            }
+                            if !str
+                                .get(s..)
+                                .is_some_and(|t| simd::starts_with(t, &reg.exact))
+                            {
+                                break;
+                            }
+                        }
+                    },
+                    OptimizeType::Map => loop {
+                        s = match map_search(reg, str, s, range) {
+                            Some(p) => p,
+                            None => return MISMATCH,
+                        };
+                        try_at!(s, data_range);
+                        s += enc.mbc_enc_len(str, s);
+                        if s >= range {
+                            return MISMATCH;
+                        }
+                    },
+                    _ => {}
+                }
             }
 
             if reg.dist_max != INFINITE_LEN {

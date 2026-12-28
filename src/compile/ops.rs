@@ -7,6 +7,8 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use crate::bytes::Bytes;
+use crate::enc::Ranges;
 use crate::types::*;
 
 /// `enum OptimizeType`.
@@ -76,6 +78,35 @@ impl Default for Next {
     }
 }
 
+/// What some place in the program can go on with: the next bytes without which all the ways from
+/// there fail before they take anything, and what C does in failing. `Default` knows nothing,
+/// and lets all pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Follow {
+    /// The bytes that it can succeed on.
+    pub(crate) set: BitSet,
+    /// Whether it can at the end.
+    pub(crate) at_end: bool,
+    /// A group whose end is set before it fails, or 0.
+    pub(crate) mem_end: i32,
+    /// How many failures it takes.
+    pub(crate) fails: u16,
+    /// How many entries it pushes, at the most, all of which come off again.
+    pub(crate) room: u16,
+}
+
+impl Default for Follow {
+    fn default() -> Self {
+        Follow {
+            set: [!0; BITSET_REAL_SIZE],
+            at_end: true,
+            mem_end: 0,
+            fails: 1,
+            room: 0,
+        }
+    }
+}
+
 /// An alternation of which most branches can be ruled out by the next byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AltTable {
@@ -96,7 +127,7 @@ pub enum Op {
     Str {
         mb_len: u32,
         n: u32,
-        s: Box<[u8]>,
+        s: Bytes,
         next: Next,
     },
     /// The `Str` of one byte, and that of two, apart so that the matcher need not look at
@@ -120,6 +151,7 @@ pub enum Op {
     /// goes round without dispatching. The two operations stay where they are.
     PushLoop {
         addr: i32,
+        follow: Follow,
     },
     /// The same with a `Pop` before the jump, the loop of `x*+`.
     PushPopLoop {
@@ -131,15 +163,31 @@ pub enum Op {
     PushOrJumpLoop {
         addr: i32,
         c: u8,
+        follow: Follow,
     },
-    /// A `Push` whose next operation can only succeed on a byte of `set`: on another one its
-    /// failure takes the `ALT` off again. This and the two below are made by
-    /// `Regex::specialize` as well, and leave the other operations where they are.
+    /// A `Push` with what is known of what comes after it, the `ALT` included. This and the
+    /// three below are made by `Regex::specialize` as well, and leave the other operations
+    /// where they are.
     PushSet {
         addr: i32,
-        set: BitSet,
+        first: Follow,
     },
-    /// The same with the `Str1` after it.
+    /// The same with the `MemStartPush` after it.
+    PushMem {
+        addr: i32,
+        num: i32,
+        first: Follow,
+    },
+    /// `PushOrJumpExact1`, the `MemStartPush` after it, and the `Str1` of the byte, if that is
+    /// next.
+    PushOrJumpMem {
+        addr: i32,
+        num: i32,
+        c: u8,
+        takes: bool,
+        next: Next,
+    },
+    /// A `Push` with the `Str1` after it.
     PushStr1 {
         addr: i32,
         c: u8,
@@ -156,24 +204,28 @@ pub enum Op {
     },
     /// `mb` is `[n, from1, to1, ..]`.
     CClassMb {
-        mb: Box<[OnigCodePoint]>,
+        mb: Ranges,
     },
     CClassMbNot {
-        mb: Box<[OnigCodePoint]>,
+        mb: Ranges,
     },
     CClassMix {
         bs: BitSet,
-        mb: Box<[OnigCodePoint]>,
+        mb: Ranges,
         next: Next,
     },
     CClassMixNot {
         bs: BitSet,
-        mb: Box<[OnigCodePoint]>,
+        mb: Ranges,
     },
     AnyChar,
     AnyCharMl,
-    AnyCharStar,
-    AnyCharMlStar,
+    AnyCharStar {
+        follow: Follow,
+    },
+    AnyCharMlStar {
+        follow: Follow,
+    },
     AnyCharStarPeekNext {
         c: u8,
     },
@@ -286,6 +338,15 @@ pub enum Op {
     Repeat {
         id: i32,
         addr: i32,
+    },
+    /// `Repeat` of an operation that takes one character, the `RepeatInc` after it, and
+    /// leaving the loop. `lower` and `upper` are those of the `RepeatRange`.
+    RepeatOne {
+        id: i32,
+        addr: i32,
+        lower: u32,
+        upper: u32,
+        follow: Follow,
     },
     RepeatNg {
         id: i32,

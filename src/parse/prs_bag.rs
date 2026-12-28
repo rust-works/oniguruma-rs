@@ -24,7 +24,7 @@ fn option_negate(option: &mut OnigOptionType, flag: OnigOptionType, negate: bool
     }
 }
 
-impl Parser<'_> {
+impl Parser<'_, '_> {
     fn set_whole_options(&mut self, option: OnigOptionType) -> Result<(), i32> {
         if self.env.flags & PE_FLAG_HAS_WHOLE_OPTIONS != 0 {
             return Err(ONIGERR_INVALID_GROUP_OPTION);

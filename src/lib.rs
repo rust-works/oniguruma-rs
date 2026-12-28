@@ -64,6 +64,7 @@
 extern crate alloc;
 
 mod api;
+mod bytes;
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub mod compile;

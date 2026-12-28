@@ -17,7 +17,7 @@ use crate::types::{
 
 pub use ascii::{ascii_code_to_lower_case, is_ascii_code_ctype};
 pub use unicode::{
-    onig_is_in_code_range, onigenc_egcb_is_break_position, onigenc_wb_is_break_position,
+    onig_is_in_code_range, onigenc_egcb_is_break_position, onigenc_wb_is_break_position, Ranges,
 };
 
 pub const ASCII_LIMIT: OnigCodePoint = 127;
@@ -228,7 +228,10 @@ impl Encoding {
     /// `ONIGENC_IS_CODE_WORD`.
     #[inline]
     pub fn is_code_word(self, code: OnigCodePoint) -> bool {
-        self.is_code_ctype(code, ONIGENC_CTYPE_WORD)
+        match self {
+            Encoding::Ascii => self.is_code_ctype(code, ONIGENC_CTYPE_WORD),
+            Encoding::Utf8 => unicode::is_code_word(code),
+        }
     }
 
     /// `get_ctype_code_range`: `(sb_out, ranges)`, where `ranges` is `[n, from1, to1, ...]`.

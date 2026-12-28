@@ -12,8 +12,8 @@ use alloc::vec::Vec;
 
 use super::tune::MinMaxCharLen;
 use super::{CheckPositionType, TextSegmentBoundaryType};
-use super::{Compiler, Next, Op, RepeatRange};
-use crate::enc::Encoding;
+use super::{Compiler, Follow, Next, Op, RepeatRange};
+use crate::enc::{Encoding, Ranges};
 use crate::parse::*;
 use crate::types::*;
 
@@ -104,13 +104,16 @@ fn add_string(ops: &mut Vec<Op>, s: &[u8], mb_len: usize, n: usize) {
         _ => Op::Str {
             mb_len: mb_len as u32,
             n: n as u32,
-            s: (0..byte_len).map(at).collect(),
+            s: match s.get(..byte_len) {
+                Some(s) => s.into(),
+                None => (0..byte_len).map(at).collect::<Vec<u8>>()[..].into(),
+            },
             next: Next::default(),
         },
     });
 }
 
-impl Compiler<'_> {
+impl Compiler<'_, '_> {
     /// `add_op`.
     pub(super) fn add_op(&mut self, op: Op) {
         self.re.ops.push(op);
@@ -476,7 +479,7 @@ impl Compiler<'_> {
                     .first()
                     .map_or(0, |&n| (n as usize).saturating_mul(2).saturating_add(1))
                     .min(m.len());
-                let mb: Box<[OnigCodePoint]> = m[..used].into();
+                let mb = Ranges::from(&m[..used]);
                 if bs.iter().all(|&w| w == 0) {
                     if not {
                         Op::CClassMbNot { mb }
@@ -667,8 +670,12 @@ impl Compiler<'_> {
                     Op::AnyCharStarPeekNext { c }
                 }
             }
-            None if ml => Op::AnyCharMlStar,
-            None => Op::AnyCharStar,
+            None if ml => Op::AnyCharMlStar {
+                follow: Follow::default(),
+            },
+            None => Op::AnyCharStar {
+                follow: Follow::default(),
+            },
         };
         self.add_op(op);
         Ok(())

@@ -105,9 +105,9 @@ pub struct MemEnv {
     pub empty_repeat_node: Option<NodeId>,
 }
 
-/// `ParseEnv`. It owns the pattern and the tree made from it.
+/// `ParseEnv`. It owns the tree made from the pattern.
 #[derive(Debug, Clone)]
-pub struct ParseEnv {
+pub struct ParseEnv<'p> {
     pub options: OnigOptionType,
     pub case_fold_flag: OnigCaseFoldType,
     pub enc: Encoding,
@@ -117,13 +117,13 @@ pub struct ParseEnv {
     pub backtrack_mem: MemStatusType,
     /// Set by the compiler.
     pub backrefed_mem: MemStatusType,
-    pub pattern: Vec<u8>,
+    pub pattern: &'p [u8],
     /// The range of the pattern that the error message quotes.
     pub error: Option<(usize, usize)>,
     pub num_call: i32,
     pub num_mem: i32,
     pub num_named: i32,
-    /// Indexed by group number; 0 is the whole pattern.
+    /// Indexed by group number; 0 is the whole pattern. Empty until there is a group.
     pub mem_env: Vec<MemEnv>,
     pub backref_num: i32,
     pub keep_num: i32,
@@ -136,9 +136,9 @@ pub struct ParseEnv {
     pub tree: Tree,
 }
 
-impl ParseEnv {
+impl<'p> ParseEnv<'p> {
     /// A limit of 0 means the default, as with `onig_set_parse_depth_limit`.
-    pub fn new(parse_depth_limit: u32) -> ParseEnv {
+    pub fn new(pattern: &'p [u8], parse_depth_limit: u32) -> ParseEnv<'p> {
         ParseEnv {
             options: ONIG_OPTION_NONE,
             case_fold_flag: ONIGENC_CASE_FOLD_DEFAULT,
@@ -147,12 +147,12 @@ impl ParseEnv {
             cap_history: 0,
             backtrack_mem: 0,
             backrefed_mem: 0,
-            pattern: Vec::new(),
+            pattern,
             error: None,
             num_call: 0,
             num_mem: 0,
             num_named: 0,
-            mem_env: alloc::vec![MemEnv::default()],
+            mem_env: Vec::new(),
             backref_num: 0,
             keep_num: 0,
             id_num: 0,
@@ -165,7 +165,7 @@ impl ParseEnv {
             flags: 0,
             // Room for a small pattern, so that the nodes are not moved as they are added.
             tree: Tree {
-                nodes: Vec::with_capacity(24),
+                nodes: Vec::with_capacity(8),
             },
         }
     }
@@ -191,6 +191,10 @@ impl ParseEnv {
         if self.num_mem + 1 > MAX_CAPTURE_NUM {
             return Err(ONIGERR_TOO_MANY_CAPTURES);
         }
+        if self.mem_env.is_empty() {
+            self.mem_env.reserve(8);
+            self.mem_env.push(MemEnv::default());
+        }
         self.mem_env.push(MemEnv::default());
         self.num_mem += 1;
         Ok(self.num_mem)
@@ -199,6 +203,9 @@ impl ParseEnv {
     fn scan_env_set_mem_node(&mut self, num: i32, node: NodeId) -> Result<(), i32> {
         if self.num_mem < num {
             return Err(ONIGERR_PARSER_BUG);
+        }
+        if self.mem_env.is_empty() {
+            self.mem_env.push(MemEnv::default());
         }
         self.mem_env[num as usize].mem_node = Some(node);
         Ok(())
@@ -221,13 +228,13 @@ pub(crate) fn opton_is_ascii_mode_ctype(ctype: i32, options: OnigOptionType) -> 
 }
 
 /// One run of `onig_parse_tree`: the pattern, `ParseEnv` and `regex_t`.
-struct Parser<'a> {
+struct Parser<'a, 'p> {
     s: &'a [u8],
-    env: &'a mut ParseEnv,
+    env: &'a mut ParseEnv<'p>,
     reg: &'a mut ParseReg,
 }
 
-impl Parser<'_> {
+impl Parser<'_, '_> {
     /// `onig_scan_env_set_error_string`.
     fn set_error_string(&mut self, arg: usize, arg_end: usize) {
         self.env.error = Some((arg, arg_end));
@@ -264,25 +271,21 @@ impl Parser<'_> {
     }
 }
 
-/// `onig_parse_tree`: parses `pattern` into `env.tree` and returns the root.
+/// `onig_parse_tree`: parses the pattern of `env`, which is a new one, into `env.tree` and
+/// returns the root.
 ///
 /// On an error, `env.error_info()` has the part of the pattern that the message quotes.
-pub fn onig_parse_tree(
-    pattern: &[u8],
-    reg: &mut ParseReg,
-    env: &mut ParseEnv,
-) -> Result<NodeId, i32> {
+pub fn onig_parse_tree(reg: &mut ParseReg, env: &mut ParseEnv<'_>) -> Result<NodeId, i32> {
     reg.num_mem = 0;
     reg.names.clear();
     reg.callouts.clear();
     reg.callout_tags.clear();
 
-    *env = ParseEnv::new(env.parse_depth_limit);
+    let pattern = env.pattern;
     env.options = reg.options;
     env.case_fold_flag = reg.case_fold_flag;
     env.enc = reg.enc;
     env.syntax = reg.syntax;
-    env.pattern = pattern.to_vec();
 
     if !env.enc.is_valid_mbc_string(pattern, 0, pattern.len()) {
         return Err(ONIGERR_INVALID_WIDE_CHAR_VALUE);

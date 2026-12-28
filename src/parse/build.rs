@@ -1,6 +1,6 @@
 //! The node constructors and the other tree helpers of `regparse.c`.
 
-use alloc::vec::Vec;
+use crate::bytes::Bytes;
 
 use super::node::*;
 use super::{opton_is_ascii_mode_ctype, ParseEnv};
@@ -208,7 +208,7 @@ impl Tree {
 
     pub fn onig_node_new_str(&mut self, s: &[u8]) -> NodeId {
         self.add(NodeKind::String(StrNode {
-            s: s.to_vec(),
+            s: s.into(),
             flag: 0,
         }))
     }
@@ -247,7 +247,7 @@ impl Tree {
     pub fn onig_node_str_clear(&mut self, node: NodeId) {
         let sn = self[node].str_mut();
         sn.flag = 0;
-        sn.s = Vec::new();
+        sn.s = Bytes::default();
     }
 
     pub fn onig_node_str_set(&mut self, node: NodeId, s: &[u8]) {
@@ -269,7 +269,7 @@ impl Tree {
             return None;
         }
         // can be split.
-        let tail = s[p..].to_vec();
+        let tail = s[p..].into();
         let flag = self[node].str_().flag;
         let status = self[node].status;
         let rn = self.add(NodeKind::String(StrNode { s: tail, flag }));
@@ -296,13 +296,13 @@ impl Tree {
             _ => return Err(ONIGERR_TYPE_BUG),
         }
         let copy = self[from].clone();
-        let id = NodeId(self.nodes.len() as u32);
+        let id = NodeId::new(self.nodes.len());
         self.nodes.push(copy);
         Ok(id)
     }
 }
 
-impl ParseEnv {
+impl ParseEnv<'_> {
     pub(super) fn node_new_save_gimmick(&mut self, save_type: i32) -> NodeId {
         let id = self.id_entry();
         self.tree.add(NodeKind::Gimmick(GimmickNode {
@@ -355,7 +355,12 @@ impl ParseEnv {
             status |= ND_ST_NEST_LEVEL;
         }
         for &b in backrefs {
-            if b <= self.num_mem && self.mem_env[b as usize].mem_node.is_none() {
+            if b <= self.num_mem
+                && self
+                    .mem_env
+                    .get(b as usize)
+                    .is_none_or(|m| m.mem_node.is_none())
+            {
                 status |= ND_ST_RECURSION; // /...(\1).../
                 break;
             }

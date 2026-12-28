@@ -1,6 +1,10 @@
 //! `unicode.c`: case folding, character types, property names, and the grapheme cluster and word
 //! boundaries. User-defined properties are left out: nothing in the API scope defines one.
 
+use alloc::boxed::Box;
+use core::ops::Deref;
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
 use super::tables::{
     code_ranges::*, ctype::UNICODE_ISO_8859_1_CTYPE_TABLE, egcb_data::EGCB_RANGES, fold_data::*,
     fold_keys::*, property_names as names, wb_data::WB_RANGES,
@@ -362,9 +366,14 @@ pub(super) fn onigenc_unicode_get_case_fold_codes_by_str(
 
 /// `onig_is_in_code_range` (from `regcomp.c`): `ranges` is `[n, from1, to1, ...]`, sorted.
 pub fn onig_is_in_code_range(ranges: &[OnigCodePoint], code: OnigCodePoint) -> bool {
-    let n = ranges[0] as usize;
+    let i = first_up_to(ranges, code);
+    i < ranges[0] as usize && code >= ranges[1 + i * 2]
+}
+
+/// The first of `ranges` that does not end below `code`, or how many there are.
+fn first_up_to(ranges: &[OnigCodePoint], code: OnigCodePoint) -> usize {
     let data = &ranges[1..];
-    let (mut low, mut high) = (0, n);
+    let (mut low, mut high) = (0, ranges[0] as usize);
     while low < high {
         let x = (low + high) >> 1;
         if code > data[x * 2 + 1] {
@@ -373,7 +382,115 @@ pub fn onig_is_in_code_range(ranges: &[OnigCodePoint], code: OnigCodePoint) -> b
             high = x;
         }
     }
-    low < n && code >= data[low * 2]
+    low
+}
+
+/// The ranges of a class in a compiled program: `[n, from1, to1, ...]`, as
+/// `onig_is_in_code_range` takes them.
+///
+/// It remembers in which range, or in the gap before which, the last code point was: text stays
+/// in one script for a while, and then the next one is there too. That is only a hint; every
+/// value of it is right, whichever thread it is from.
+#[derive(Debug)]
+pub struct Ranges {
+    ranges: Box<[OnigCodePoint]>,
+    last: AtomicU32,
+}
+
+impl Ranges {
+    #[inline]
+    pub(crate) fn contains(&self, code: OnigCodePoint) -> bool {
+        let data = &self.ranges[1..];
+        let i = self.last.load(Relaxed) as usize;
+        if let Some(&[from, to]) = data.get(i * 2..).and_then(|d| d.first_chunk()) {
+            if code <= to && (i == 0 || code > data[i * 2 - 1]) {
+                return code >= from;
+            }
+        }
+        self.search(code)
+    }
+
+    #[inline(never)]
+    fn search(&self, code: OnigCodePoint) -> bool {
+        let n = self.ranges[0] as usize;
+        let i = first_up_to(&self.ranges, code);
+        if i < n {
+            self.last.store(i as u32, Relaxed);
+        }
+        i < n && code >= self.ranges[1 + i * 2]
+    }
+}
+
+impl From<&[OnigCodePoint]> for Ranges {
+    fn from(ranges: &[OnigCodePoint]) -> Self {
+        Ranges {
+            ranges: ranges.into(),
+            last: AtomicU32::new(0),
+        }
+    }
+}
+
+impl Deref for Ranges {
+    type Target = [OnigCodePoint];
+
+    fn deref(&self) -> &[OnigCodePoint] {
+        &self.ranges
+    }
+}
+
+impl Clone for Ranges {
+    fn clone(&self) -> Self {
+        Ranges::from(&self.ranges[..])
+    }
+}
+
+impl PartialEq for Ranges {
+    fn eq(&self, other: &Self) -> bool {
+        self.ranges == other.ranges
+    }
+}
+
+impl Eq for Ranges {}
+
+/// A bit for each code point below 0x10000: whether it is a `ONIGENC_CTYPE_WORD`.
+static WORD_BELOW_10000: [u32; 2048] = {
+    let ranges = CODE_RANGES[ONIGENC_CTYPE_WORD as usize];
+    let mut bits = [0; 2048];
+    let mut i = 0;
+    while i < ranges[0] as usize {
+        let (mut from, to) = (ranges[1 + i * 2] as usize, ranges[2 + i * 2] as usize);
+        while from <= to && from < 0x10000 {
+            if from % 32 == 0 && to - from >= 31 {
+                bits[from / 32] = !0;
+                from += 32;
+            } else {
+                bits[from / 32] |= 1 << (from % 32);
+                from += 1;
+            }
+        }
+        i += 1;
+    }
+    // as `onigenc_unicode_is_code_ctype`, for which these are not always what the ranges say
+    let mut code = 0;
+    while code < 256 {
+        let bit = 1 << (code % 32);
+        if UNICODE_ISO_8859_1_CTYPE_TABLE[code] & 1 << ONIGENC_CTYPE_WORD != 0 {
+            bits[code / 32] |= bit;
+        } else {
+            bits[code / 32] &= !bit;
+        }
+        code += 1;
+    }
+    bits
+};
+
+/// `onigenc_unicode_is_code_ctype` for `ONIGENC_CTYPE_WORD`, by a table where there is one.
+#[inline]
+pub(super) fn is_code_word(code: OnigCodePoint) -> bool {
+    match WORD_BELOW_10000.get(code as usize / 32) {
+        Some(bits) => bits & 1 << (code % 32) != 0,
+        None => onigenc_unicode_is_code_ctype(code, ONIGENC_CTYPE_WORD),
+    }
 }
 
 pub(super) fn onigenc_unicode_is_code_ctype(code: OnigCodePoint, ctype: OnigCtype) -> bool {

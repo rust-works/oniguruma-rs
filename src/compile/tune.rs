@@ -125,7 +125,7 @@ pub(super) fn is_real_ignorecase(n: &Node) -> bool {
         && !matches!(&n.kind, NodeKind::String(s) if s.flag & ND_STRING_CRUDE != 0)
 }
 
-impl Compiler<'_> {
+impl Compiler<'_, '_> {
     /// `node_char_len`.
     pub(super) fn node_char_len(
         &mut self,
@@ -1206,7 +1206,10 @@ impl Compiler<'_> {
                 let flag = s.flag;
                 let status = self.env.tree[body].status;
                 let n = &mut self.env.tree[node];
-                n.kind = NodeKind::String(StrNode { s: expanded, flag });
+                n.kind = NodeKind::String(StrNode {
+                    s: expanded[..].into(),
+                    flag,
+                });
                 n.status = status;
                 n.parent = None;
                 return;
@@ -1401,7 +1404,7 @@ fn string_exclusive(enc: Encoding, x: &[u8], y: &NodeKind) -> bool {
             let code = enc.mbc_to_code(x, 0, enc.max_enc_len());
             !onig_is_code_in_cc(enc, code, cc)
         }
-        NodeKind::String(ys) => x.iter().zip(&ys.s).any(|(a, b)| a != b),
+        NodeKind::String(ys) => x.iter().zip(ys.s.iter()).any(|(a, b)| a != b),
         _ => false,
     }
 }

@@ -4,7 +4,7 @@ use super::node::*;
 use super::Parser;
 use crate::types::*;
 
-impl Parser<'_> {
+impl Parser<'_, '_> {
     /// `\X == (?>\O(?:\Y\O)*)`
     pub(super) fn make_text_segment(&mut self) -> NodeId {
         let options = self.env.options;

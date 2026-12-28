@@ -85,7 +85,7 @@ pub struct MatchParam {
     pub(crate) callout_data: Vec<CalloutData>,
     pub(crate) stack: Stack,
     /// `mem_start_stk` and `mem_end_stk`.
-    pub(crate) mem: Vec<usize>,
+    pub(crate) mem: Vec<[usize; 2]>,
 }
 
 impl Default for MatchParam {

@@ -50,7 +50,7 @@ pub(super) fn memory_regnum(n: &Node) -> Option<i32> {
     }
 }
 
-impl Compiler<'_> {
+impl Compiler<'_, '_> {
     /// The body of a node that has one by construction.
     pub(super) fn body(&self, node: NodeId) -> Result<NodeId, i32> {
         self.env.tree[node].body().ok_or(ONIGERR_PARSER_BUG)

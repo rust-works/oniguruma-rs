@@ -114,9 +114,9 @@ impl OnigError {
 
 /// The state of one compilation: what C keeps in `regex_t`, `ParseEnv` and the unset address
 /// list.
-pub(crate) struct Compiler<'a> {
+pub(crate) struct Compiler<'a, 'p> {
     pub(crate) reg: &'a mut ParseReg,
-    pub(crate) env: &'a mut ParseEnv,
+    pub(crate) env: &'a mut ParseEnv<'p>,
     pub(crate) re: Program,
     /// `UnsetAddrList`: the index of an `OP_CALL` and the group it calls.
     pub(crate) unset_addr_list: Vec<(usize, NodeId)>,
@@ -153,7 +153,7 @@ pub fn onig_compile(
     parse_depth_limit: u32,
 ) -> Result<Regex, OnigError> {
     let enc = reg.enc;
-    let mut env = ParseEnv::new(parse_depth_limit);
+    let mut env = ParseEnv::new(pattern, parse_depth_limit);
     let re = Program::empty(reg);
     let mut c = Compiler {
         reg,
@@ -162,7 +162,7 @@ pub fn onig_compile(
         unset_addr_list: Vec::new(),
     };
 
-    let root = match c.parse_and_tune(pattern) {
+    let root = match c.parse_and_tune() {
         Ok(root) => root,
         Err(code) => {
             let info = env.error_info();
@@ -302,10 +302,10 @@ impl Program {
     }
 }
 
-impl Compiler<'_> {
+impl Compiler<'_, '_> {
     /// `parse_and_tune`.
-    fn parse_and_tune(&mut self, pattern: &[u8]) -> Result<NodeId, i32> {
-        let mut root = onig_parse_tree(pattern, self.reg, self.env)?;
+    fn parse_and_tune(&mut self) -> Result<NodeId, i32> {
+        let mut root = onig_parse_tree(self.reg, self.env)?;
 
         if self.env.flags & PE_FLAG_HAS_WHOLE_OPTIONS != 0 {
             self.check_whole_options_position(root)?;
@@ -328,7 +328,10 @@ impl Compiler<'_> {
             }
         }
 
-        self.check_backrefs(root)?;
+        // which does nothing to a tree without one
+        if self.env.backref_num != 0 {
+            self.check_backrefs(root)?;
+        }
 
         if self.env.num_call > 0 {
             self.tune_call(root, 0)?;
@@ -421,13 +424,25 @@ mod tests {
                 Op::Jump { addr },
                 Op::Push { addr },
                 Op::PushSuper { addr },
-                Op::PushLoop { addr },
+                Op::PushLoop {
+                    addr,
+                    follow: Follow::default(),
+                },
                 Op::PushPopLoop { addr },
                 Op::PushOrJumpExact1 { addr, c: 0 },
-                Op::PushOrJumpLoop { addr, c: 0 },
+                Op::PushOrJumpLoop {
+                    addr,
+                    c: 0,
+                    follow: Follow::default(),
+                },
                 Op::PushSet {
                     addr,
-                    set: BitSet::default(),
+                    first: Follow::default(),
+                },
+                Op::PushMem {
+                    addr,
+                    num: 0,
+                    first: Follow::default(),
                 },
                 Op::PushStr1 {
                     addr,

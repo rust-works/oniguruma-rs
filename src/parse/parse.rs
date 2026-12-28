@@ -168,7 +168,7 @@ enum Slot {
     Car(NodeId),
 }
 
-impl Parser<'_> {
+impl Parser<'_, '_> {
     /// `INC_PARSE_DEPTH`.
     pub(super) fn inc_parse_depth(&self, depth: &mut u32) -> Result<(), i32> {
         *depth += 1;

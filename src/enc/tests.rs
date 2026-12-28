@@ -211,3 +211,27 @@ fn segment_boundaries() {
     assert_eq!(breaks(egcb, "\u{1f468}\u{200d}\u{1f469}"), [0, 11]);
     assert_eq!(breaks(wb, "can't 3.14"), [0, 5, 6, 10]);
 }
+
+#[test]
+fn word_table_is_the_ctype() {
+    for code in (0..if cfg!(miri) { 0x800 } else { 0x20000 }).chain([!0]) {
+        assert_eq!(
+            U.is_code_word(code),
+            U.is_code_ctype(code, ONIGENC_CTYPE_WORD)
+        );
+    }
+}
+
+#[test]
+fn ranges_find_what_a_search_does_whatever_came_before() {
+    let list = [4, 5, 7, 10, 10, 20, 30, 31, 31];
+    let ranges = Ranges::from(&list[..]);
+    for a in 0..40 {
+        for b in 0..40 {
+            assert_eq!(ranges.contains(a), onig_is_in_code_range(&list, a));
+            assert_eq!(ranges.contains(b), onig_is_in_code_range(&list, b));
+        }
+    }
+    let none = Ranges::from(&[0][..]);
+    assert!(!none.contains(0) && !none.contains(9));
+}

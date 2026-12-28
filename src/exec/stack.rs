@@ -9,6 +9,13 @@ use crate::types::*;
 pub(super) const STK_ALT_FLAG: u32 = 0x0001;
 pub(super) const STK_SUPER_ALT: u32 = STK_ALT_FLAG;
 pub(super) const STK_ALT: u32 = 0x0002 | STK_ALT_FLAG;
+/// Not one of C's: an `ALT` for each byte from `c` to `b`, the one for `b` at the top. `a` is the
+/// loop that left them.
+pub(super) const STK_ALT_RUN: u32 = 0x0800 | STK_ALT;
+/// The same for places that are the starts of characters, ASCII or well-formed ones of more
+/// bytes, of which `b` is the last. `zid` is what `Now::extra` would be with only that one gone
+/// and this entry too.
+pub(super) const STK_ALT_RUN_CHARS: u32 = 0x1000 | STK_ALT_RUN;
 pub(super) const STK_MEM_START: u32 = 0x0010;
 pub(super) const STK_MEM_END: u32 = 0x8030;
 pub(super) const STK_REPEAT_INC: u32 = 0x0040;
@@ -34,18 +41,24 @@ pub(super) const INVALID: usize = usize::MAX;
 ///
 /// | kind              | a                  | b          | c        |
 /// |-------------------|--------------------|------------|----------|
-/// | ALT, SUPER_ALT    | byte code position | string     |          |
+/// | ALT, SUPER_ALT    | byte code position | string     | extra    |
+/// | ALT_RUN           | byte code position | string     | string   |
 /// | MEM_START, END    | string             | prev start | prev end |
 /// | REPEAT_INC        | count              |            |          |
 /// | EMPTY_CHECK_START | string             |            |          |
 /// | CALL_FRAME        | return position    |            |          |
 /// | SAVE_VAL          | save type          | value      |          |
-/// | MARK              |                    | string     |          |
+/// | MARK              | extra              | string     |          |
 /// | CALLOUT           | callout number     |            |          |
 ///
 /// `zid` is a group, repeat, check, mark or save id, or the characters a look-behind still has
 /// to step back.
+///
+/// `extra` is by how many entries C's stack is higher there, as an `ALT_RUN` below stands for
+/// more than one; that of an `ALT_RUN` is in `zid`. Going back to the entry restores it.
 #[derive(Debug, Clone, Copy, Default)]
+// in this order, so that `b` and `c` of a group are read and written together
+#[repr(C)]
 pub(crate) struct Entry {
     pub(super) kind: u32,
     pub(super) zid: u32,
@@ -59,20 +72,22 @@ pub(crate) struct Entry {
 ///
 /// Entries above `top` keep what they held, as in C.
 ///
-/// `buf` is only reserved to the size C would allocate and is filled as the stack gets there,
-/// so that, as with C's `realloc`, pages that are never reached are never written.
+/// `buf` is filled as the stack gets there, so that, as with C's `realloc`, pages that are never
+/// reached are never written.
 #[derive(Clone, Default)]
 pub(crate) struct Stack {
     pub(super) buf: Vec<Entry>,
     pub(super) top: usize,
     /// `stk_end - stk_base`.
-    cap: usize,
-    /// `min(cap, buf.len())`: below it a push needs nothing but the write.
+    pub(super) cap: usize,
+    /// By how many entries C's stack is higher than `top`.
+    pub(super) extra: usize,
+    /// Below it a push needs nothing but the write: see `room`.
     pub(super) lim: usize,
     /// The stack is still the `alloca` one, which is doubled without looking at the limit.
     is_alloca: bool,
-    /// `msa->stack_p` and `stack_n`: a stack this search has saved.
-    saved: Option<usize>,
+    /// Whether the search has a stack that it got or saved, `msa->stack_p`, of `cap` entries.
+    saved: bool,
     /// `mp->kept_stack_n` and `kept_ptr_num` (patch 0001).
     kept: Option<(usize, usize)>,
 }
@@ -93,23 +108,27 @@ const ALLOCA_PTR_NUM_LIMIT: usize = 50;
 const FILL_STEP: usize = 1024;
 
 impl Stack {
-    /// `MATCH_ARG_INIT`.
+    /// `MATCH_ARG_INIT`, and what `STACK_INIT` does the first time.
     pub(super) fn search_start(&mut self, ptr_num: usize) {
-        self.saved = None;
-        if let Some((n, kept_ptr_num)) = self.kept {
-            if kept_ptr_num == ptr_num {
-                self.saved = Some(n);
+        match self.kept {
+            Some((n, kept_ptr_num)) if kept_ptr_num == ptr_num => {
                 self.kept = None;
+                self.saved = true;
+                self.is_alloca = false;
+                self.cap = n;
+            }
+            _ => {
+                self.saved = false;
+                self.is_alloca = ptr_num <= ALLOCA_PTR_NUM_LIMIT;
+                self.cap = INIT_MATCH_STACK_SIZE;
             }
         }
     }
 
     /// `MATCH_ARG_FREE`.
     pub(super) fn search_end(&mut self, ptr_num: usize) {
-        if let Some(n) = self.saved.take() {
-            if self.kept.is_none() {
-                self.kept = Some((n, ptr_num));
-            }
+        if self.saved && self.kept.is_none() {
+            self.kept = Some((self.cap, ptr_num));
         }
     }
 
@@ -120,52 +139,51 @@ impl Stack {
     }
 
     /// `STACK_INIT`.
-    pub(super) fn match_start(&mut self, ptr_num: usize) -> Result<(), i32> {
+    #[inline]
+    pub(super) fn match_start(&mut self) {
         self.top = 0;
-        match self.saved {
-            Some(n) => {
-                self.is_alloca = false;
-                self.cap = n;
-            }
-            None => {
-                self.is_alloca = ptr_num <= ALLOCA_PTR_NUM_LIMIT;
-                self.cap = INIT_MATCH_STACK_SIZE;
-            }
-        }
-        self.lim = self.cap.min(self.buf.len());
-        self.reserve(self.cap)
+        self.extra = 0;
+        self.lim = self.room(0);
+    }
+
+    /// Up to where the stack can go before C would have to double it, and within the buffer.
+    #[inline]
+    pub(super) fn room(&self, extra: usize) -> usize {
+        self.cap.saturating_sub(extra).min(self.buf.len())
     }
 
     /// `STACK_SAVE`.
+    #[inline]
     pub(super) fn match_end(&mut self) {
-        self.saved = Some(self.cap);
+        self.saved = true;
+        self.is_alloca = false;
     }
 
-    fn reserve(&mut self, n: usize) -> Result<(), i32> {
-        if n > self.buf.capacity() {
-            self.buf
-                .try_reserve_exact(n - self.buf.len())
-                .map_err(|_| ONIGERR_MEMORY)?;
-        }
-        Ok(())
-    }
-
-    /// Makes `buf[top]` writable: doubles the stack if it is full, as C does, and fills more of
-    /// the buffer.
+    /// Makes `buf[top]` writable, and the stack large enough for `n` more entries: doubles it
+    /// each time that it is full, as C does, and fills more of the buffer.
     #[cold]
     #[inline(never)]
-    pub(super) fn grow(&mut self, limit: u32) -> Result<(), i32> {
-        if self.top >= self.cap {
-            self.double(limit)?;
+    pub(super) fn grow(&mut self, n: usize, limit: u32) -> Result<(), i32> {
+        let mut at = self.top + self.extra;
+        let end = at + n;
+        while at < end {
+            if at >= self.cap {
+                self.double(limit)?;
+                // Where the limit left `cap` below `at`, C lets this one push through.
+                at += 1;
+            } else {
+                at = end.min(self.cap);
+            }
         }
         if self.top >= self.buf.len() {
-            // Where the limit left `cap` below `top`, C lets this one push through.
-            let end = self.cap.max(self.top + 1);
-            let n = end.min(self.top + FILL_STEP);
-            self.reserve(n)?;
+            let n = self.cap.clamp(self.top + 1, self.top + FILL_STEP);
+            if self.buf.try_reserve(n - self.buf.len()).is_err() {
+                self.match_end();
+                return Err(ONIGERR_MEMORY);
+            }
             self.buf.resize(n, Entry::default());
         }
-        self.lim = self.cap.min(self.buf.len());
+        self.lim = self.room(self.extra);
         Ok(())
     }
 
@@ -177,7 +195,6 @@ impl Stack {
         if n > u32::MAX as usize {
             return Err(ONIGERR_MEMORY);
         }
-        let size = n;
         if self.is_alloca {
             self.is_alloca = false;
         } else if limit != 0 && n > limit as usize {
@@ -186,10 +203,6 @@ impl Stack {
                 return Err(ONIGERR_MATCH_STACK_LIMIT_OVER);
             }
             n = limit as usize;
-        }
-        if let Err(e) = self.reserve(size.max(self.top + 1)) {
-            self.match_end();
-            return Err(e);
         }
         self.cap = n;
         Ok(())

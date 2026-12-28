@@ -146,7 +146,7 @@ const fn u(c: u8) -> OnigCodePoint {
     c as OnigCodePoint
 }
 
-impl Parser<'_> {
+impl Parser<'_, '_> {
     #[inline]
     pub(super) fn pend(&self, p: usize) -> bool {
         p >= self.s.len()
@@ -1375,7 +1375,12 @@ impl Parser<'_> {
 
     /// Whether group `n` has been closed (for `ONIG_SYN_STRICT_CHECK_BACKREF`).
     pub(super) fn is_closed_group(&self, n: i32) -> bool {
-        n <= self.env.num_mem && self.env.mem_env[n as usize].mem_node.is_some()
+        n <= self.env.num_mem
+            && self
+                .env
+                .mem_env
+                .get(n as usize)
+                .is_some_and(|m| m.mem_node.is_some())
     }
 
     /// What follows `(?` with `ONIG_SYN_OP2_QMARK_PERL_SUBEXP_CALL`. False means the `(` is

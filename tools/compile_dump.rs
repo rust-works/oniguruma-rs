@@ -53,9 +53,10 @@ fn op(out: &mut String, op: &Op) {
             p!("str {mb_len} {n} ");
             hex(out, s);
         }
-        Op::PushLoop { addr }
+        Op::PushLoop { addr, .. }
         | Op::PushPopLoop { addr }
         | Op::PushSet { addr, .. }
+        | Op::PushMem { addr, .. }
         | Op::PushStr1 { addr, .. }
         | Op::PushTable { addr, .. } => p!("push {addr}"),
         Op::Str1 { c, .. } => {
@@ -94,8 +95,8 @@ fn op(out: &mut String, op: &Op) {
         }
         Op::AnyChar => p!("any"),
         Op::AnyCharMl => p!("any-ml"),
-        Op::AnyCharStar => p!("any-star"),
-        Op::AnyCharMlStar => p!("any-ml-star"),
+        Op::AnyCharStar { .. } => p!("any-star"),
+        Op::AnyCharMlStar { .. } => p!("any-ml-star"),
         Op::AnyCharStarPeekNext { c } => p!("any-star-peek {c}"),
         Op::AnyCharMlStarPeekNext { c } => p!("any-ml-star-peek {c}"),
         Op::Word { .. } => p!("word"),
@@ -153,11 +154,13 @@ fn op(out: &mut String, op: &Op) {
         Op::PushSuper { addr } => p!("push-super {addr}"),
         Op::Pop => p!("pop"),
         Op::PopToMark { id } => p!("pop-to-mark {id}"),
-        Op::PushOrJumpExact1 { addr, c } | Op::PushOrJumpLoop { addr, c } => {
+        Op::PushOrJumpExact1 { addr, c }
+        | Op::PushOrJumpLoop { addr, c, .. }
+        | Op::PushOrJumpMem { addr, c, .. } => {
             p!("push-or-jump {addr} {c}")
         }
         Op::PushIfPeekNext { addr, c } => p!("push-if-peek {addr} {c}"),
-        Op::Repeat { id, addr } => p!("repeat {id} {addr}"),
+        Op::Repeat { id, addr } | Op::RepeatOne { id, addr, .. } => p!("repeat {id} {addr}"),
         Op::RepeatNg { id, addr } => p!("repeat-ng {id} {addr}"),
         Op::RepeatInc { id } => p!("repeat-inc {id}"),
         Op::RepeatIncNg { id } => p!("repeat-inc-ng {id}"),

@@ -35,7 +35,7 @@ impl core::ops::Deref for Exact {
 /// fewest of. For one byte they are the same.
 fn rarest_two(s: &[u8]) -> (u8, u8) {
     /// How common a byte is in text, roughly, and in order only.
-    fn common(c: u8) -> u8 {
+    const fn common(c: u8) -> u8 {
         match c {
             b' ' | b'e' => 9,
             b'a' | b'i' | b'n' | b'o' | b'r' | b's' | b't' => 8,
@@ -49,16 +49,27 @@ fn rarest_two(s: &[u8]) -> (u8, u8) {
             _ => 2,
         }
     }
+    static COMMON: [u8; 256] = {
+        let mut t = [0; 256];
+        let mut c = 0;
+        while c < 256 {
+            t[c] = common(c as u8);
+            c += 1;
+        }
+        t
+    };
+    let common = |i: usize| COMMON[usize::from(s[i])];
+
     let (mut a, mut b) = (0, s.len() - 1);
     if b > 1 {
-        if common(s[a]) < common(s[b]) {
+        if common(a) < common(b) {
             core::mem::swap(&mut a, &mut b);
         }
         // `a` is not rarer than `b`
         for i in 1..s.len() - 1 {
-            if common(s[i]) < common(s[b]) {
+            if common(i) < common(b) {
                 (a, b) = (b, i);
-            } else if common(s[i]) < common(s[a]) {
+            } else if common(i) < common(a) {
                 a = i;
             }
         }
@@ -535,7 +546,7 @@ pub(super) fn skip_table(enc: Encoding, s: &[u8]) -> ([u8; CHAR_MAP_SIZE], i32) 
     (skip, offset)
 }
 
-impl Compiler<'_> {
+impl Compiler<'_, '_> {
     /// `node_max_byte_len`.
     fn node_max_byte_len(&mut self, node: NodeId) -> OnigLen {
         let mut len: OnigLen = 0;

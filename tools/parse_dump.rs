@@ -205,8 +205,8 @@ fn run(out: &mut String, enc: Encoding, options: u32, depth: u32, pattern: &[u8]
         Ok(reg) => reg,
         Err(r) => return writeln!(out, "R {r}").unwrap(),
     };
-    let mut env = ParseEnv::new(depth);
-    let root = match onig_parse_tree(pattern, &mut reg, &mut env) {
+    let mut env = ParseEnv::new(pattern, depth);
+    let root = match onig_parse_tree(&mut reg, &mut env) {
         Ok(root) => root,
         Err(r) => {
             write!(out, "E {r} par=").unwrap();

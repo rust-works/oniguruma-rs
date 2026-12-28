@@ -4,7 +4,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::{AltTable, Next, Op, Program};
+use super::{AltTable, Follow, Next, Op, Program};
 use crate::types::*;
 
 /// The bytes below 0x80 of `Op::Word`.
@@ -29,13 +29,40 @@ fn first_bytes(op: &Op) -> Option<BitSet> {
         }
         Op::CClassMb { .. } => set = OTHERS,
         Op::CClassNot { bs, .. } => set = bs.map(|w| !w),
-        Op::Word { .. } => {
+        Op::CClassMixNot { bs, .. } => {
+            for ((w, o), b) in set.iter_mut().zip(OTHERS).zip(bs) {
+                *w = !b | o;
+            }
+        }
+        Op::Word { .. } | Op::WordAscii => {
             set = OTHERS;
             set[..4].copy_from_slice(&ASCII_WORD);
+        }
+        Op::NoWord | Op::NoWordAscii => {
+            set = OTHERS;
+            set[..4].copy_from_slice(&ASCII_WORD.map(|w| !w));
         }
         _ => return None,
     }
     Some(set)
+}
+
+/// Whether `op` is one that takes a character, for the loops that do so themselves.
+fn takes_one(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Str1 { .. }
+            | Op::CClass { .. }
+            | Op::CClassNot { .. }
+            | Op::CClassMix { .. }
+            | Op::CClassMb { .. }
+            | Op::CClassMbNot { .. }
+            | Op::CClassMixNot { .. }
+            | Op::Word { .. }
+            | Op::WordAscii
+            | Op::NoWord
+            | Op::NoWordAscii
+    )
 }
 
 /// `i + addr`, if it is a place in a program of `len` operations.
@@ -69,19 +96,40 @@ impl Program {
                         self.ops.get(i + 1..)
                     {
                         if c == *d {
-                            self.ops[i] = Op::PushOrJumpLoop { addr, c };
+                            let follow = self.follow(i, addr);
+                            self.ops[i] = Op::PushOrJumpLoop { addr, c, follow };
                         }
+                    } else if let Some(&[Op::MemStartPush { num }, ref then, ..]) =
+                        self.ops.get(i + 1..)
+                    {
+                        let mut takes = false;
+                        let mut by = 2 * Next::STEP;
+                        if let Op::Str1 { c: d, next } = *then {
+                            if let (true, Some(to)) = (c == d, by.checked_add(next.0)) {
+                                (takes, by) = (true, to);
+                            }
+                        }
+                        self.ops[i] = Op::PushOrJumpMem {
+                            addr,
+                            num,
+                            c,
+                            takes,
+                            next: Next(by),
+                        };
                     }
                 }
                 Op::Push { addr } => {
-                    let table = self.alt_table(i);
                     let Some(op) = self.push_and_more(i, addr) else {
                         continue;
                     };
-                    self.ops[i] = op;
+                    let is_loop = matches!(op, Op::PushLoop { .. } | Op::PushPopLoop { .. });
+                    // the table is made from pushes that are not yet anything else
+                    let table = if is_loop { None } else { self.alt_table(i) };
                     let Some((table, branches)) = table else {
+                        self.ops[i] = op;
                         continue;
                     };
+                    self.ops[i] = Op::PushTable { addr, table };
                     // once for an alternation: the other branches get none
                     for b in branches {
                         if let Op::Push { addr } = self.ops[b] {
@@ -90,13 +138,126 @@ impl Program {
                             }
                         }
                     }
-                    if !matches!(self.ops[i], Op::PushLoop { .. } | Op::PushPopLoop { .. }) {
-                        self.ops[i] = Op::PushTable { addr, table };
+                }
+                Op::Repeat { id, addr } => {
+                    if let Some(op) = self.repeat_one(i, id, addr) {
+                        self.ops[i] = op;
                     }
+                }
+                Op::AnyCharStar { .. } => {
+                    self.ops[i] = Op::AnyCharStar {
+                        follow: self.follow(i, 1),
+                    };
+                }
+                Op::AnyCharMlStar { .. } => {
+                    self.ops[i] = Op::AnyCharMlStar {
+                        follow: self.follow(i, 1),
+                    };
                 }
                 _ => {}
             }
         }
+    }
+
+    /// What is known of what comes at `i + addr`.
+    fn follow(&self, i: usize, addr: i32) -> Follow {
+        target(i, addr, self.ops.len())
+            .and_then(|at| self.first(at, &mut 12))
+            .unwrap_or_default()
+    }
+
+    /// What is known of the place `at`, from no more than `left` operations.
+    fn first(&self, at: usize, left: &mut u32) -> Option<Follow> {
+        const NOTHING: Follow = Follow {
+            set: [0; BITSET_REAL_SIZE],
+            at_end: false,
+            mem_end: 0,
+            fails: 1,
+            room: 0,
+        };
+
+        *left = left.checked_sub(1)?;
+        let len = self.ops.len();
+        let op = self.ops.get(at)?;
+        let mut first = match *op {
+            Op::EndLine | Op::SemiEndBuf => {
+                let mut first = NOTHING;
+                first.at_end = true;
+                bitset_set_bit(&mut first.set, 0x0a);
+                first
+            }
+            Op::EndBuf => Follow {
+                at_end: true,
+                ..NOTHING
+            },
+            Op::MemEnd { num, next } => {
+                let mut first = self.first(next.target(at, len)?, left)?;
+                if first.mem_end != 0 && first.mem_end != num {
+                    return None;
+                }
+                first.mem_end = num;
+                first
+            }
+            Op::MemEndPush { next, .. } => {
+                let mut first = self.first(next.target(at, len)?, left)?;
+                first.room += 1;
+                first
+            }
+            // what comes off the stack again restores the group
+            Op::MemStartPush { .. } => {
+                let mut first = self.first(at + 1, left)?;
+                first.room += 1;
+                if first.mem_end != 0 {
+                    return None;
+                }
+                first
+            }
+            Op::EmptyCheckStart { .. } => {
+                let mut first = self.first(at + 1, left)?;
+                first.room += 1;
+                first
+            }
+            Op::Jump { addr } => self.first(target(at, addr, len)?, left)?,
+            Op::PushOrJumpExact1 { addr, c }
+            | Op::PushOrJumpLoop { addr, c, .. }
+            | Op::PushOrJumpMem { addr, c, .. } => {
+                let mut first = self.first(target(at, addr, len)?, left)?;
+                bitset_set_bit(&mut first.set, u32::from(c));
+                first
+            }
+            // for a loop, too, the operation after it fails first
+            Op::Push { addr }
+            | Op::PushSet { addr, .. }
+            | Op::PushMem { addr, .. }
+            | Op::PushStr1 { addr, .. }
+            | Op::PushTable { addr, .. }
+            | Op::PushLoop { addr, .. }
+            | Op::PushPopLoop { addr } => {
+                let mut first = self.first(at + 1, left)?;
+                let then = self.first(target(at, addr, len)?, left)?;
+                if first.mem_end != 0 && then.mem_end != 0 && first.mem_end != then.mem_end {
+                    return None;
+                }
+                for (w, t) in first.set.iter_mut().zip(then.set) {
+                    *w |= t;
+                }
+                first.at_end |= then.at_end;
+                first.mem_end |= then.mem_end;
+                first.fails += then.fails;
+                first.room = (first.room + 1).max(then.room);
+                first
+            }
+            ref op => Follow {
+                set: first_bytes(op)?,
+                ..NOTHING
+            },
+        };
+        if first.at_end && first.set == [!0; BITSET_REAL_SIZE] {
+            return None;
+        }
+        // always so: there are not that many operations to go through
+        first.room = first.room.min(100);
+        Some(first)
     }
 
     /// An operation that a `Jump` follows goes to where that leads.
@@ -134,38 +295,66 @@ impl Program {
         }
     }
 
+    /// What to make of the `Repeat` at `i`.
+    fn repeat_one(&self, i: usize, id: i32, addr: i32) -> Option<Op> {
+        let [body, Op::RepeatInc { id: end }] = self.ops.get(i + 1..i + 3)? else {
+            return None;
+        };
+        let range = self.repeat_range.get(usize::try_from(id).ok()?)?;
+        let (lower, upper) = (range.lower, range.upper);
+        if !takes_one(body) || *end != id || addr != 3 || lower > upper || upper == 0 {
+            return None;
+        }
+        Some(Op::RepeatOne {
+            id,
+            addr,
+            lower: lower.try_into().ok()?,
+            upper: upper.try_into().ok()?,
+            follow: self.follow(i, addr),
+        })
+    }
+
     /// What to make of the `Push` at `i` and the operation after it.
     fn push_and_more(&self, i: usize, addr: i32) -> Option<Op> {
         let body = self.ops.get(i + 1)?;
-        let takes_one = matches!(
-            body,
-            Op::Str1 { .. }
-                | Op::CClass { .. }
-                | Op::CClassNot { .. }
-                | Op::CClassMix { .. }
-                | Op::Word { .. }
-        );
-        if takes_one {
+        if takes_one(body) {
             match self.ops.get(i + 2..) {
-                Some([Op::Jump { addr: -2 }, ..]) => return Some(Op::PushLoop { addr }),
+                Some([Op::Jump { addr: -2 }, ..]) => {
+                    let follow = self.follow(i, addr);
+                    return Some(Op::PushLoop { addr, follow });
+                }
                 Some([Op::Pop, Op::Jump { addr: -3 }, ..]) => {
                     return Some(Op::PushPopLoop { addr });
                 }
                 _ => {}
             }
         }
-        let set = first_bytes(body)?;
         if let Op::Str1 { c, next } = *body {
             let next = Next(next.0.checked_add(Next::STEP)?);
             return Some(Op::PushStr1 { addr, c, next });
         }
-        Some(Op::PushSet { addr, set })
+        let mut first = self.first(i + 1, &mut 12)?;
+        if first.mem_end != 0 {
+            return None;
+        }
+        first.room += 1;
+        if let Op::MemStartPush { num } = *body {
+            return Some(Op::PushMem { addr, num, first });
+        }
+        Some(Op::PushSet { addr, first })
     }
 
     /// The table for the alternation, or the like, that starts at `i`, if it has more than two
     /// branches, and where its other pushes are.
     fn alt_table(&self, i: usize) -> Option<(Box<AltTable>, Vec<usize>)> {
         const MOST: usize = 250;
+
+        // most pushes are no alternation
+        let another = |i: usize| match self.ops.get(i) {
+            Some(&Op::Push { addr }) => target(i, addr, self.ops.len()),
+            _ => None,
+        };
+        another(another(i)?)?;
 
         let mut sets = Vec::new();
         let mut at = i;
@@ -232,8 +421,22 @@ impl Program {
                 | Op::CClassMix { next, .. }
                 | Op::Word { next } => next_in(i, next),
                 // and the operation that the loop reads is there
-                Op::PushLoop { addr } | Op::PushPopLoop { addr } => inside(i, addr) && i + 1 < len,
+                Op::PushPopLoop { addr } => inside(i, addr) && i + 1 < len,
+                Op::PushLoop { addr, ref follow } => {
+                    inside(i, addr) && i + 1 < len && group(follow.mem_end)
+                }
+                Op::PushOrJumpLoop {
+                    addr, ref follow, ..
+                } => inside(i, addr) && group(follow.mem_end),
+                Op::AnyCharStar { ref follow } | Op::AnyCharMlStar { ref follow } => {
+                    group(follow.mem_end)
+                }
                 Op::PushStr1 { addr, next, .. } => inside(i, addr) && next_in(i, next),
+                Op::PushOrJumpMem {
+                    addr, num, next, ..
+                } => inside(i, addr) && group(num) && next_in(i, next),
+                // which goes on after the `MemStartPush`
+                Op::PushMem { addr, num, .. } => inside(i, addr) && i + 2 < len && group(num),
                 Op::PushTable { addr, ref table } => {
                     // the last branch is not gone into, but to
                     let (last, others) = match table.branches.split_last() {
@@ -255,12 +458,17 @@ impl Program {
                 | Op::PushSuper { addr }
                 | Op::PushSet { addr, .. }
                 | Op::PushOrJumpExact1 { addr, .. }
-                | Op::PushOrJumpLoop { addr, .. }
                 | Op::PushIfPeekNext { addr, .. }
                 | Op::StepBackStart { addr, .. } => inside(i, addr),
                 Op::Repeat { id, addr } | Op::RepeatNg { id, addr } => {
                     inside(i, addr) && repeat(id)
                 }
+                Op::RepeatOne {
+                    id,
+                    addr,
+                    ref follow,
+                    ..
+                } => inside(i, addr) && i + 1 < len && repeat(id) && group(follow.mem_end),
                 Op::RepeatInc { id } | Op::RepeatIncNg { id } => repeat(id),
                 Op::CalloutName { num, .. } => callout(num),
                 Op::Call { addr } => addr < len,

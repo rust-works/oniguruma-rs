@@ -514,7 +514,7 @@ fn add_ctype_to_cc_by_range_limit(
     Ok(())
 }
 
-impl ParseEnv {
+impl ParseEnv<'_> {
     pub(super) fn add_code_range(
         &self,
         pbuf: &mut CodeRanges,

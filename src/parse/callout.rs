@@ -121,7 +121,7 @@ fn is_name_code(c: OnigCodePoint) -> bool {
 type ArgTypes = [u32; ONIG_CALLOUT_MAX_ARGS_NUM];
 type ArgVals = [CalloutValue; ONIG_CALLOUT_MAX_ARGS_NUM];
 
-impl Parser<'_> {
+impl Parser<'_, '_> {
     /// `is_allowed_callout_name` and `is_allowed_callout_tag_name`, which agree.
     fn is_allowed_callout_name(&self, start: usize, end: usize) -> bool {
         if start >= end {

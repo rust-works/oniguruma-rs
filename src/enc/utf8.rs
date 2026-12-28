@@ -50,7 +50,21 @@ pub(super) fn is_valid_mbc_string(s: &[u8], mut p: usize, end: usize) -> bool {
 }
 
 /// A character cut off by `end` decodes from the bytes there are.
+#[inline]
 pub(super) fn mbc_to_code(s: &[u8], p: usize, end: usize) -> OnigCodePoint {
+    let trail = |c: u8| OnigCodePoint::from(c & 0x3f);
+    match s.get(p..end) {
+        Some(&[a, ..]) if a < 0xc0 => OnigCodePoint::from(a),
+        Some(&[a, b, ..]) if a < 0xe0 => OnigCodePoint::from(a & 0x1f) << 6 | trail(b),
+        Some(&[a, b, c, ..]) if (0xe0..0xf0).contains(&a) => {
+            OnigCodePoint::from(a & 0x0f) << 12 | trail(b) << 6 | trail(c)
+        }
+        _ => mbc_to_code_slow(s, p, end),
+    }
+}
+
+#[inline(never)]
+fn mbc_to_code_slow(s: &[u8], p: usize, end: usize) -> OnigCodePoint {
     let c = byte_at(s, p);
     let len = mbc_enc_len(c).min(end.saturating_sub(p));
     let mut n = OnigCodePoint::from(c);
@@ -128,4 +142,23 @@ pub(super) fn left_adjust_char_head(s: &[u8], start: usize, p: usize) -> usize {
         p -= 1;
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_way_to_a_code_is_the_same() {
+        for a in 0..=255 {
+            for b in [0, 0x7f, 0x80, 0xa5, 0xbf, 0xc3, 0xff] {
+                for c in [0, 0x80, 0x9a, 0xff] {
+                    let s = [b'x', a, b, c, 0x81, b'y'];
+                    for end in 1..=s.len() {
+                        assert_eq!(mbc_to_code(&s, 1, end), mbc_to_code_slow(&s, 1, end));
+                    }
+                }
+            }
+        }
+    }
 }

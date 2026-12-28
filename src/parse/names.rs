@@ -73,14 +73,19 @@ pub struct NameEntry {
 pub struct NameTable {
     /// In insertion order.
     entries: Vec<NameEntry>,
-    /// Chains of indices into `entries`, head first. Empty until the first name.
-    bins: Vec<Vec<usize>>,
+    /// The first entry of each chain, or `NONE`. Empty until the first name.
+    bins: Vec<u32>,
+    /// The entry after each of `entries` in its chain, or `NONE`.
+    next: Vec<u32>,
 }
+
+const NONE: u32 = u32::MAX;
 
 impl NameTable {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.bins.clear();
+        self.next.clear();
     }
 
     fn lookup(&self, name: &[u8]) -> Option<usize> {
@@ -88,10 +93,20 @@ impl NameTable {
             return None;
         }
         let bin = str_end_hash(name) as usize % self.bins.len();
-        self.bins[bin]
-            .iter()
-            .copied()
+        self.chain(self.bins[bin])
             .find(|&i| self.entries[i].name == name)
+    }
+
+    /// The entries of the chain that starts with `first`.
+    fn chain(&self, first: u32) -> impl Iterator<Item = usize> + '_ {
+        let some = |i: u32| (i != NONE).then_some(i as usize);
+        core::iter::successors(some(first), move |&i| some(self.next[i]))
+    }
+
+    /// Puts entry `i` at the head of its chain.
+    fn link(&mut self, i: usize) {
+        let bin = str_end_hash(&self.entries[i].name) as usize % self.bins.len();
+        self.next[i] = core::mem::replace(&mut self.bins[bin], i as u32);
     }
 
     /// `name_find`.
@@ -103,14 +118,12 @@ impl NameTable {
         let Some(n) = new_size(self.bins.len() + 1) else {
             return;
         };
-        let mut new_bins: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
-        for chain in &self.bins {
-            for &i in chain {
-                let bin = str_end_hash(&self.entries[i].name) as usize % n;
-                new_bins[bin].insert(0, i);
-            }
+        let order: Vec<usize> = self.bins.iter().flat_map(|&b| self.chain(b)).collect();
+        self.bins.clear();
+        self.bins.resize(n, NONE);
+        for i in order {
+            self.link(i);
         }
-        self.bins = new_bins;
     }
 
     /// The entry of `name`, made if there is none.
@@ -119,7 +132,7 @@ impl NameTable {
             Some(i) => i,
             None => {
                 if self.bins.is_empty() {
-                    self.bins = (0..INIT_NUM_BINS).map(|_| Vec::new()).collect();
+                    self.bins.resize(INIT_NUM_BINS, NONE);
                 }
                 if self.entries.len() / self.bins.len() > ST_DEFAULT_MAX_DENSITY {
                     self.rehash();
@@ -129,8 +142,8 @@ impl NameTable {
                     name: name.to_vec(),
                     back_refs: Vec::new(),
                 });
-                let bin = str_end_hash(name) as usize % self.bins.len();
-                self.bins[bin].insert(0, i);
+                self.next.push(NONE);
+                self.link(i);
                 i
             }
         };
@@ -139,7 +152,10 @@ impl NameTable {
 
     /// The names in `onig_foreach_name`'s order.
     pub fn iter(&self) -> impl Iterator<Item = &NameEntry> {
-        self.bins.iter().flatten().map(|&i| &self.entries[i])
+        self.bins
+            .iter()
+            .flat_map(|&b| self.chain(b))
+            .map(|i| &self.entries[i])
     }
 
     /// `onig_number_of_names`.

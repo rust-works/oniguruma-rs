@@ -51,7 +51,7 @@ struct CcValues {
     state: CState,
 }
 
-impl Parser<'_> {
+impl Parser<'_, '_> {
     /// Whether `c` occurs from `p` on. As in C's `code_exist_check`, an escape does not make
     /// the next character be skipped.
     fn code_exist_check(&self, c: OnigCodePoint, mut p: usize) -> bool {

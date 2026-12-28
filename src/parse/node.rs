@@ -8,15 +8,26 @@
 use alloc::vec::Vec;
 use core::ops::{Index, IndexMut};
 
+use core::num::NonZeroU32;
+
+use crate::bytes::Bytes;
 use crate::types::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct NodeId(pub u32);
+pub struct NodeId(
+    /// The index and one: so an `Option` of it is no larger.
+    NonZeroU32,
+);
 
 impl NodeId {
     #[inline]
+    pub(super) fn new(index: usize) -> NodeId {
+        NodeId(NonZeroU32::MIN.saturating_add(index as u32))
+    }
+
+    #[inline]
     pub fn index(self) -> usize {
-        self.0 as usize
+        (self.0.get() - 1) as usize
     }
 }
 
@@ -63,7 +74,7 @@ pub const FLAG_NCCLASS_SHARE: u32 = 1 << 1;
 /// `StrNode`. A C read of `s[0]` of an empty string has no counterpart here.
 #[derive(Debug, Clone, Default)]
 pub struct StrNode {
-    pub s: Vec<u8>,
+    pub s: Bytes,
     pub flag: u32,
 }
 
@@ -353,7 +364,7 @@ impl IndexMut<NodeId> for Tree {
 impl Tree {
     /// `node_new`, with the type already set.
     pub fn add(&mut self, kind: NodeKind) -> NodeId {
-        let id = NodeId(self.nodes.len() as u32);
+        let id = NodeId::new(self.nodes.len());
         self.nodes.push(Node {
             status: 0,
             parent: None,
