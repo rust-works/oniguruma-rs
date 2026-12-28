@@ -57,13 +57,14 @@ pub(super) const INVALID: usize = usize::MAX;
 /// `extra` is by how many entries C's stack is higher there, as an `ALT_RUN` below stands for
 /// more than one; that of an `ALT_RUN` is in `zid`. Going back to the entry restores it.
 #[derive(Debug, Clone, Copy, Default)]
-// in this order, so that `b` and `c` of a group are read and written together
+// In this order, so that `b` and `c` of a group are not copied as one: they have often just been
+// written one after the other, and a load of both would have to wait until that is through.
 #[repr(C)]
 pub(crate) struct Entry {
     pub(super) kind: u32,
     pub(super) zid: u32,
-    pub(super) a: usize,
     pub(super) b: usize,
+    pub(super) a: usize,
     pub(super) c: usize,
 }
 
@@ -132,10 +133,29 @@ impl Stack {
         }
     }
 
+    /// `stk_end - stk_base` at the start of a search.
+    pub(super) fn first_cap(&self, ptr_num: usize) -> usize {
+        match self.kept {
+            Some((n, kept_ptr_num)) if kept_ptr_num == ptr_num => n,
+            _ => INIT_MATCH_STACK_SIZE,
+        }
+    }
+
+    /// Whether there is the stack of a search before, which none after that takes the place of.
+    pub(super) fn has_kept(&self) -> bool {
+        self.kept.is_some()
+    }
+
     /// What a search with one match leaves, if the stack never had to grow: `search_start`,
     /// `match_start`, `match_end` and `search_end`.
     pub(super) fn search_without_growing(&mut self, ptr_num: usize) {
         self.kept.get_or_insert((INIT_MATCH_STACK_SIZE, ptr_num));
+    }
+
+    /// What an attempt leaves for which the stack never had to grow.
+    pub(super) fn match_without_growing(&mut self) {
+        self.match_start();
+        self.match_end();
     }
 
     /// `STACK_INIT`.

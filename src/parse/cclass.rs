@@ -49,7 +49,12 @@ pub(super) fn add_code_range_to_buf(
         core::mem::swap(&mut from, &mut to);
     }
 
-    let bbuf = pbuf.get_or_insert_with(|| alloc::vec![0]);
+    let bbuf = pbuf.get_or_insert_with(|| {
+        // enough for `\s`, and so for most
+        let mut buf = Vec::with_capacity(32);
+        buf.push(0);
+        buf
+    });
     let n = bbuf[0] as usize;
 
     // A range past the last one is appended, which is what the searches below would come to:

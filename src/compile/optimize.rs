@@ -180,7 +180,7 @@ struct OptMap {
 
 /// `OptNode`.
 #[derive(Debug, Clone, Copy, Default)]
-struct OptNode {
+pub(super) struct OptNode {
     len: MinMaxLen,
     anc: OptAnc,
     /// At the boundary.
@@ -679,9 +679,11 @@ impl Compiler<'_, '_> {
                         max: self.reg.enc.max_enc_len() as OnigLen,
                     };
                 } else {
-                    for i in 0..SINGLE_BYTE_SIZE {
-                        if bitset_at(&cc.bs, i) {
-                            add_char_opt_map(&mut opt.map, i as u8);
+                    for (w, &bits) in (0..).zip(&cc.bs) {
+                        let mut bits = bits;
+                        while bits != 0 {
+                            add_char_opt_map(&mut opt.map, (w * 32 + bits.trailing_zeros()) as u8);
+                            bits &= bits - 1;
                         }
                     }
                     opt.len = MinMaxLen { min: 1, max: 1 };
@@ -721,7 +723,7 @@ impl Compiler<'_, '_> {
 
     fn optimize_list(&mut self, node: NodeId, opt: &mut OptNode, mm: MinMaxLen) -> Result<(), i32> {
         let mut pos = mm;
-        let mut xo = OptNode::boxed();
+        let mut xo = self.spare_opt.take().unwrap_or_else(OptNode::boxed);
         let mut next = Some(node);
         while let Some(n) = next {
             let c = self.env.tree[n].cons();
@@ -730,11 +732,12 @@ impl Compiler<'_, '_> {
             concat_left_node_opt_info(self.reg.enc, opt, &mut xo);
             next = c.cdr;
         }
+        self.spare_opt = Some(xo);
         Ok(())
     }
 
     fn optimize_alt(&mut self, node: NodeId, opt: &mut OptNode, mm: MinMaxLen) -> Result<(), i32> {
-        let mut xo = OptNode::boxed();
+        let mut xo = self.spare_opt.take().unwrap_or_else(OptNode::boxed);
         let mut next = Some(node);
         while let Some(n) = next {
             let c = self.env.tree[n].cons();
@@ -746,6 +749,7 @@ impl Compiler<'_, '_> {
             }
             next = c.cdr;
         }
+        self.spare_opt = Some(xo);
         Ok(())
     }
 
@@ -796,7 +800,7 @@ impl Compiler<'_, '_> {
             }
             ANCR_PREC_READ => {
                 let body = self.body(node)?;
-                let mut xo = OptNode::boxed();
+                let mut xo = self.spare_opt.take().unwrap_or_else(OptNode::boxed);
                 self.optimize_nodes(body, &mut xo, mm)?;
                 if xo.sb.len > 0 {
                     opt.spr = xo.sb;
@@ -808,6 +812,7 @@ impl Compiler<'_, '_> {
                 if xo.map.value > 0 {
                     opt.map = xo.map;
                 }
+                self.spare_opt = Some(xo);
             }
             _ => {}
         }
@@ -831,7 +836,7 @@ impl Compiler<'_, '_> {
         }
 
         let body = self.body(node)?;
-        let mut xo = OptNode::boxed();
+        let mut xo = self.spare_opt.take().unwrap_or_else(OptNode::boxed);
         self.optimize_nodes(body, &mut xo, mm)?;
 
         if lower > 0 {
@@ -881,6 +886,7 @@ impl Compiler<'_, '_> {
 
         let min = distance_multiply(xo.len.min, lower);
         opt.len = MinMaxLen { min, max };
+        self.spare_opt = Some(xo);
         Ok(())
     }
 
@@ -921,7 +927,7 @@ impl Compiler<'_, '_> {
                     return Ok(());
                 };
                 let mut pos = mm;
-                let mut xo = OptNode::boxed();
+                let mut xo = self.spare_opt.take().unwrap_or_else(OptNode::boxed);
                 self.optimize_nodes(body, &mut xo, pos)?;
                 pos.add(&xo.len);
                 concat_left_node_opt_info(self.reg.enc, opt, &mut xo);

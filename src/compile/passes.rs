@@ -500,7 +500,9 @@ impl Compiler<'_, '_> {
                 let mut next = Some(node);
                 while let Some(n) = next {
                     let c = self.env.tree[n].cons();
-                    self.set_empty_status_check_trav(c.car);
+                    if !self.env.tree[c.car].is_plain() {
+                        self.set_empty_status_check_trav(c.car);
+                    }
                     next = c.cdr;
                 }
             }
@@ -718,7 +720,9 @@ impl Compiler<'_, '_> {
                 let mut next = Some(node);
                 while let Some(n) = next {
                     let c = self.env.tree[n].cons();
-                    self.infinite_recursive_call_check_trav(c.car)?;
+                    if !self.env.tree[c.car].is_plain() {
+                        self.infinite_recursive_call_check_trav(c.car)?;
+                    }
                     next = c.cdr;
                 }
             }
@@ -769,7 +773,9 @@ impl Compiler<'_, '_> {
                 let mut next = Some(node);
                 while let Some(n) = next {
                     let c = self.env.tree[n].cons();
-                    r |= self.recursive_call_check(c.car);
+                    if !self.env.tree[c.car].is_plain() {
+                        r |= self.recursive_call_check(c.car);
+                    }
                     next = c.cdr;
                 }
             }
@@ -958,7 +964,9 @@ impl Compiler<'_, '_> {
                 let mut next = Some(node);
                 while let Some(n) = next {
                     let c = self.env.tree[n].cons();
-                    self.tune_call(c.car, state)?;
+                    if !self.env.tree[c.car].is_plain() {
+                        self.tune_call(c.car, state)?;
+                    }
                     next = c.cdr;
                 }
             }
@@ -1018,7 +1026,9 @@ impl Compiler<'_, '_> {
                 let mut next = Some(node);
                 while let Some(n) = next {
                     let c = self.env.tree[n].cons();
-                    self.tune_call2(c.car);
+                    if !self.env.tree[c.car].is_plain() {
+                        self.tune_call2(c.car);
+                    }
                     next = c.cdr;
                 }
             }
@@ -1061,7 +1071,9 @@ impl Compiler<'_, '_> {
                 let mut next = Some(node);
                 while let Some(n) = next {
                     let c = self.env.tree[n].cons();
-                    self.tune_call2_call(c.car);
+                    if !self.env.tree[c.car].is_plain() {
+                        self.tune_call2_call(c.car);
+                    }
                     next = c.cdr;
                 }
             }
@@ -1128,7 +1140,9 @@ impl Compiler<'_, '_> {
                 let mut next = Some(node);
                 while let Some(n) = next {
                     let c = self.env.tree[n].cons();
-                    self.tune_called_state_call(c.car, state);
+                    if !self.env.tree[c.car].is_plain() {
+                        self.tune_called_state_call(c.car, state);
+                    }
                     next = c.cdr;
                 }
             }
@@ -1220,7 +1234,9 @@ impl Compiler<'_, '_> {
                 let mut next = Some(node);
                 while let Some(n) = next {
                     let c = self.env.tree[n].cons();
-                    self.tune_called_state(c.car, state);
+                    if !self.env.tree[c.car].is_plain() {
+                        self.tune_called_state(c.car, state);
+                    }
                     next = c.cdr;
                 }
             }

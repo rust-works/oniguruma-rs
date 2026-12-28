@@ -1,0 +1,198 @@
+//! What `exec::one_pass` and the skipping of attempts find, against the matcher that does all
+//! that C does.
+//!
+//! A limit for the retries of a whole search, even one that is never reached, keeps a search from
+//! both, so each pattern is run with and without it. The answers have to be the same, and so has
+//! whether a limit stops the search.
+
+use oniguruma_rs::types::{ONIG_OPTION_CAPTURE_GROUP, ONIG_OPTION_FIND_LONGEST};
+use oniguruma_rs::{Regex, Scratch, Span};
+
+type Found = Result<Option<Vec<Span>>, i32>;
+
+fn search(re: &Regex, scratch: &mut Scratch, subject: &[u8], start: usize) -> Found {
+    match re.search_in(scratch, subject, start) {
+        Ok(true) => Ok(Some((0..scratch.len()).map(|i| scratch.span(i)).collect())),
+        Ok(false) => Ok(None),
+        Err(e) => Err(e.code),
+    }
+}
+
+/// Searches from each start, with limits for the retries of a match and the stack.
+fn agree(re: &Regex, name: &str, subject: &[u8], retries: u64, stack: u32) {
+    let [mut light, mut full] = [(); 2].map(|()| {
+        let mut scratch = Scratch::new();
+        scratch.set_retry_limit_in_match(retries);
+        scratch.set_match_stack_limit(stack);
+        scratch
+    });
+    full.set_retry_limit_in_search(u64::MAX);
+    for start in 0..=subject.len().min(12) {
+        assert_eq!(
+            search(re, &mut light, subject, start),
+            search(re, &mut full, subject, start),
+            "{name} on {:?} from {start}, {retries} retries, {stack} entries",
+            subject.escape_ascii().to_string()
+        );
+    }
+}
+
+fn compile(pattern: &str, options: u32) -> Option<Regex> {
+    let re = Regex::new(pattern.as_bytes(), options).ok()?;
+    // A program is only looked at once there is something to gain by it: in a long text, or the
+    // second time.
+    let long = [b'z'; 300];
+    let mut scratch = Scratch::new();
+    scratch.set_retry_limit_in_match(1000);
+    let _ = re.search_in(&mut scratch, &long, 0);
+    let _ = re.search_in(&mut scratch, &long, 0);
+    Some(re)
+}
+
+struct Random(u32);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (self.0 >> 16) as usize % n
+    }
+
+    fn of<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.below(from.len())]
+    }
+}
+
+const PARTS: &[&str] = &[
+    "a",
+    "b",
+    "c",
+    "é",
+    ".",
+    "|",
+    "|",
+    "|",
+    r"\w",
+    r"\w*",
+    r"\w+",
+    "[ab]",
+    "[^a]",
+    "a*",
+    "b+",
+    "a+?",
+    ".*?",
+    "a{2}",
+    "[ab]{1,3}",
+    "[ab]{2,3}?",
+    r"\w{1,}?",
+    "(a)",
+    "(a|b)",
+    "(a|ab)*",
+    "(?:a|b)*",
+    "(?:a|b){2,4}",
+    "(?:a|ab){1,3}?",
+    "(?:a+)+",
+    "(a*)*",
+    "(?:|a)+",
+    "(?:a*?)*",
+    "(?:(a)|b*)*",
+    r"\1",
+    "(?=a)",
+    "(?=a*b)",
+    "(?=(a|ab))",
+    "(?!a)",
+    "(?!(a)b)",
+    "(?!.*c)",
+    "(?<=a)",
+    "(?<!b)",
+    "(?>a*)",
+    "(?>a|ab)",
+    "(?>(a)|ab)",
+    "a++",
+    "(?:ab)*+",
+    r"\K",
+    r"\X",
+    r"\b",
+    r"\B",
+    "$",
+    "^",
+    r"\z",
+    r"(?<n>a\g<n>?b)",
+    r"(?<n>(?:a\g<n>|b){2,4})",
+    r"(?<n>(?:a(?=\g<n>)|b){2,4}?)",
+    r"(?<m>\w)\k<m>",
+];
+
+#[test]
+fn random_patterns() {
+    let mut random = Random(5);
+    for _ in 0..if cfg!(miri) { 30 } else { 4000 } {
+        let n = 1 + random.below(4);
+        let pattern: String = (0..n).map(|_| random.of(PARTS)).collect();
+        let longest = [0, 0, 0, ONIG_OPTION_FIND_LONGEST][random.below(4)];
+        let Some(re) = compile(&pattern, ONIG_OPTION_CAPTURE_GROUP | longest) else {
+            continue;
+        };
+        for _ in 0..4 {
+            let n = random.below(14);
+            let subject: String = (0..n)
+                .map(|_| random.of(&["a", "a", "a", "b", "b", "c", "é", "\n"]))
+                .collect();
+            let retries = 1 + random.below(60) as u64;
+            agree(&re, &pattern, subject.as_bytes(), 10_000, 0);
+            agree(&re, &pattern, subject.as_bytes(), retries, 0);
+            let long = subject.repeat(if cfg!(miri) { 2 } else { 30 });
+            let stack = [161, 200, 320, 641][random.below(4)];
+            agree(&re, &pattern, long.as_bytes(), 3000, stack);
+        }
+    }
+}
+
+/// Characters that are cut off or have no start: what a loop has taken need not end where the
+/// next operation thinks it does.
+#[test]
+fn malformed_text() {
+    const BYTES: &[u8] = b"aab \n\xc3\xa9\xe3\x81\xf0\x80\xff";
+
+    let mut random = Random(9);
+    for _ in 0..if cfg!(miri) { 30 } else { 3000 } {
+        let n = 1 + random.below(3);
+        let pattern: String = (0..n).map(|_| random.of(PARTS)).collect();
+        let Some(re) = compile(&pattern, ONIG_OPTION_CAPTURE_GROUP) else {
+            continue;
+        };
+        for _ in 0..6 {
+            let subject: Vec<u8> = (0..random.below(9))
+                .map(|_| BYTES[random.below(BYTES.len())])
+                .collect();
+            agree(&re, &pattern, &subject, 10_000, 0);
+            agree(&re, &pattern, &subject, random.below(20) as u64, 0);
+        }
+    }
+}
+
+/// These have differed.
+#[test]
+fn known_cases() {
+    let cases: &[(&str, &[u8], u64, u32)] = &[
+        // the count of a repeat after a call from in it
+        (r"(?<n>(?:a(?=\g<n>)|b){2,4}?)", b"aabb", 10_000, 0),
+        // an attempt that is skipped leaves its stack
+        (r"(a+b+)*$[ab]{1,9}", &b"baaaab".repeat(60), 3000, 161),
+        // the second character can be the end
+        (r"(?:\w\W?)*\s+", b" ", 10_000, 0),
+        (r"[^\d]\w*(?:x|-\w)\X|c\b", b"z-c", 10_000, 0),
+        // the range of a search from the end goes past it
+        (r"(?-m:$){10,}", b"\xf0", 0, 0),
+        // a look behind that ends before the start
+        (r"(?<=a)\w*", b"a\xe3\x81", 10_000, 0),
+    ];
+    for &(pattern, subject, retries, stack) in cases {
+        for longest in [0, ONIG_OPTION_FIND_LONGEST] {
+            let re = compile(pattern, ONIG_OPTION_CAPTURE_GROUP | longest).unwrap();
+            agree(&re, pattern, subject, retries, stack);
+        }
+    }
+    let re = compile(r"(?<n>(?:a(?=\g<n>)|b){2,4}?)", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let found = search(&re, &mut Scratch::new(), b"aabb", 1);
+    assert_eq!(found, Ok(Some(vec![Some((1, 3)), Some((1, 3))])));
+}

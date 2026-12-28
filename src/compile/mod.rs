@@ -8,11 +8,13 @@
 
 mod codegen;
 mod fuse;
+mod one_pass;
 mod ops;
 mod optimize;
 mod passes;
 mod tune;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::Deref;
 
@@ -22,6 +24,10 @@ use crate::parse::*;
 use crate::syntax::*;
 use crate::types::*;
 
+pub(crate) use one_pass::{
+    First, MOST_BEFORE, MOST_LOOKED_AT, MOST_REPEATS, MOST_TRIED, MOST_TRIED_OPS,
+};
+pub use one_pass::{Mode, OnePass};
 pub use ops::*;
 pub use optimize::Exact;
 
@@ -46,6 +52,15 @@ impl Regex {
     }
 }
 
+/// Whether a program is only a string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Literal {
+    No,
+    Anywhere,
+    /// It ends with `\z`.
+    AtEnd,
+}
+
 /// `regex_t` (`struct re_pattern_buffer`) with `extp`, as the compiler builds it.
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -65,8 +80,11 @@ pub struct Program {
     pub push_mem_end: MemStatusType,
     pub stack_pop_level: StackPopLevel,
     pub repeat_range: Vec<RepeatRange>,
-    /// The program is only the string `exact`, so that where the search finds it is the match.
-    pub is_literal: bool,
+    /// Whether the program is only the string `exact`, so that where that is, is the match.
+    pub literal: Literal,
+    /// Whether an attempt never has to go back, so that `exec::one_pass` can make it, once it is
+    /// known.
+    pub(crate) one_pass: one_pass::Found,
 
     pub enc: Encoding,
     pub options: OnigOptionType,
@@ -120,6 +138,8 @@ pub(crate) struct Compiler<'a, 'p> {
     pub(crate) re: Program,
     /// `UnsetAddrList`: the index of an `OP_CALL` and the group it calls.
     pub(crate) unset_addr_list: Vec<(usize, NodeId)>,
+    /// One that is not in use, for the next that is needed.
+    spare_opt: Option<Box<optimize::OptNode>>,
 }
 
 /// `onig_new`: compiles `pattern`. A `parse_depth_limit` of 0 is the default
@@ -160,6 +180,7 @@ pub fn onig_compile(
         env: &mut env,
         re,
         unset_addr_list: Vec::new(),
+        spare_opt: None,
     };
 
     let root = match c.parse_and_tune() {
@@ -180,7 +201,7 @@ pub fn onig_compile(
             re.callouts = core::mem::take(&mut reg.callouts);
             re.callout_tags = core::mem::take(&mut reg.callout_tags);
             re.specialize();
-            re.is_literal = re.only_literal();
+            re.literal = re.only_literal();
             Regex::verified(re).ok_or_else(|| OnigError {
                 code: ONIGERR_PARSER_BUG,
                 info: OnigErrorInfo {
@@ -210,28 +231,40 @@ pub(crate) const NOT_FIRST_MATCH: OnigOptionType =
     ONIG_OPTION_FIND_LONGEST | ONIG_OPTION_FIND_NOT_EMPTY | ONIG_OPTION_MATCH_WHOLE_STRING;
 
 impl Program {
-    /// For `is_literal`.
-    fn only_literal(&self) -> bool {
-        let n = match &self.ops[..] {
-            [Op::Str1 { .. }, Op::End] => 1,
-            [Op::Str2 { .. }, Op::End] => 2,
-            [Op::Str { s, .. }, Op::End] => s.len(),
-            _ => return false,
+    /// For `literal`.
+    fn only_literal(&self) -> Literal {
+        let (string, anchor, kind) = match &self.ops[..] {
+            [string, Op::End] => (string, 0, Literal::Anywhere),
+            [string, Op::EndBuf, Op::End] => (string, ANCR_END_BUF, Literal::AtEnd),
+            _ => return Literal::No,
         };
-        self.optimize == OptimizeType::StrFast
+        let n = match string {
+            Op::Str1 { .. } => 1,
+            Op::Str2 { .. } => 2,
+            Op::Str { s, .. } => s.len(),
+            _ => return Literal::No,
+        };
+        let is_all = self.optimize == OptimizeType::StrFast
             && self.exact.len() == n
             && self.dist_min == 0
             && self.dist_max == 0
-            && self.anchor == 0
+            && self.anchor == anchor
+            && (anchor == 0 || self.anc_dist_min as usize == n && self.anc_dist_max as usize == n)
             && self.sub_anchor == 0
-            && self.options & NOT_FIRST_MATCH == 0
+            && self.options & NOT_FIRST_MATCH == 0;
+        if is_all {
+            kind
+        } else {
+            Literal::No
+        }
     }
 
     fn empty(reg: &ParseReg) -> Program {
         Program {
             ops: Vec::new(),
             num_mem: 0,
-            is_literal: false,
+            literal: Literal::No,
+            one_pass: one_pass::Found::default(),
             num_repeat: 0,
             num_empty_check: 0,
             num_call: 0,

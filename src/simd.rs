@@ -43,6 +43,44 @@ fn find_bytewise(set: &BitSet, hay: &[u8]) -> Option<usize> {
     hay.iter().position(|&c| bitset_at(set, u32::from(c)))
 }
 
+/// The offset of the first byte of `hay` that is in `a` and that a byte in `b` comes after, or
+/// that is in `a` and not ASCII. The last byte only counts as one that comes after.
+#[inline(never)]
+pub(crate) fn find_pair(a: &BitSet, b: &BitSet, hay: &[u8]) -> Option<usize> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(miri)
+    ))]
+    if hay.len() > neon::BLOCK {
+        #[allow(unsafe_code)]
+        // SAFETY: the target has NEON.
+        return unsafe { neon::find_pair(a, b, hay) };
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+    if hay.len() > ssse3::BLOCK {
+        let level = x86::level();
+        if level >= x86::AVX2 && hay.len() > avx2::BLOCK {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has AVX2 and the system saves its registers.
+            return unsafe { avx2::find_pair(a, b, hay) };
+        }
+        if level >= x86::SSSE3 {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has SSSE3.
+            return unsafe { ssse3::find_pair(a, b, hay) };
+        }
+    }
+    find_pair_bytewise(a, b, hay)
+}
+
+fn find_pair_bytewise(a: &BitSet, b: &BitSet, hay: &[u8]) -> Option<usize> {
+    hay.windows(2).position(|w| {
+        bitset_at(a, u32::from(w[0])) && (w[0] >= 0x80 || bitset_at(b, u32::from(w[1])))
+    })
+}
+
 /// The first place of `target` in `hay`, which has room for it at 9 places or more. `pair` is
 /// the offsets of two bytes of `target`, in order, that are looked for first.
 #[inline(never)]
@@ -121,6 +159,7 @@ pub(crate) fn starts_with(hay: &[u8], target: &[u8]) -> bool {
 
 /// The first `p` with `a` at `p` of `at_a` and `b` at `p` of `at_b` for which `is_at`. The two are
 /// of the same length, which is 8 or more.
+#[inline(always)]
 fn find_two_by_words(
     a: u8,
     b: u8,
@@ -132,9 +171,13 @@ fn find_two_by_words(
     let (a, b) = (LO * u64::from(a), LO * u64::from(b));
     // The lowest bit set is that of the first place that has both, and those above it can be
     // wrong.
-    let look = |p: usize, x: &[u8; 8], y: &[u8; 8]| {
+    let marks = |x: &[u8; 8], y: &[u8; 8]| {
         let x = (u64::from_le_bytes(*x) ^ a) | (u64::from_le_bytes(*y) ^ b);
-        let mut m = x.wrapping_sub(LO) & !x & (LO << 7);
+        x.wrapping_sub(LO) & !x & (LO << 7)
+    };
+    let mut p = 0;
+    for (x, y) in at_a.as_chunks().0.iter().zip(at_b.as_chunks().0) {
+        let mut m = marks(x, y);
         while m != 0 {
             let p = p + m.trailing_zeros() as usize / 8;
             if is_at(p) {
@@ -142,22 +185,87 @@ fn find_two_by_words(
             }
             m &= m - 1;
         }
-        None
-    };
-    for (i, (x, y)) in at_a
-        .as_chunks()
-        .0
-        .iter()
-        .zip(at_b.as_chunks().0)
-        .enumerate()
-    {
-        let found = look(i * 8, x, y);
-        if found.is_some() {
-            return found;
-        }
+        p += 8;
     }
-    look(at_a.len() - 8, at_a.last_chunk()?, at_b.last_chunk()?)
+    if p == at_a.len() {
+        return None;
+    }
+    p = at_a.len() - 8;
+    let mut m = marks(at_a.last_chunk()?, at_b.last_chunk()?);
+    while m != 0 {
+        let p = p + m.trailing_zeros() as usize / 8;
+        if is_at(p) {
+            return Some(p);
+        }
+        m &= m - 1;
+    }
+    None
 }
+
+/// `find` and `find_pair` of the modules below, from what they have there: `load`, `Set`, `pair`
+/// and `mask`, which gives `PER_BYTE` bits for each byte of a block.
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(miri)
+    ),
+    all(target_arch = "x86_64", target_feature = "sse2", not(miri))
+))]
+macro_rules! finders {
+    ($feature:literal) => {
+        /// `hay` is not shorter than a block.
+        #[target_feature(enable = $feature)]
+        pub(super) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
+            let set = Set::new(set);
+            let members = |b: &[u8; BLOCK]| mask(set.members(load(b)));
+
+            let (blocks, _) = hay.as_chunks::<BLOCK>();
+            for (i, b) in blocks.iter().enumerate() {
+                let m = members(b);
+                if m != 0 {
+                    return Some(i * BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                }
+            }
+            // the last block again with the rest: what was looked at has no member
+            let m = members(hay.last_chunk()?);
+            (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
+        }
+
+        /// `hay` is longer than a block.
+        #[target_feature(enable = $feature)]
+        pub(super) fn find_pair(a: &BitSet, b: &BitSet, hay: &[u8]) -> Option<usize> {
+            let (a, b) = (Set::new(a), Set::new(b));
+            let both = |x: &[u8; BLOCK], y: &[u8; BLOCK]| {
+                let x = load(x);
+                mask(pair(a.members(x), b.members(load(y)), x))
+            };
+
+            let (at_a, at_b) = (&hay[..hay.len() - 1], &hay[1..]);
+            let (blocks_a, _) = at_a.as_chunks::<BLOCK>();
+            let (blocks_b, _) = at_b.as_chunks::<BLOCK>();
+            for (i, (x, y)) in blocks_a.iter().zip(blocks_b).enumerate() {
+                let m = both(x, y);
+                if m != 0 {
+                    return Some(i * BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                }
+            }
+            let m = both(at_a.last_chunk()?, at_b.last_chunk()?);
+            (m != 0).then(|| at_a.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
+        }
+    };
+}
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(miri)
+    ),
+    all(target_arch = "x86_64", target_feature = "sse2", not(miri))
+))]
+use finders;
 
 #[cfg(all(
     target_arch = "aarch64",
@@ -179,37 +287,47 @@ mod neon {
         unsafe { vld1q_u8(b.as_ptr()) }
     }
 
-    /// `hay` is not shorter than a block.
-    #[target_feature(enable = "neon")]
-    pub(super) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
-        // the set as 32 bytes: byte `c >> 3` has the bit `c & 7`
-        let table = uint8x16x2_t(
-            vreinterpretq_u8_u32(load_words(&[set[0], set[1], set[2], set[3]])),
-            vreinterpretq_u8_u32(load_words(&[set[4], set[5], set[6], set[7]])),
-        );
-        let bits = load(&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]);
-        let low = vdupq_n_u8(7);
-        // four bits for each byte of the block, set where it is in the set
-        let members = |b: &[u8; BLOCK]| {
-            let v = load(b);
-            let row = vqtbl2q_u8(table, vshrq_n_u8::<3>(v));
-            let m = vtstq_u8(row, vqtbl1q_u8(bits, vandq_u8(v, low)));
-            vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
-                m,
-            ))))
-        };
+    const PER_BYTE: usize = 4;
 
-        let (blocks, _) = hay.as_chunks::<BLOCK>();
-        for (i, b) in blocks.iter().enumerate() {
-            let m = members(b);
-            if m != 0 {
-                return Some(i * BLOCK + m.trailing_zeros() as usize / 4);
-            }
+    /// A set as 32 bytes: byte `c >> 3` has the bit `c & 7`.
+    struct Set(uint8x16x2_t);
+
+    impl Set {
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn new(set: &BitSet) -> Set {
+            Set(uint8x16x2_t(
+                vreinterpretq_u8_u32(load_words(&[set[0], set[1], set[2], set[3]])),
+                vreinterpretq_u8_u32(load_words(&[set[4], set[5], set[6], set[7]])),
+            ))
         }
-        // the last block again with the rest: what was looked at has no member
-        let m = members(hay.last_chunk()?);
-        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / 4)
+
+        /// All bits of each byte that is in the set.
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn members(&self, v: uint8x16_t) -> uint8x16_t {
+            let bits = load(&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]);
+            let row = vqtbl2q_u8(self.0, vshrq_n_u8::<3>(v));
+            vtstq_u8(row, vqtbl1q_u8(bits, vandq_u8(v, vdupq_n_u8(7))))
+        }
     }
+
+    /// Those of `a` that are also of `b` or, in `v`, not ASCII.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn pair(a: uint8x16_t, b: uint8x16_t, v: uint8x16_t) -> uint8x16_t {
+        vandq_u8(a, vorrq_u8(b, vcgeq_u8(v, vdupq_n_u8(0x80))))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn mask(m: uint8x16_t) -> u64 {
+        vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
+            m,
+        ))))
+    }
+
+    super::finders!("neon");
 
     /// As `find_two_by_words`; the slices are not shorter than a block.
     #[target_feature(enable = "neon")]
@@ -408,41 +526,57 @@ mod ssse3 {
         unsafe { _mm_loadu_si128(b.as_ptr().cast()) }
     }
 
-    /// `hay` is not shorter than a block.
-    #[target_feature(enable = "ssse3")]
-    pub(super) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
-        // The set as in `avx2::find`. There is no blend before SSE4.1, but a shuffle gives 0 where
-        // the top bit of the index is set: each half is looked up with that bit set for the bytes
-        // of the other one.
-        let w = set.map(|w| w as i32);
-        let ascii = _mm_setr_epi32(w[0], w[1], w[2], w[3]);
-        let other = _mm_setr_epi32(w[4], w[5], w[6], w[7]);
-        let bits = _mm_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
-        let (row_mask, low, top) = (_mm_set1_epi8(15), _mm_set1_epi8(7), _mm_set1_epi8(-128));
-        // a bit for each byte of the block, set where it is in the set
-        let members = |b: &[u8; BLOCK]| {
-            let v = load(b);
+    const PER_BYTE: usize = 1;
+
+    /// A set as in `avx2`. There is no blend before SSE4.1, but a shuffle gives 0 where the top bit
+    /// of the index is set: each half is looked up with that bit set for the bytes of the other one.
+    struct Set {
+        ascii: __m128i,
+        other: __m128i,
+    }
+
+    impl Set {
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        fn new(set: &BitSet) -> Set {
+            let w = set.map(|w| w as i32);
+            Set {
+                ascii: _mm_setr_epi32(w[0], w[1], w[2], w[3]),
+                other: _mm_setr_epi32(w[4], w[5], w[6], w[7]),
+            }
+        }
+
+        /// All bits of each byte that is in the set.
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        fn members(&self, v: __m128i) -> __m128i {
+            let bits = _mm_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+            let (row_mask, low, top) = (_mm_set1_epi8(15), _mm_set1_epi8(7), _mm_set1_epi8(-128));
             let row = _mm_and_si128(_mm_srli_epi16::<3>(v), row_mask);
             let row = _mm_or_si128(row, _mm_and_si128(v, top));
             let row = _mm_or_si128(
-                _mm_shuffle_epi8(ascii, row),
-                _mm_shuffle_epi8(other, _mm_xor_si128(row, top)),
+                _mm_shuffle_epi8(self.ascii, row),
+                _mm_shuffle_epi8(self.other, _mm_xor_si128(row, top)),
             );
             let bit = _mm_shuffle_epi8(bits, _mm_and_si128(v, low));
-            _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(row, bit), bit)) as u32
-        };
-
-        let (blocks, _) = hay.as_chunks::<BLOCK>();
-        for (i, b) in blocks.iter().enumerate() {
-            let m = members(b);
-            if m != 0 {
-                return Some(i * BLOCK + m.trailing_zeros() as usize);
-            }
+            _mm_cmpeq_epi8(_mm_and_si128(row, bit), bit)
         }
-        // the last block again with the rest: what was looked at has no member
-        let m = members(hay.last_chunk()?);
-        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize)
     }
+
+    /// Those of `a` that are also of `b` or, in `v`, not ASCII. Of each byte the top bit counts.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn pair(a: __m128i, b: __m128i, v: __m128i) -> __m128i {
+        _mm_and_si128(a, _mm_or_si128(b, v))
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn mask(m: __m128i) -> u32 {
+        _mm_movemask_epi8(m) as u32
+    }
+
+    super::finders!("ssse3");
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
@@ -467,40 +601,57 @@ mod avx2 {
         ))
     });
 
-    /// `hay` is not shorter than a block.
-    #[target_feature(enable = "avx2")]
-    pub(super) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
-        // The set as bytes: byte `c >> 3` has the bit `c & 7`. A shuffle looks up 16 of them, so
-        // there is one for the bytes below 0x80 and one for the others.
-        let w = set.map(|w| w as i32);
-        let ascii = _mm256_broadcastsi128_si256(_mm_setr_epi32(w[0], w[1], w[2], w[3]));
-        let other = _mm256_broadcastsi128_si256(_mm_setr_epi32(w[4], w[5], w[6], w[7]));
-        let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
-        let (row_mask, low) = (_mm256_set1_epi8(15), _mm256_set1_epi8(7));
-        // a bit for each byte of the block, set where it is in the set
-        let members = |b: &[u8; BLOCK]| {
-            let v = load(b);
+    const PER_BYTE: usize = 1;
+
+    /// A set as bytes: byte `c >> 3` has the bit `c & 7`. A shuffle looks up 16 of them, so there is
+    /// one for the bytes below 0x80 and one for the others.
+    struct Set {
+        ascii: __m256i,
+        other: __m256i,
+    }
+
+    impl Set {
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn new(set: &BitSet) -> Set {
+            let w = set.map(|w| w as i32);
+            Set {
+                ascii: _mm256_broadcastsi128_si256(_mm_setr_epi32(w[0], w[1], w[2], w[3])),
+                other: _mm256_broadcastsi128_si256(_mm_setr_epi32(w[4], w[5], w[6], w[7])),
+            }
+        }
+
+        /// All bits of each byte that is in the set.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn members(&self, v: __m256i) -> __m256i {
+            let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+            let (row_mask, low) = (_mm256_set1_epi8(15), _mm256_set1_epi8(7));
             let row = _mm256_and_si256(_mm256_srli_epi16::<3>(v), row_mask);
             let row = _mm256_blendv_epi8(
-                _mm256_shuffle_epi8(ascii, row),
-                _mm256_shuffle_epi8(other, row),
+                _mm256_shuffle_epi8(self.ascii, row),
+                _mm256_shuffle_epi8(self.other, row),
                 v,
             );
             let bit = _mm256_shuffle_epi8(bits, _mm256_and_si256(v, low));
-            _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(row, bit), bit)) as u32
-        };
-
-        let (blocks, _) = hay.as_chunks::<BLOCK>();
-        for (i, b) in blocks.iter().enumerate() {
-            let m = members(b);
-            if m != 0 {
-                return Some(i * BLOCK + m.trailing_zeros() as usize);
-            }
+            _mm256_cmpeq_epi8(_mm256_and_si256(row, bit), bit)
         }
-        // the last block again with the rest: what was looked at has no member
-        let m = members(hay.last_chunk()?);
-        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize)
     }
+
+    /// Those of `a` that are also of `b` or, in `v`, not ASCII. Of each byte the top bit counts.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn pair(a: __m256i, b: __m256i, v: __m256i) -> __m256i {
+        _mm256_and_si256(a, _mm256_or_si256(b, v))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn mask(m: __m256i) -> u32 {
+        _mm256_movemask_epi8(m) as u32
+    }
+
+    super::finders!("avx2");
 }
 
 #[cfg(test)]
@@ -559,6 +710,12 @@ mod tests {
             }
             let hay: Vec<u8> = (0..next() % 200).map(|_| next() as u8).collect();
             assert_eq!(find(&set, &hay), find_bytewise(&set, &hay));
+            let mut other = BitSet::default();
+            for _ in 0..1 + i % 40 {
+                bitset_set_bit(&mut other, next() & 0xff);
+            }
+            let want = find_pair_bytewise(&set, &other, &hay);
+            assert_eq!(find_pair(&set, &other, &hay), want);
         }
     }
 

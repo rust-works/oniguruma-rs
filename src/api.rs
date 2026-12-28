@@ -101,9 +101,7 @@ impl Regex {
 
     /// Each group name with the numbers of its groups, in `onig_foreach_name`'s order.
     pub fn names(&self) -> impl Iterator<Item = (&[u8], &[i32])> {
-        self.re
-            .names()
-            .map(|e| (e.name.as_slice(), e.back_refs.as_slice()))
+        self.re.names().map(|e| (&e.name[..], &e.back_refs[..]))
     }
 
     /// The group `name` stands for after the match `scratch` holds, as a back reference reads it

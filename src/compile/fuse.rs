@@ -12,7 +12,7 @@ const ASCII_WORD: [u32; 4] = [0, 0x03ff_0000, 0x87ff_fffe, 0x07ff_fffe];
 
 /// The bytes that `op` can succeed on, and maybe others, if it is one that fails on some: it then
 /// looks at the byte before it does anything else.
-fn first_bytes(op: &Op) -> Option<BitSet> {
+pub(super) fn first_bytes(op: &Op) -> Option<BitSet> {
     /// All bytes that are not ASCII, for the characters that they are part of.
     const OTHERS: BitSet = [0, 0, 0, 0, !0, !0, !0, !0];
 
@@ -48,7 +48,7 @@ fn first_bytes(op: &Op) -> Option<BitSet> {
 }
 
 /// Whether `op` is one that takes a character, for the loops that do so themselves.
-fn takes_one(op: &Op) -> bool {
+pub(super) fn takes_one(op: &Op) -> bool {
     matches!(
         op,
         Op::Str1 { .. }
@@ -62,18 +62,20 @@ fn takes_one(op: &Op) -> bool {
             | Op::WordAscii
             | Op::NoWord
             | Op::NoWordAscii
+            | Op::AnyChar
+            | Op::AnyCharMl
     )
 }
 
 /// `i + addr`, if it is a place in a program of `len` operations.
-fn target(i: usize, addr: i32, len: usize) -> Option<usize> {
+pub(super) fn target(i: usize, addr: i32, len: usize) -> Option<usize> {
     let to = i.wrapping_add_signed(addr as isize);
     (to < len).then_some(to)
 }
 
 impl Next {
     /// The operation this goes to from the one at `i`, if there is one.
-    fn target(self, i: usize, len: usize) -> Option<usize> {
+    pub(super) fn target(self, i: usize, len: usize) -> Option<usize> {
         if self.0 % Self::STEP != 0 {
             return None;
         }
@@ -167,7 +169,7 @@ impl Program {
     }
 
     /// What is known of the place `at`, from no more than `left` operations.
-    fn first(&self, at: usize, left: &mut u32) -> Option<Follow> {
+    pub(super) fn first(&self, at: usize, left: &mut u32) -> Option<Follow> {
         const NOTHING: Follow = Follow {
             set: [0; BITSET_REAL_SIZE],
             at_end: false,

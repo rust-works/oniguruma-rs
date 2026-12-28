@@ -6,7 +6,7 @@
 // The nesting is C's.
 #![allow(clippy::collapsible_if, clippy::collapsible_match)]
 
-use alloc::vec::Vec;
+use crate::bytes::Groups;
 
 use super::Parser;
 use crate::syntax::*;
@@ -59,7 +59,7 @@ pub(super) struct Repeat {
 #[derive(Debug, Clone, Default)]
 pub(super) struct TokBackref {
     /// `num` groups: `ref1` alone when `refs` is empty.
-    pub refs: Vec<i32>,
+    pub refs: Groups,
     pub by_name: bool,
     pub exist_level: bool,
     /// `\k<name+n>`
@@ -1310,7 +1310,7 @@ impl Parser<'_, '_> {
             }
             tok.typ = TokenSyms::Backref;
             tok.backref.by_name = false;
-            tok.backref.refs = alloc::vec![back_num];
+            tok.backref.refs = back_num.into();
         } else {
             let backs = self.name_to_group_numbers(prev, name_end)?;
             if syn.is_behavior(ONIG_SYN_STRICT_CHECK_BACKREF)
@@ -1716,7 +1716,7 @@ impl Parser<'_, '_> {
                                     return Err(ONIGERR_INVALID_BACKREF);
                                 }
                                 tok.typ = TokenSyms::Backref;
-                                tok.backref.refs = alloc::vec![r];
+                                tok.backref.refs = r.into();
                                 tok.backref.by_name = false;
                                 tok.backref.exist_level = false;
                             } else if d == b'8' || d == b'9' {

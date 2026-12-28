@@ -3,6 +3,7 @@
 use super::node::*;
 use super::token::{PToken, RefNum, TokenSyms};
 use super::{Parser, PE_FLAG_HAS_ABSENT_STOPPER, PE_FLAG_HAS_WHOLE_OPTIONS};
+use crate::bytes::Groups;
 use crate::syntax::*;
 use crate::types::*;
 
@@ -444,7 +445,7 @@ impl Parser<'_, '_> {
                         if back_num <= 0 {
                             return Err(ONIGERR_INVALID_BACKREF);
                         }
-                        (alloc::vec![back_num], false)
+                        (Groups::from(back_num), false)
                     } else {
                         (self.name_to_group_numbers(prev, name_end)?, true)
                     };

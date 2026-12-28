@@ -70,6 +70,12 @@ impl Next {
     pub(crate) fn by(n: i32) -> Option<Next> {
         n.checked_mul(Self::STEP).map(Next)
     }
+
+    /// By how many operations.
+    #[inline]
+    pub(crate) fn steps(self) -> isize {
+        (self.0 / Self::STEP) as isize
+    }
 }
 
 impl Default for Next {

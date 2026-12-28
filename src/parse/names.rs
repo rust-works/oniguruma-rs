@@ -3,6 +3,7 @@
 
 use alloc::vec::Vec;
 
+use crate::bytes::{Bytes, Groups};
 use crate::types::*;
 
 const ST_DEFAULT_MAX_DENSITY: usize = 5;
@@ -64,8 +65,10 @@ fn str_end_hash(key: &[u8]) -> u32 {
 /// `NameEntry`; `back_num` is `back_refs.len()`.
 #[derive(Debug, Clone)]
 pub struct NameEntry {
-    pub name: Vec<u8>,
-    pub back_refs: Vec<i32>,
+    pub name: Bytes,
+    pub back_refs: Groups,
+    /// The entry after it in its chain, or `NONE`.
+    next: u32,
 }
 
 /// `NameTable`.
@@ -75,8 +78,6 @@ pub struct NameTable {
     entries: Vec<NameEntry>,
     /// The first entry of each chain, or `NONE`. Empty until the first name.
     bins: Vec<u32>,
-    /// The entry after each of `entries` in its chain, or `NONE`.
-    next: Vec<u32>,
 }
 
 const NONE: u32 = u32::MAX;
@@ -85,7 +86,6 @@ impl NameTable {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.bins.clear();
-        self.next.clear();
     }
 
     fn lookup(&self, name: &[u8]) -> Option<usize> {
@@ -94,19 +94,19 @@ impl NameTable {
         }
         let bin = str_end_hash(name) as usize % self.bins.len();
         self.chain(self.bins[bin])
-            .find(|&i| self.entries[i].name == name)
+            .find(|&i| self.entries[i].name[..] == *name)
     }
 
     /// The entries of the chain that starts with `first`.
     fn chain(&self, first: u32) -> impl Iterator<Item = usize> + '_ {
         let some = |i: u32| (i != NONE).then_some(i as usize);
-        core::iter::successors(some(first), move |&i| some(self.next[i]))
+        core::iter::successors(some(first), move |&i| some(self.entries[i].next))
     }
 
     /// Puts entry `i` at the head of its chain.
     fn link(&mut self, i: usize) {
         let bin = str_end_hash(&self.entries[i].name) as usize % self.bins.len();
-        self.next[i] = core::mem::replace(&mut self.bins[bin], i as u32);
+        self.entries[i].next = core::mem::replace(&mut self.bins[bin], i as u32);
     }
 
     /// `name_find`.
@@ -139,10 +139,12 @@ impl NameTable {
                 }
                 let i = self.entries.len();
                 self.entries.push(NameEntry {
-                    name: name.to_vec(),
-                    back_refs: Vec::new(),
+                    name: Bytes::default(),
+                    back_refs: Groups::default(),
+                    next: NONE,
                 });
-                self.next.push(NONE);
+                // In its place: where it is copied from, it would still be being written.
+                self.entries[i].name.extend_from_slice(name);
                 self.link(i);
                 i
             }
@@ -174,7 +176,7 @@ impl NameTable {
     /// `onig_renumber_name_table`: `map[old]` is the new number.
     pub fn onig_renumber_name_table(&mut self, map: &[i32]) {
         for e in &mut self.entries {
-            for r in &mut e.back_refs {
+            for r in e.back_refs.iter_mut() {
                 *r = map[*r as usize];
             }
         }

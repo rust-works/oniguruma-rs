@@ -486,6 +486,12 @@ static WORD_BELOW_10000: [u32; 2048] = {
 
 /// `onigenc_unicode_is_code_ctype` for `ONIGENC_CTYPE_WORD`, by a table where there is one.
 #[inline]
+/// `is_code_word` for 0x80 to 0xff, a bit for each.
+pub(crate) fn words_below_256() -> [u32; 4] {
+    let w = &WORD_BELOW_10000;
+    [w[4], w[5], w[6], w[7]]
+}
+
 pub(super) fn is_code_word(code: OnigCodePoint) -> bool {
     match WORD_BELOW_10000.get(code as usize / 32) {
         Some(bits) => bits & 1 << (code % 32) != 0,

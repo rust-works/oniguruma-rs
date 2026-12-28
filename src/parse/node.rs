@@ -10,7 +10,7 @@ use core::ops::{Index, IndexMut};
 
 use core::num::NonZeroU32;
 
-use crate::bytes::Bytes;
+use crate::bytes::{Bytes, Groups};
 use crate::types::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -176,7 +176,7 @@ pub struct CallNode {
 /// `BackRefNode`; `back_num` is `backs.len()`.
 #[derive(Debug, Clone)]
 pub struct BackRefNode {
-    pub backs: Vec<i32>,
+    pub backs: Groups,
     pub nest_level: i32,
 }
 
@@ -283,6 +283,16 @@ impl Node {
             NodeKind::Call(n) => n.body = body,
             _ => unreachable!("node has no body"),
         }
+    }
+
+    /// Whether it is a string or a class: it has nothing below it, and most passes over the tree
+    /// have nothing to do for it.
+    #[inline]
+    pub fn is_plain(&self) -> bool {
+        matches!(
+            self.kind,
+            NodeKind::String(_) | NodeKind::CClass(_) | NodeKind::Ctype(_)
+        )
     }
 
     pub fn is_list(&self) -> bool {

@@ -1,0 +1,1504 @@
+//! The light matcher: attempts at most programs, with less to keep than `match_at` has.
+//!
+//! This is not C's algorithm. C pushes all it could come back to, and after a failure comes back to
+//! all of it. How much of that is needed depends on the program, which `Program::one_pass` finds
+//! out: nothing at all where the next byte always decides, or else a list of `Back` entries, of
+//! which one stands for all the places of a loop. An attempt that keeps going back remembers what
+//! has failed (`Known`).
+//!
+//! What a caller could tell the difference by are the limits. So an attempt also keeps count of how
+//! high C's stack gets and how many backtracks it takes, both rounded up, and is left to `match_at`
+//! (`LEFT`) if one of them could come to matter.
+
+use alloc::vec::Vec;
+
+use super::vm::{
+    ascii_of, ascii_pair, ascii_word, byte, char_before, chars, last_char, last_place, same_bytes,
+    skip_ascii, skip_byte, step, step_byte, step_cclass, step_cclass_not, step_mb, step_mix,
+    step_other, step_word, string_cmp_ic, Ascii, ASCII_ALL, ASCII_NOT_NEWLINE, MAX_NEST_LEVEL,
+};
+use super::{fill, stack::INVALID, Region};
+use crate::compile::{
+    Mode, Next, OnePass, Op, Regex, TextSegmentBoundaryType, MOST_LOOKED_AT, MOST_REPEATS,
+    MOST_TRIED, MOST_TRIED_OPS,
+};
+use crate::enc::{onigenc_get_prev_char_head, onigenc_step_back, Encoding};
+use crate::types::*;
+
+/// What `attempt` returns if it is one for `match_at`.
+pub(super) const LEFT: isize = isize::MIN;
+/// The same of `Mode::ALL`, because it goes back often: `Mode::KNOWN` may be better at it.
+pub(super) const OFTEN: isize = LEFT + 1;
+
+/// How much C's stack may hold and how many backtracks it may make without anything to notice.
+#[derive(Clone, Copy)]
+pub(super) struct Bounds {
+    /// The first is the entries that stay, the other the choices there may be, for no more than
+    /// `MOST_LOOKED_AT` backtracks each.
+    stack: usize,
+    choices: u64,
+    /// `retry_limit_in_match`.
+    backtracks: u64,
+    /// Where the search started, for `\\G`.
+    from: usize,
+}
+
+impl Bounds {
+    pub(super) fn new(one_pass: OnePass, stack: usize, backtracks: u64, from: usize) -> Bounds {
+        let choices = backtracks / u64::from(MOST_LOOKED_AT);
+        match stack.checked_sub(usize::from(one_pass.room)) {
+            Some(stack) => Bounds {
+                stack,
+                choices,
+                backtracks,
+                from,
+            },
+            None => Bounds {
+                stack: 0,
+                choices: 0,
+                backtracks,
+                from,
+            },
+        }
+    }
+}
+
+/// An attempt that goes back more often than this is likely to go on for long (`(a+)+b`), and
+/// `Mode::KNOWN` or `match_at` is faster at that. They start the attempt again, so this is also
+/// what can be lost.
+const MOST_RETURNS: u32 = 50;
+
+/// How many choices can be open at one place of the text.
+const MOST_WAYS: usize = 4;
+
+/// The `ALT`s that can still match: those from the place of the last one. For one from a place
+/// before it, a character has been taken since, so it would fail (`Program::one_pass`).
+struct Ways {
+    /// Where to go on in the program.
+    to: [usize; MOST_WAYS],
+    /// How many there are, and at which place in the text.
+    n: usize,
+    s: usize,
+    /// How many there were at each mark.
+    at_mark: [u8; MOST_REPEATS],
+}
+
+impl Ways {
+    /// False if there is no room.
+    #[inline(always)]
+    fn push(&mut self, to: usize, s: usize) -> bool {
+        if self.s != s {
+            self.s = s;
+            self.n = 0;
+            self.at_mark = [0; MOST_REPEATS];
+        }
+        let Some(way) = self.to.get_mut(self.n) else {
+            return false;
+        };
+        *way = to;
+        self.n += 1;
+        true
+    }
+
+    #[inline(always)]
+    fn mark(&mut self, id: usize) {
+        self.at_mark[id] = self.n as u8;
+    }
+
+    #[inline(always)]
+    fn cut(&mut self, id: usize) {
+        self.n = usize::from(self.at_mark[id]);
+    }
+}
+
+/// What a failure goes back to, or undoes on the way there, for `Mode::ALL`.
+///
+/// In this order for the reason that `Entry` is in its own.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+struct Back {
+    b: usize,
+    kind: u32,
+    /// How high C's stack was at the most before it.
+    height: u32,
+    c: usize,
+    a: usize,
+}
+
+/// On at `a` from the place `b`.
+const ALT: u32 = 0;
+/// The loop at `a` has been left behind at each place from `b` to `c`, the starts of characters
+/// of one byte.
+const RUN: u32 = 1;
+/// The same for well-formed characters of any length.
+const RUN_CHARS: u32 = 2;
+/// A group, whose number is above this in `kind`, was from `b` to `c`, and starts at `a`.
+const START: u32 = 3;
+/// A group was from `b` to `c`, and ends.
+const END: u32 = 6;
+/// A group ends that is called, which sets it for good.
+const END_MARK: u32 = 7;
+/// A call, which comes back to the operation at `a`. The one that it is in is the entry `b`.
+const CALL: u32 = 8;
+/// The return from the call that is the entry `b`.
+const RETURN: u32 = 9;
+/// Repeat `a` had come `b` times.
+const COUNT: u32 = 4;
+
+/// From the place `b`, the operation at `a` and all that can come after it have failed once this is
+/// reached: `Mode::KNOWN`.
+const FAILED: u32 = 5;
+
+/// Mark `a`, set at the place `b`.
+const MARK: u32 = 10;
+/// The loop of the empty check `a` has gone round from the place `b`.
+const EMPTY: u32 = 11;
+/// `\K` at the place `b`.
+const KEEP: u32 = 12;
+/// What a cut has left of an entry.
+const VOID: u32 = 13;
+
+const KIND_BITS: u32 = 8;
+
+/// `CutToMark`: voids what can be gone back to since mark `id` was set, and that. Returns where
+/// that was. C's stack stays as high as it is.
+#[inline]
+fn cut(back: &mut [Back], n_back: &mut usize, id: usize) -> Option<usize> {
+    let mut is_all = true;
+    for k in (0..*n_back).rev() {
+        let e = &mut back[k];
+        match e.kind {
+            ALT | RUN | RUN_CHARS | EMPTY => e.kind = VOID,
+            MARK if e.a == id => {
+                e.kind = VOID;
+                let s = e.b;
+                if is_all {
+                    *n_back = k;
+                }
+                return Some(s);
+            }
+            VOID => {}
+            // these still have to be undone
+            _ => is_all = false,
+        }
+    }
+    None
+}
+
+/// The calls that an attempt is in.
+struct Calls {
+    /// The entry of the last, or `usize::MAX`.
+    last: usize,
+    depth: u32,
+}
+
+/// Where group `num` started that ends now, called or not: `get_mem_start`. `call` is the entry of
+/// the last call, if there is one.
+#[inline]
+fn start_of(back: &[Back], call: usize, num: u32) -> Option<usize> {
+    // Mostly it is the group that is called. What has come in it has ended, if it was this group.
+    if let Some([call, first]) = back.get(call..).and_then(|b| b.first_chunk()) {
+        if call.kind == CALL && first.kind == START | num << KIND_BITS {
+            return Some(first.a);
+        }
+    }
+    let mut level = 0;
+    for e in back.iter().rev().filter(|e| e.kind >> KIND_BITS == num) {
+        match e.kind & ((1 << KIND_BITS) - 1) {
+            END | END_MARK => level += 1,
+            START if level == 0 => return Some(e.a),
+            START => level -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// How many of those there can be. C's stack has room for 160 entries at first.
+const MOST_BACK: usize = 160;
+
+/// For `Mode::KNOWN`: what has failed, so that it is not tried again.
+///
+/// Without back references, counts and cuts, what comes of an operation at a place of the text
+/// does not depend on how it was reached. If it has failed, it fails again, after as many
+/// backtracks, and with as many entries on the stack. So these only have to be added up, and an
+/// attempt that takes C exponentially many steps, which end at `retry_limit_in_match`, takes no
+/// more than there are places and operations.
+#[derive(Debug, Clone, Default)]
+struct Known {
+    /// Of a power of two, by place and operation; a later one takes the room of an earlier one.
+    failed: Vec<Failed>,
+    /// For each `FAILED` entry of `back`: the counts when it was pushed, and how high the stack
+    /// had been since the one before.
+    open: Vec<(Count, u32)>,
+    /// Operations before this one set groups that a failure does not reset.
+    from: usize,
+    /// In the keys of this search, so that the table need not be cleared for each. Never 0.
+    search: u16,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Failed {
+    /// The search, the operation and the place.
+    key: u64,
+    count: Count,
+    /// By how much the stack was higher at the most.
+    height: u32,
+}
+
+/// Backtracks of C's.
+#[derive(Debug, Clone, Copy, Default)]
+struct Count {
+    /// It has made this many or more.
+    least: u64,
+    /// `others`, which is what is counted of C's.
+    most: u64,
+}
+
+/// More than any count gets to by single steps, so that adding these does not overflow.
+const MOST_COUNTED: u64 = 1 << 60;
+/// How many times fewer the backtracks counted have to be than what C may make.
+const COUNT_MARGIN: u64 = 2;
+const MOST_FAILED: usize = 1 << 13;
+/// `MOST_BACK` with the `FAILED` entries.
+const MOST_BACK_KNOWN: usize = 1024;
+
+impl Known {
+    /// Before the first attempt of a search. False if the program or the text is not one for this.
+    #[cold]
+    #[inline(never)]
+    fn start(&mut self, reg: &Regex, str: &[u8], back: &mut Vec<Back>) -> bool {
+        let Some(from) = reg.known_from() else {
+            return false;
+        };
+        if str.len() >= u32::MAX as usize || reg.ops.len() > usize::from(u16::MAX) {
+            return false;
+        }
+        let places = (str.len() + 1).saturating_mul(reg.ops.len());
+        let n = places.min(MOST_FAILED).next_power_of_two();
+        self.from = from;
+        self.search = self.search.wrapping_add(1);
+        if self.search == 0 {
+            self.failed.clear();
+            self.search = 1;
+        }
+        if self.failed.len() < n {
+            self.failed.resize(n, Failed::default());
+        }
+        if back.len() < MOST_BACK_KNOWN {
+            back.resize(MOST_BACK_KNOWN, Back::default());
+        }
+        true
+    }
+
+    fn slot(&mut self, ops: usize, i: usize, s: usize) -> (u64, &mut Failed) {
+        let k = s.wrapping_mul(ops).wrapping_add(i) & (self.failed.len() - 1);
+        let key = u64::from(self.search) << 48 | (i as u64) << 32 | s as u64;
+        (key, &mut self.failed[k])
+    }
+}
+
+#[inline]
+fn after(i: usize, next: Next) -> usize {
+    i.wrapping_add_signed(next.steps())
+}
+
+/// The attempts of one search.
+pub(super) struct Light<'a> {
+    reg: &'a Regex,
+    str: &'a [u8],
+    /// The groups are left here, as positions.
+    mem: &'a mut [[usize; 2]],
+    work: &'a mut Work,
+    bounds: Bounds,
+    /// For `ONIG_OPTION_FIND_LONGEST`, the longest match and where it is. The attempts fail then.
+    pub(super) best: (isize, usize),
+    /// Where the match starts as of `\K`, after an attempt of `Mode::ALL` that has matched.
+    pub(super) keep: usize,
+    /// `OnePass::most`, if it is known and no attempt comes near to a limit, or -1.
+    most: isize,
+}
+
+/// The buffers of `Mode::ALL` and `Mode::KNOWN`. What they hold does not matter to a search.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Work {
+    back: Vec<Back>,
+    known: Known,
+}
+
+/// `match_at`, up to the end of `str`.
+pub(super) type Attempt = fn(&mut Light<'_>, usize) -> isize;
+
+impl<'a> Light<'a> {
+    #[inline]
+    pub(super) fn new(
+        reg: &'a Regex,
+        str: &'a [u8],
+        mem: &'a mut [[usize; 2]],
+        work: &'a mut Work,
+        bounds: Bounds,
+    ) -> Self {
+        Light {
+            reg,
+            str,
+            mem,
+            work,
+            bounds,
+            best: (ONIG_MISMATCH as isize, 0),
+            most: -1,
+            keep: INVALID,
+        }
+    }
+
+    /// How to make the attempts of a search.
+    #[inline]
+    pub(super) fn attempt(&mut self, way: OnePass) -> Attempt {
+        match (self.reg.enc, way.mode) {
+            (Encoding::Utf8, Mode::NONE) => run::<true, { Mode::NONE }>,
+            (Encoding::Utf8, Mode::SOME) => run::<true, { Mode::SOME }>,
+            (Encoding::Ascii, Mode::NONE) => run::<false, { Mode::NONE }>,
+            (Encoding::Ascii, Mode::SOME) => run::<false, { Mode::SOME }>,
+            (enc, _) => {
+                if self.work.back.is_empty() {
+                    self.work.back.resize(MOST_BACK, Back::default());
+                }
+                if self.reg.options & ONIG_OPTION_FIND_LONGEST != 0 {
+                    if way.most != 0
+                        && self.bounds.choices > MOST_TRIED
+                        && self.bounds.stack > MOST_TRIED_OPS
+                    {
+                        self.most = isize::from(way.most);
+                    }
+                    if enc == Encoding::Utf8 {
+                        longest::<true, { Mode::ALL }>
+                    } else {
+                        longest::<false, { Mode::ALL }>
+                    }
+                } else if enc == Encoding::Utf8 {
+                    run::<true, { Mode::ALL }>
+                } else {
+                    run::<false, { Mode::ALL }>
+                }
+            }
+        }
+    }
+
+    /// After `OFTEN`: the attempt at `start` once more, with what has failed remembered, and how to
+    /// make those after it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn remember(&mut self, start: usize) -> (isize, Attempt) {
+        let is_longest = self.reg.options & ONIG_OPTION_FIND_LONGEST != 0;
+        let attempt = match (self.reg.enc, is_longest) {
+            (Encoding::Utf8, false) => run::<true, { Mode::KNOWN }>,
+            (Encoding::Ascii, false) => run::<false, { Mode::KNOWN }>,
+            (Encoding::Utf8, true) => longest::<true, { Mode::KNOWN }>,
+            (Encoding::Ascii, true) => longest::<false, { Mode::KNOWN }>,
+        };
+        let Work { back, known } = &mut *self.work;
+        if known.start(self.reg, self.str, back) {
+            (attempt(self, start), attempt)
+        } else {
+            (LEFT, attempt)
+        }
+    }
+}
+
+/// An attempt of `Mode::ALL` or `Mode::KNOWN` for `ONIG_OPTION_FIND_LONGEST`.
+fn longest<const UTF8: bool, const MODE: u8>(light: &mut Light<'_>, start: usize) -> isize {
+    let r = run::<UTF8, MODE>(light, start);
+    if r < 0 {
+        return r;
+    }
+    if r > light.best.0 {
+        light.best = (r, start);
+        if r == light.most {
+            // C goes on, and finds no longer one
+            return r;
+        }
+    }
+    ONIG_MISMATCH as isize
+}
+
+/// `MODE`: `OnePass::mode`. The less there is to come back to, the less there is to set up.
+#[inline(never)]
+fn run<const UTF8: bool, const MODE: u8>(light: &mut Light<'_>, start: usize) -> isize {
+    let Light {
+        reg,
+        str,
+        ref mut mem,
+        ref mut work,
+        ref bounds,
+        ..
+    } = *light;
+    let mem = &mut mem[..];
+    let Work { back, known } = &mut **work;
+    // so that nothing of it is looked at by the others
+    let back = if MODE >= Mode::ALL {
+        &mut back[..]
+    } else {
+        &mut []
+    };
+    let enc = if UTF8 {
+        Encoding::Utf8
+    } else {
+        Encoding::Ascii
+    };
+    let end = str.len();
+    let ops = &reg.ops[..];
+    fill(&mut mem[1..], [INVALID; 2]);
+
+    let mut s = start;
+    let mut i = 0;
+    // the entries C has pushed, if none had come off; and choices that push nothing in the end
+    let mut pushed = 0;
+    let mut others = 0;
+    let mut ways = Ways {
+        to: [0; MOST_WAYS],
+        n: 0,
+        s: 0,
+        at_mark: [0; MOST_REPEATS],
+    };
+    let mut marks = [0; MOST_REPEATS];
+    let mut counts = [0u32; MOST_REPEATS];
+    // for `ALL`: the entries of `back`, how high C's stack is at the most, and the longest match
+    let mut n_back = 0;
+    let mut height = 0u32;
+    let mut longest = ONIG_MISMATCH as isize;
+    let mut returns = 0;
+    let mut keep = start;
+    let mut calls = Calls {
+        last: usize::MAX,
+        depth: 0,
+    };
+    // for `KNOWN`: the operation before, how often C has gone back at least, and how high the
+    // stack was since the last `FAILED`
+    let mut before = 0;
+    let mut least = 0u64;
+    let mut high = 0u32;
+    if MODE == Mode::KNOWN {
+        known.open.clear();
+    }
+
+    // An operation fails: there is another way, or that is all.
+    macro_rules! fail {
+        () => {{
+            if MODE >= Mode::ALL {
+                let found = loop {
+                    let found = go_back::<MODE>(
+                        ops,
+                        str,
+                        mem,
+                        &mut counts,
+                        &mut calls,
+                        back,
+                        &mut n_back,
+                        &mut height,
+                        &mut others,
+                        &mut least,
+                    );
+                    if MODE == Mode::ALL {
+                        break found;
+                    }
+                    // the entry is still there
+                    let e = back.get(n_back);
+                    if let (Mode::KNOWN, None, Some(&e)) = (MODE, found, e) {
+                        if let (FAILED, Some((then, higher))) = (e.kind, known.open.pop()) {
+                            let (key, failed) = known.slot(ops.len(), e.a, e.b);
+                            *failed = Failed {
+                                key,
+                                count: Count {
+                                    least: least - then.least,
+                                    most: others - then.most,
+                                },
+                                height: high - e.height,
+                            };
+                            high = high.max(higher);
+                            continue;
+                        }
+                    }
+                    break found;
+                };
+                let Some(to) = found else {
+                    break longest;
+                };
+                if MODE == Mode::KNOWN {
+                    // more than enough to be sure of it
+                    if least > bounds.backtracks.saturating_add(2) {
+                        return ONIGERR_RETRY_LIMIT_IN_MATCH_OVER as isize;
+                    }
+                } else {
+                    returns += 1;
+                    if returns > MOST_RETURNS {
+                        return OFTEN;
+                    }
+                }
+                (i, s) = to;
+                continue;
+            }
+            if MODE == Mode::NONE || ways.n == 0 {
+                break ONIG_MISMATCH as isize;
+            }
+            ways.n -= 1;
+            i = ways.to[ways.n];
+            s = ways.s;
+            others += 1;
+            continue;
+        }};
+    }
+    macro_rules! other_way {
+        ($to:expr) => {
+            if MODE >= Mode::ALL {
+                back!(ALT, $to, s, 0, 1);
+            } else if MODE == Mode::SOME && !ways.push($to, s) {
+                return LEFT;
+            }
+        };
+    }
+    // For `$n` entries of C's.
+    macro_rules! back {
+        ($kind:expr, $a:expr, $b:expr, $c:expr, $n:expr) => {{
+            let Some(entry) = back.get_mut(n_back) else {
+                return LEFT;
+            };
+            *entry = Back {
+                kind: $kind,
+                height,
+                a: $a,
+                b: $b,
+                c: $c,
+            };
+            n_back += 1;
+            height = u32::try_from($n).map_or(u32::MAX, |n| height.saturating_add(n));
+            if height as usize > bounds.stack {
+                return LEFT;
+            }
+            if MODE == Mode::KNOWN {
+                high = high.max(height);
+            }
+        }};
+    }
+    // After a loop at `i`, which goes on at `$exit` from each of the `$n` places from `$lo` on.
+    macro_rules! back_run {
+        ($lo:expr, $e:expr, $n:expr, $each:expr, $exit:expr) => {{
+            let (lo, e, n): (usize, usize, usize) = ($lo, $e, $n);
+            if MODE >= Mode::ALL && n != 0 {
+                if n == 1 {
+                    back!(ALT, $exit, lo, 0, $each);
+                } else if n == e - lo {
+                    back!(RUN, i, lo, e - 1, n * $each);
+                } else if str.get(lo..e).is_some_and(|t| core::str::from_utf8(t).is_ok()) {
+                    back!(RUN_CHARS, i, lo, char_before(str, e), n * $each);
+                } else {
+                    return LEFT;
+                }
+            }
+        }};
+    }
+
+    // A way that C has pushed and that has failed at once, where only `KNOWN` counts that.
+    macro_rules! failed {
+        ($n:expr) => {
+            if MODE == Mode::KNOWN {
+                others += $n;
+            }
+        };
+    }
+
+    macro_rules! step {
+        ($to:expr, $next:expr) => {
+            match $to {
+                Some(e) => {
+                    s = e;
+                    i = after(i, $next);
+                }
+                None => fail!(),
+            }
+        };
+    }
+    macro_rules! check {
+        ($ok:expr) => {{
+            if !$ok {
+                fail!();
+            }
+            i += 1;
+        }};
+    }
+
+    let r = loop {
+        if MODE == Mode::KNOWN {
+            let is_back = i < before;
+            before = i;
+            if is_back {
+                // Round a loop, or after a failure.
+                if i < known.from {
+                    return LEFT;
+                }
+                let (key, failed) = known.slot(ops.len(), i, s);
+                if failed.key == key {
+                    let Failed {
+                        count, height: h, ..
+                    } = *failed;
+                    let there = height.saturating_add(h);
+                    if there as usize > bounds.stack {
+                        return LEFT;
+                    }
+                    high = high.max(there);
+                    least = (least + count.least).min(MOST_COUNTED);
+                    others = (others + count.most).min(MOST_COUNTED);
+                    fail!();
+                }
+                let count = Count {
+                    least,
+                    most: others,
+                };
+                known.open.push((count, high));
+                high = height;
+                back!(FAILED, i, s, 0, 0);
+            }
+        }
+        let Some(op) = ops.get(i) else {
+            return LEFT;
+        };
+        match op {
+            Op::End => {
+                // a look behind can end before it, in text that is not well-formed
+                let Some(n) = s.checked_sub(start) else {
+                    return LEFT;
+                };
+                let n = n as isize;
+                if MODE >= Mode::ALL && reg.options & ONIG_OPTION_FIND_LONGEST != 0 {
+                    longest = longest.max(n);
+                    fail!();
+                }
+                if MODE == Mode::ALL {
+                    light.keep = keep.min(s);
+                }
+                break n;
+            }
+
+            Op::Str1 { c, next } => step!(step_byte(str, s, end, *c), *next),
+            Op::Str2 { c, d, next, .. } => {
+                let there = str.get(s..s + 2) == Some(&[*c, *d][..]);
+                step!(there.then_some(s + 2), *next);
+            }
+            Op::Str { s: lit, next, .. } => {
+                let there = str
+                    .get(s..)
+                    .is_some_and(|t| crate::simd::starts_with(t, lit));
+                step!(there.then(|| s + lit.len()), *next);
+            }
+            Op::CClass { bs, next } => step!(step_cclass(enc, str, s, end, bs), *next),
+            Op::CClassNot { bs, next } => step!(step_cclass_not(enc, str, s, end, bs), *next),
+            Op::CClassMix { bs, mb, next } => step!(step_mix(enc, str, s, end, bs, mb), *next),
+            Op::CClassMb { mb } => step!(step_mb(enc, str, s, end, mb), Next::default()),
+            Op::Word { next } => step!(step_word(enc, str, s, end), *next),
+            Op::AnyChar | Op::AnyCharMl => {
+                let newline = matches!(op, Op::AnyChar) && byte(str, s) == b'\n';
+                let to = if s >= end || newline {
+                    None
+                } else {
+                    Some(s + enc.mbc_enc_len(str, s)).filter(|&e| e <= end)
+                };
+                step!(to, Next::default());
+            }
+
+            Op::TextSegmentBoundary { kind, not } => match (kind, ascii_pair(str, s)) {
+                // between two of these it is one, but for this
+                (TextSegmentBoundaryType::ExtendedGraphemeCluster, Some(pair)) => {
+                    check!((pair == (b'\r', b'\n')) == *not);
+                }
+                _ => check!(step(op, enc, str, s, end).is_some()),
+            },
+            Op::WordBoundary { .. } | Op::NoWordBoundary { .. } => {
+                let ok = match ascii_pair(str, s) {
+                    Some((a, b)) => {
+                        (ascii_word(a) == ascii_word(b)) == matches!(op, Op::NoWordBoundary { .. })
+                    }
+                    None => step(op, enc, str, s, end).is_some(),
+                };
+                // After a loop over word characters it has to be one, but what is before `s`
+                // can be another character than that of the loop if it is not well-formed.
+                if !ok && !is_clean_before(enc, str, s) {
+                    return LEFT;
+                }
+                check!(ok);
+            }
+            Op::CheckPosition { .. } if MODE != Mode::NONE => check!(s == bounds.from),
+            Op::BackrefCheck { ns } if MODE != Mode::NONE => {
+                check!(ns.iter().any(|&n| !mem[n as usize].contains(&INVALID)));
+            }
+            Op::BackrefNIc { n } if MODE != Mode::NONE => {
+                let [beg, to] = mem[*n as usize];
+                if beg == INVALID || to == INVALID {
+                    fail!();
+                }
+                let n = to as isize - beg as isize;
+                if n != 0 {
+                    let mut e = s;
+                    if s as isize + n > end as isize
+                        || !string_cmp_ic(enc, reg.case_fold_flag, str, beg, &mut e, n)
+                    {
+                        fail!();
+                    }
+                    s = e;
+                }
+                i += 1;
+            }
+            Op::Backref1 | Op::Backref2 | Op::BackrefN { .. } if MODE != Mode::NONE => {
+                let num = match op {
+                    Op::Backref1 => 1,
+                    Op::Backref2 => 2,
+                    Op::BackrefN { n } => *n as usize,
+                    _ => return LEFT,
+                };
+                let [beg, to] = mem[num];
+                if beg == INVALID || to == INVALID {
+                    fail!();
+                }
+                // negative for a group that has started again since
+                let n = to as isize - beg as isize;
+                if n != 0 {
+                    if s as isize + n > end as isize || !same_bytes(str, s, beg, n) {
+                        fail!();
+                    }
+                    s += n.max(0) as usize;
+                }
+                i += 1;
+            }
+            Op::BeginBuf => check!(s == 0),
+            Op::EndBuf => check!(s == end),
+            Op::BeginLine => check!(
+                s == 0
+                    || s != end
+                        && onigenc_get_prev_char_head(enc, str, 0, s)
+                            .is_some_and(|p| enc.is_mbc_newline(str, p, end))
+            ),
+            Op::EndLine => check!(s == end || enc.is_mbc_newline(str, s, end)),
+            Op::SemiEndBuf => check!(
+                s == end || enc.is_mbc_newline(str, s, end) && s + enc.mbc_enc_len(str, s) == end
+            ),
+
+            Op::MemStart { num } => {
+                mem[*num as usize][0] = s;
+                i += 1;
+            }
+            Op::MemStartPush { num } => {
+                if MODE >= Mode::ALL {
+                    let [b, c] = mem[*num as usize];
+                    back!(START | (*num as u32) << KIND_BITS, s, b, c, 1);
+                }
+                mem[*num as usize] = [s, INVALID];
+                pushed += 1;
+                i += 1;
+            }
+            Op::MemEnd { num, next } => {
+                mem[*num as usize][1] = s;
+                i = after(i, *next);
+            }
+            Op::MemEndPush { num, next } => {
+                if MODE >= Mode::ALL {
+                    let [b, c] = mem[*num as usize];
+                    back!(END | (*num as u32) << KIND_BITS, 0, b, c, 1);
+                }
+                mem[*num as usize][1] = s;
+                pushed += 1;
+                i = after(i, *next);
+            }
+            Op::Jump { addr } => i = i.wrapping_add_signed(*addr as isize),
+
+            Op::Call { addr } if MODE == Mode::ALL => {
+                if calls.depth == MAX_NEST_LEVEL {
+                    fail!();
+                }
+                let last = n_back;
+                back!(CALL, i + 1, calls.last, 0, 1);
+                calls.last = last;
+                calls.depth += 1;
+                i = *addr;
+            }
+            Op::Return if MODE == Mode::ALL => {
+                let Some(&Back { a, b, .. }) = back.get(calls.last) else {
+                    return LEFT;
+                };
+                if !reg.repeat_range.is_empty() {
+                    // `repeat_count` does not see what has been counted in the call
+                    let in_call = counts;
+                    for e in back[calls.last..n_back].iter().rev() {
+                        if e.kind == COUNT {
+                            counts[e.a] = e.b as u32;
+                        }
+                    }
+                    for (id, n) in in_call.into_iter().enumerate() {
+                        if n != counts[id] {
+                            back!(COUNT, id, n as usize, 0, 0);
+                        }
+                    }
+                }
+                back!(RETURN, 0, calls.last, 0, 1);
+                calls.last = b;
+                calls.depth -= 1;
+                i = a;
+            }
+            Op::MemEndRec { num } if MODE == Mode::ALL => {
+                let Some(start) = start_of(&back[..n_back], calls.last, *num as u32) else {
+                    return LEFT;
+                };
+                mem[*num as usize] = [start, s];
+                back!(END_MARK | (*num as u32) << KIND_BITS, 0, 0, 0, 1);
+                i += 1;
+            }
+            Op::MemEndPushRec { num } if MODE == Mode::ALL => {
+                let Some(start) = start_of(&back[..n_back], calls.last, *num as u32) else {
+                    return LEFT;
+                };
+                let [b, c] = mem[*num as usize];
+                back!(END | (*num as u32) << KIND_BITS, 0, b, c, 1);
+                mem[*num as usize] = [start, s];
+                i += 1;
+            }
+
+            Op::PushLoop { addr, .. } => {
+                let (e, n) = body_run(ops.get(i + 1), enc, str, s);
+                back_run!(s, e, n, 1, i.wrapping_add_signed(*addr as isize));
+                failed!(1);
+                s = e;
+                pushed += n + 1;
+                i = i.wrapping_add_signed(*addr as isize);
+            }
+            Op::PushPopLoop { addr } => {
+                (s, _) = body_run(ops.get(i + 1), enc, str, s);
+                others += 1;
+                i = i.wrapping_add_signed(*addr as isize);
+            }
+            Op::PushOrJumpLoop { addr, c, .. } => {
+                let e = skip_byte(*c, str, s, end);
+                back_run!(s, e, e - s, 1, i.wrapping_add_signed(*addr as isize));
+                pushed += e - s;
+                s = e;
+                i = i.wrapping_add_signed(*addr as isize);
+            }
+            Op::AnyCharStar { .. } => {
+                let (e, n) = run_of(op, (&ASCII_NOT_NEWLINE, 0), enc, str, s);
+                back_run!(s, e, n, 1, i + 1);
+                failed!(u64::from(e < end));
+                s = e;
+                pushed += n + 1;
+                i += 1;
+            }
+            Op::AnyCharMlStar { .. } => {
+                let (e, n) = run_of(op, (&ASCII_ALL, 0), enc, str, s);
+                back_run!(s, e, n, 1, i + 1);
+                failed!(u64::from(e < end));
+                s = e;
+                pushed += n + 1;
+                i += 1;
+            }
+            Op::RepeatOne {
+                addr, lower, upper, ..
+            } => {
+                let (e, n) = up_to(ops.get(i + 1), *upper as usize, enc, str, s);
+                if MODE >= Mode::ALL {
+                    // for the count and for what comes before there is a place to go on from
+                    height += 2 * (n as u32).min(*lower) + 2;
+                    if height as usize > bounds.stack {
+                        return LEFT;
+                    }
+                    if MODE == Mode::KNOWN {
+                        high = high.max(height);
+                    }
+                }
+                if n < *lower as usize {
+                    pushed += n;
+                    fail!();
+                }
+                if MODE >= Mode::ALL {
+                    let mut lo = s;
+                    if n == e - s {
+                        lo += *lower as usize;
+                    } else {
+                        for _ in 0..*lower {
+                            lo += enc.mbc_enc_len(str, lo);
+                        }
+                    }
+                    let places = n - *lower as usize;
+                    back_run!(lo, e, places, 2, i.wrapping_add_signed(*addr as isize));
+                    failed!(u64::from(n < *upper as usize));
+                }
+                s = e;
+                pushed += 2 * n + 2;
+                i = i.wrapping_add_signed(*addr as isize);
+            }
+
+            Op::PushStr1 { addr, c, next } => {
+                if s < end && byte(str, s) == *c {
+                    if MODE >= Mode::ALL {
+                        other_way!(i.wrapping_add_signed(*addr as isize));
+                    }
+                    pushed += 1;
+                    s += 1;
+                    i = after(i, *next);
+                } else {
+                    others += 1;
+                    i = i.wrapping_add_signed(*addr as isize);
+                }
+            }
+            Op::PushOrJumpExact1 { addr, c } => {
+                if s < end && byte(str, s) == *c {
+                    if MODE >= Mode::ALL {
+                        other_way!(i.wrapping_add_signed(*addr as isize));
+                    }
+                    pushed += 1;
+                    i += 1;
+                } else {
+                    i = i.wrapping_add_signed(*addr as isize);
+                }
+            }
+            Op::PushOrJumpMem {
+                addr,
+                num,
+                c,
+                takes,
+                next,
+            } => {
+                if s < end && byte(str, s) == *c {
+                    if MODE >= Mode::ALL {
+                        other_way!(i.wrapping_add_signed(*addr as isize));
+                        let [b, c] = mem[*num as usize];
+                        back!(START | (*num as u32) << KIND_BITS, s, b, c, 1);
+                    }
+                    pushed += 2;
+                    mem[*num as usize] = [s, INVALID];
+                    s += usize::from(*takes);
+                    i = after(i, *next);
+                } else {
+                    i = i.wrapping_add_signed(*addr as isize);
+                }
+            }
+            Op::PushIfPeekNext { addr, c } if MODE >= Mode::ALL => {
+                if s < end && byte(str, s) == *c {
+                    pushed += 1;
+                    other_way!(i.wrapping_add_signed(*addr as isize));
+                }
+                i += 1;
+            }
+            Op::PushIfPeekNext { addr, c } => {
+                if s < end && byte(str, s) == *c {
+                    // what comes next cannot start with it
+                    others += 1;
+                    i = i.wrapping_add_signed(*addr as isize);
+                } else {
+                    i += 1;
+                }
+            }
+            Op::Push { addr } if MODE != Mode::NONE => {
+                pushed += 1;
+                other_way!(i.wrapping_add_signed(*addr as isize));
+                i += 1;
+            }
+            Op::PushSet { addr, first } | Op::PushMem { addr, first, .. } => {
+                let starts = if s < end {
+                    bitset_at(&first.set, u32::from(byte(str, s)))
+                } else {
+                    first.at_end
+                };
+                let exit = i.wrapping_add_signed(*addr as isize);
+                if starts {
+                    if let (true, Some(Op::Str2 { c, d, next, .. })) =
+                        (MODE >= Mode::ALL, ops.get(i + 1))
+                    {
+                        // `first` leaves room for the entry in any case
+                        if str.get(s..s + 2) == Some(&[*c, *d][..]) {
+                            other_way!(exit);
+                            s += 2;
+                            i = after(i + 1, *next);
+                        } else {
+                            others += 1;
+                            i = exit;
+                        }
+                        continue;
+                    }
+                    pushed += 1;
+                    other_way!(exit);
+                    i += 1;
+                    if let (true, Op::PushMem { num, .. }) = (MODE >= Mode::ALL, op) {
+                        // the operation after it, which starts the group
+                        let [b, c] = mem[*num as usize];
+                        back!(START | (*num as u32) << KIND_BITS, s, b, c, 1);
+                        mem[*num as usize] = [s, INVALID];
+                        i += 1;
+                    }
+                } else {
+                    others += if MODE == Mode::KNOWN {
+                        u64::from(first.fails)
+                    } else {
+                        1
+                    };
+                    i = exit;
+                }
+            }
+            Op::PushTable { table, .. } => {
+                let branches = &table.branches[..];
+                let last = branches.len() - 1;
+                let j = if s < end {
+                    usize::from(table.by_byte[usize::from(byte(str, s))])
+                } else {
+                    last
+                };
+                others += j as u64;
+                if MODE != Mode::NONE && j < last {
+                    other_way!(after(i, branches[j + 1]));
+                }
+                // the last has no push before it
+                pushed += usize::from(j != last);
+                i = after(i, branches[j]) + usize::from(j != last);
+                if MODE >= Mode::ALL && s < end {
+                    if let Some(Op::Str1 { c, next }) = ops.get(i) {
+                        if *c != byte(str, s) {
+                            fail!();
+                        }
+                        s += 1;
+                        i = after(i, *next);
+                    }
+                }
+            }
+
+            Op::Repeat { id, addr } if MODE != Mode::NONE => {
+                let id = *id as usize;
+                if MODE >= Mode::ALL {
+                    back!(COUNT, id, counts[id] as usize, 0, 1);
+                }
+                counts[id] = 0;
+                pushed += 2;
+                if reg.repeat_range[id].lower == 0 {
+                    other_way!(i.wrapping_add_signed(*addr as isize));
+                }
+                i += 1;
+            }
+            Op::RepeatInc { id } if MODE != Mode::NONE => {
+                let id = *id as usize;
+                if MODE >= Mode::ALL {
+                    back!(COUNT, id, counts[id] as usize, 0, 1);
+                }
+                let range = &reg.repeat_range[id];
+                let n = counts[id] + 1;
+                counts[id] = n;
+                pushed += 2;
+                if i64::from(n) >= i64::from(range.upper) {
+                    i += 1;
+                } else {
+                    if i64::from(n) >= i64::from(range.lower) {
+                        other_way!(i + 1);
+                    }
+                    i = range.pcode;
+                }
+            }
+
+            Op::RepeatNg { id, addr } if MODE == Mode::ALL => {
+                let id = *id as usize;
+                let range = &reg.repeat_range[id];
+                if let (Some(body), Some(Op::RepeatIncNg { id: end }), 1..) =
+                    (ops.get(i + 1), ops.get(i + 2), range.lower)
+                {
+                    if *end as usize == id && ascii_of(body).is_some() {
+                        // as many as there have to be, without a choice
+                        let lower = range.lower as usize;
+                        let (e, n) = up_to(Some(body), lower, enc, str, s);
+                        back!(COUNT, id, counts[id] as usize, 0, n + 1);
+                        if n < lower {
+                            fail!();
+                        }
+                        counts[id] = range.lower as u32;
+                        s = e;
+                        if range.lower != range.upper {
+                            other_way!(i + 1);
+                        }
+                        i += 3;
+                        continue;
+                    }
+                }
+                back!(COUNT, id, counts[id] as usize, 0, 1);
+                counts[id] = 0;
+                if reg.repeat_range[id].lower == 0 {
+                    other_way!(i + 1);
+                    i = i.wrapping_add_signed(*addr as isize);
+                } else {
+                    i += 1;
+                }
+            }
+            Op::RepeatIncNg { id } if MODE == Mode::ALL => {
+                let id = *id as usize;
+                back!(COUNT, id, counts[id] as usize, 0, 1);
+                let range = &reg.repeat_range[id];
+                let n = counts[id] + 1;
+                counts[id] = n;
+                if i64::from(n) == i64::from(range.upper) {
+                    i += 1;
+                } else if i64::from(n) >= i64::from(range.lower) {
+                    other_way!(range.pcode);
+                    i += 1;
+                } else {
+                    i = range.pcode;
+                }
+            }
+
+            Op::Mark { id, .. } if MODE == Mode::ALL => {
+                back!(MARK, *id as usize, s, 0, 1);
+                i += 1;
+            }
+            Op::CutToMark { id, restore_pos } if MODE == Mode::ALL => {
+                let Some(at) = cut(back, &mut n_back, *id as usize) else {
+                    return LEFT;
+                };
+                if *restore_pos {
+                    s = at;
+                }
+                i += 1;
+            }
+            Op::PopToMark { id } if MODE == Mode::ALL => loop {
+                let Some(k) = n_back.checked_sub(1) else {
+                    return LEFT;
+                };
+                n_back = k;
+                let e = back[k];
+                if e.kind == MARK && e.a == *id as usize {
+                    height = e.height;
+                    i += 1;
+                    break;
+                }
+                undo(&e, mem, &mut counts, &mut calls);
+            },
+            Op::EmptyCheckStart { mem } if MODE == Mode::ALL => {
+                back!(EMPTY, *mem as usize, s, 0, 1);
+                i += 1;
+            }
+            Op::EmptyCheckEnd { mem } if MODE == Mode::ALL => {
+                let id = *mem as usize;
+                let mut down = back[..n_back].iter().rev();
+                let Some(e) = down.find(|e| e.kind == EMPTY && e.a == id) else {
+                    return LEFT;
+                };
+                // an empty loop skips the next operation
+                i += if e.b == s { 2 } else { 1 };
+            }
+            Op::SaveVal { .. } if MODE == Mode::ALL => {
+                back!(KEEP, 0, s, 0, 1);
+                i += 1;
+            }
+            Op::UpdateVar { .. } if MODE == Mode::ALL => {
+                // a failure does not restore it
+                if let Some(e) = back[..n_back].iter().rev().find(|e| e.kind == KEEP) {
+                    keep = e.b;
+                }
+                i += 1;
+            }
+            Op::Mark { id, .. } if MODE == Mode::SOME => {
+                marks[*id as usize] = s;
+                ways.mark(*id as usize);
+                pushed += 1;
+                i += 1;
+            }
+            Op::CutToMark { id, restore_pos } if MODE == Mode::SOME => {
+                if *restore_pos {
+                    s = marks[*id as usize];
+                }
+                ways.cut(*id as usize);
+                i += 1;
+            }
+            // of a negative look ahead or behind that has matched
+            Op::PopToMark { id } if MODE == Mode::SOME => {
+                ways.cut(*id as usize);
+                i += 1;
+            }
+            Op::Fail => fail!(),
+            // The `ALT` of a possessive loop or of a look ahead. In a look behind, where what comes
+            // before it is a `Fail`, it is the mark.
+            Op::Pop => {
+                if MODE >= Mode::ALL {
+                    n_back = n_back.saturating_sub(1);
+                    height = back[n_back].height;
+                } else if MODE == Mode::SOME && !matches!(ops[i - 1], Op::Fail) {
+                    ways.n = ways.n.saturating_sub(1);
+                }
+                i += 1;
+            }
+            Op::StepBackStart { initial, .. } => {
+                if *initial != 0 {
+                    match onigenc_step_back(enc, str, 0, s, *initial as i32) {
+                        Some(p) => s = p,
+                        None => fail!(),
+                    }
+                }
+                i += 1;
+            }
+
+            Op::CClassMixNot { bs, .. } if s < end && byte(str, s) < 0x80 => {
+                let takes = !bitset_at(bs, u32::from(byte(str, s)));
+                step!(takes.then_some(s + 1), Next::default());
+            }
+            Op::NoWord if s < end && byte(str, s) < 0x80 => {
+                step!(
+                    (!ascii_word(byte(str, s))).then_some(s + 1),
+                    Next::default()
+                );
+            }
+            Op::CClassMbNot { .. }
+            | Op::CClassMixNot { .. }
+            | Op::WordAscii
+            | Op::NoWord
+            | Op::NoWordAscii
+            | Op::WordBegin { .. }
+            | Op::WordEnd { .. } => step!(step(op, enc, str, s, end), Next::default()),
+
+            _ => return LEFT,
+        }
+    };
+
+    if MODE == Mode::KNOWN {
+        // The last failure is one as well. These are all that C makes, but it is not counted on.
+        if (others + 1) * COUNT_MARGIN > bounds.backtracks {
+            return LEFT;
+        }
+        return r;
+    }
+    // of `ALL`, it is known exactly enough how high the stack was
+    if MODE != Mode::ALL && pushed > bounds.stack || pushed as u64 + others >= bounds.choices {
+        return LEFT;
+    }
+    r
+}
+
+/// Whether the character before `s` is the one that a loop has taken that has come to `s`: it ends
+/// there, and none that starts before it reaches into it.
+#[inline(never)]
+fn is_clean_before(enc: Encoding, str: &[u8], s: usize) -> bool {
+    if s == 0 || enc != Encoding::Utf8 {
+        return true;
+    }
+    // one that is cut off goes past the end
+    let Some(&c) = str.get(s - 1) else {
+        return false;
+    };
+    let p = if c < 0x80 { s - 1 } else { char_before(str, s) };
+    (c < 0x80 || s - p > 1 && p + enc.mbc_enc_len(str, p) == s)
+        && (p.saturating_sub(MOST_BYTES - 1)..p)
+            .all(|q| str[q] < 0xc0 || q + enc.mbc_enc_len(str, q) <= p)
+}
+
+/// The length of the longest character of UTF-8, as C takes it.
+const MOST_BYTES: usize = 6;
+
+/// Undoes what an entry stands for that is no place to go back to.
+#[inline(always)]
+fn undo(e: &Back, mem: &mut [[usize; 2]], counts: &mut [u32; MOST_REPEATS], calls: &mut Calls) {
+    match e.kind & ((1 << KIND_BITS) - 1) {
+        START | END => mem[(e.kind >> KIND_BITS) as usize] = [e.b, e.c],
+        CALL => {
+            calls.last = e.b;
+            calls.depth -= 1;
+        }
+        RETURN => {
+            calls.last = e.b;
+            calls.depth += 1;
+        }
+        COUNT => counts[e.a] = e.b as u32,
+        _ => {}
+    }
+}
+
+/// Goes back to the last place from which there is another way, and undoes what has been done
+/// since. Returns where to go on, or `None` if there is none.
+#[allow(clippy::too_many_arguments)] // locals of `run`, its one caller, and to stay in registers
+#[inline(always)]
+fn go_back<const MODE: u8>(
+    ops: &[Op],
+    str: &[u8],
+    mem: &mut [[usize; 2]],
+    counts: &mut [u32; MOST_REPEATS],
+    calls: &mut Calls,
+    back: &mut [Back],
+    n_back: &mut usize,
+    height: &mut u32,
+    others: &mut u64,
+    least: &mut u64,
+) -> Option<(usize, usize)> {
+    loop {
+        let k = n_back.checked_sub(1)?;
+        let e = back.get_mut(k)?;
+        *n_back = k;
+        // the one there is most of
+        if e.kind == ALT {
+            *height = e.height;
+            *others += 1;
+            if MODE == Mode::KNOWN {
+                *least += 1;
+            }
+            return Some((e.a, e.b));
+        }
+        match e.kind & ((1 << KIND_BITS) - 1) {
+            // `run` sees to it
+            FAILED => return None,
+            RUN | RUN_CHARS => {
+                let (addr, follow, each) = match ops.get(e.a)? {
+                    Op::PushLoop { addr, follow } | Op::PushOrJumpLoop { addr, follow, .. } => {
+                        (*addr, follow, 1)
+                    }
+                    Op::AnyCharStar { follow } | Op::AnyCharMlStar { follow } => (1, follow, 1),
+                    Op::RepeatOne { addr, follow, .. } => (*addr, follow, 2),
+                    _ => return None,
+                };
+                let (lo, hi) = (e.b, e.c);
+                let (place, passed) = if e.kind == RUN {
+                    let place = last_place(follow, str, lo, hi, str.len());
+                    (place, place.map_or(hi - lo + 1, |p| hi - p))
+                } else {
+                    last_char(follow, str, lo, hi, str.len())
+                };
+                *others += passed as u64 * u64::from(follow.fails);
+                if MODE == Mode::KNOWN {
+                    *least += passed as u64 * u64::from(follow.fails);
+                }
+                let Some(p) = place else {
+                    // what the last failure leaves
+                    if follow.mem_end != 0 {
+                        mem[follow.mem_end as usize][1] = lo;
+                    }
+                    continue;
+                };
+                *others += 1;
+                *height = e.height;
+                if p > lo {
+                    // no more than there are bytes
+                    *height += (p - lo) as u32 * each;
+                    e.c = if e.kind == RUN {
+                        p - 1
+                    } else {
+                        char_before(str, p)
+                    };
+                    *n_back = k + 1;
+                }
+                return Some((e.a.wrapping_add_signed(addr as isize), p));
+            }
+            _ => undo(e, mem, counts, calls),
+        }
+    }
+}
+
+/// The step of an operation that takes one character.
+#[inline]
+fn step_one(body: &Op, enc: Encoding, str: &[u8], s: usize) -> Option<usize> {
+    if s >= str.len() {
+        return None;
+    }
+    let c = byte(str, s);
+    if c < 0x80 {
+        if let Op::Str1 { c: d, .. } = body {
+            return (c == *d).then_some(s + 1);
+        }
+        let (set, invert) = ascii_of(body)?;
+        return ((set[usize::from(c >> 5)] ^ invert) & 1 << (c & 0x1f) != 0).then_some(s + 1);
+    }
+    match body {
+        Op::Str1 { c: d, .. } => (c == *d).then_some(s + 1),
+        _ => step_other(body, enc, str, s, str.len()),
+    }
+}
+
+/// Up to where `body` can be repeated from `s` on, and how often.
+#[inline(always)]
+fn body_run(body: Option<&Op>, enc: Encoding, str: &[u8], s: usize) -> (usize, usize) {
+    match body {
+        Some(Op::Str1 { c, .. }) => {
+            let e = skip_byte(*c, str, s, str.len());
+            (e, e - s)
+        }
+        Some(body) => match ascii_of(body) {
+            Some(ascii) => run_of(body, ascii, enc, str, s),
+            None => (s, 0),
+        },
+        None => (s, 0),
+    }
+}
+
+/// The same, for an operation that takes the ASCII characters `ascii`, as of `ascii_of`.
+#[inline(always)]
+fn run_of(body: &Op, ascii: (&Ascii, u32), enc: Encoding, str: &[u8], s: usize) -> (usize, usize) {
+    let e = skip_ascii(ascii.0, ascii.1, str, s, str.len());
+    if e < str.len() && byte(str, e) >= 0x80 {
+        run_on(body, ascii, enc, str, e, e - s)
+    } else {
+        (e, e - s)
+    }
+}
+
+/// `run_of` from the first character that is not ASCII, after `n` that are.
+#[inline(never)]
+fn run_on(
+    body: &Op,
+    (set, invert): (&Ascii, u32),
+    enc: Encoding,
+    str: &[u8],
+    mut s: usize,
+    mut n: usize,
+) -> (usize, usize) {
+    let end = str.len();
+    loop {
+        let (e, more) = chars(body, enc, str, s, end);
+        (s, n) = (e, n + more);
+        if s >= end || byte(str, s) < 0x80 {
+            return (s, n);
+        }
+        // not well-formed, or not one that it takes
+        let next = match body {
+            Op::AnyCharStar { .. } | Op::AnyCharMlStar { .. } => {
+                Some(s + enc.mbc_enc_len(str, s)).filter(|&e| e <= end)
+            }
+            _ => step_other(body, enc, str, s, end),
+        };
+        let Some(next) = next else {
+            return (s, n);
+        };
+        let e = skip_ascii(set, invert, str, next, end);
+        n += 1 + e.saturating_sub(next);
+        s = e.max(next);
+        if s >= end || byte(str, s) < 0x80 {
+            return (s, n);
+        }
+    }
+}
+
+/// `body_run`, but `most` times at the most.
+#[inline(always)]
+fn up_to(body: Option<&Op>, most: usize, enc: Encoding, str: &[u8], s: usize) -> (usize, usize) {
+    let Some(body) = body else {
+        return (s, 0);
+    };
+    let end = s + most.min(str.len() - s.min(str.len()));
+    let mut e = match body {
+        Op::Str1 { c, .. } => skip_byte(*c, str, s, end),
+        _ => match ascii_of(body) {
+            Some((set, invert)) => skip_ascii(set, invert, str, s, end),
+            None => s,
+        },
+    };
+    let mut n = e - s;
+    if e < end && byte(str, e) >= 0x80 {
+        while n < most {
+            let Some(next) = step_one(body, enc, str, e) else {
+                break;
+            };
+            (e, n) = (next, n + 1);
+        }
+    }
+    (e, n)
+}
+
+/// The groups of a match, to the region.
+pub(super) fn put_groups(region: &mut Region, mem: &[[usize; 2]]) {
+    let to = region.beg[1..].iter_mut().zip(&mut region.end[1..]);
+    for ((beg, end), at) in to.zip(&mem[1..]) {
+        if at[1] != INVALID {
+            (*beg, *end) = (at[0] as isize, at[1] as isize);
+        }
+    }
+}

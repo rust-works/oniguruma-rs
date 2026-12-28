@@ -17,6 +17,7 @@ mod token;
 
 use alloc::vec::Vec;
 
+use crate::bytes::Groups;
 use crate::enc::Encoding;
 use crate::error::OnigErrorInfo;
 use crate::syntax::*;
@@ -165,7 +166,8 @@ impl<'p> ParseEnv<'p> {
             flags: 0,
             // Room for a small pattern, so that the nodes are not moved as they are added.
             tree: Tree {
-                nodes: Vec::with_capacity(8),
+                // what glibc keeps at hand for the next time, also doubled: up to 1032 bytes
+                nodes: Vec::with_capacity(if pattern.len() > 8 { 14 } else { 7 }),
             },
         }
     }
@@ -258,7 +260,7 @@ impl Parser<'_, '_> {
     }
 
     /// The groups called `s[name..name_end]`; never empty.
-    fn name_to_group_numbers(&mut self, name: usize, name_end: usize) -> Result<Vec<i32>, i32> {
+    fn name_to_group_numbers(&mut self, name: usize, name_end: usize) -> Result<Groups, i32> {
         let key = self.s.get(name..name_end).unwrap_or_default();
         match self.reg.names.name_find(key) {
             Some(e) if !e.back_refs.is_empty() => Ok(e.back_refs.clone()),

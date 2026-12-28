@@ -207,10 +207,13 @@ impl Tree {
     }
 
     pub fn onig_node_new_str(&mut self, s: &[u8]) -> NodeId {
-        self.add(NodeKind::String(StrNode {
-            s: s.into(),
+        let node = self.add(NodeKind::String(StrNode {
+            s: Bytes::default(),
             flag: 0,
-        }))
+        }));
+        // In its place: where it is copied from, it would still be being written.
+        self[node].str_mut().s.extend_from_slice(s);
+        node
     }
 
     pub(super) fn node_new_str_with_options(
@@ -366,7 +369,7 @@ impl ParseEnv<'_> {
             }
         }
         let node = self.tree.add(NodeKind::BackRef(BackRefNode {
-            backs: backrefs.to_vec(),
+            backs: backrefs.into(),
             nest_level: if exist_level { nest_level } else { 0 },
         }));
         self.tree[node].status = status;

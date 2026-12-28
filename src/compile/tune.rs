@@ -1254,7 +1254,7 @@ impl Compiler<'_, '_> {
                 }
             }
             NodeKind::BackRef(br) => {
-                for &p in &br.backs {
+                for &p in br.backs.iter() {
                     if p > self.env.num_mem {
                         return Err(ONIGERR_INVALID_BACKREF);
                     }

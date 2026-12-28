@@ -22,7 +22,7 @@ use crate::types::*;
 const FINISH: usize = usize::MAX;
 
 /// `DEFAULT_SUBEXP_CALL_MAX_NEST_LEVEL`.
-const MAX_NEST_LEVEL: u32 = DEFAULT_SUBEXP_CALL_MAX_NEST_LEVEL as u32;
+pub(super) const MAX_NEST_LEVEL: u32 = DEFAULT_SUBEXP_CALL_MAX_NEST_LEVEL as u32;
 
 /// `MatchArg`: what the attempts of one search share.
 pub(super) struct MatchArg<'a> {
@@ -68,15 +68,15 @@ pub(super) fn ptr_num(reg: &Regex) -> usize {
 
 /// The byte at `p`; zero past the end, which only a truncated character reaches.
 #[inline(always)]
-fn byte(s: &[u8], p: usize) -> u8 {
+pub(super) fn byte(s: &[u8], p: usize) -> u8 {
     match s.get(p) {
         Some(&c) => c,
         None => 0,
     }
 }
 
-#[inline]
-fn string_cmp_ic(
+#[inline(never)]
+pub(super) fn string_cmp_ic(
     enc: Encoding,
     flag: OnigCaseFoldType,
     s: &[u8],
@@ -90,6 +90,22 @@ fn string_cmp_ic(
     let end1 = s1.saturating_add_signed(mblen);
     let end2 = s2.saturating_add_signed(mblen);
     while s1 < end1 {
+        let (a, b) = (byte(s, s1), byte(s, s2));
+        if (a | b).is_ascii() {
+            // what the below comes to for these
+            if !a.eq_ignore_ascii_case(&b) {
+                return false;
+            }
+            s1 += 1;
+            s2 += 1;
+            if s2 >= end2 {
+                if s1 < end1 {
+                    return false;
+                }
+                break;
+            }
+            continue;
+        }
         let len1 = enc.mbc_case_fold(flag, s, &mut s1, end1, &mut buf1);
         let len2 = enc.mbc_case_fold(flag, s, &mut s2, end2, &mut buf2);
         if len1 != len2 || buf1[..len1] != buf2[..len2] {
@@ -108,7 +124,7 @@ fn string_cmp_ic(
 
 /// `n` bytes at `a` and at `b` are the same.
 #[inline]
-fn same_bytes(s: &[u8], a: usize, b: usize, n: isize) -> bool {
+pub(super) fn same_bytes(s: &[u8], a: usize, b: usize, n: isize) -> bool {
     let n = n.max(0) as usize;
     match (s.get(a..a.wrapping_add(n)), s.get(b..b.wrapping_add(n))) {
         (Some(x), Some(y)) => x == y,
@@ -708,7 +724,10 @@ fn run<const UTF8: bool>(
     macro_rules! can_start {
         ($first:expr) => {
             if s < right_range {
-                bitset_at(&$first.set, u32::from(byte(str, s)))
+                // `right_range` can be past the end, where C reads the byte after it, and where
+                // what takes nothing can match all the same
+                str.get(s)
+                    .is_none_or(|&c| bitset_at(&$first.set, u32::from(c)))
             } else {
                 $first.at_end
             }
@@ -1433,7 +1452,8 @@ fn run<const UTF8: bool>(
                 }
 
                 Op::PushTable { addr, table } => {
-                    if full!() {
+                    // `right_range` can be past the end: `can_start`
+                    if full!() || s >= end && s < right_range {
                         push_alt!(rel(pc, *addr).addr(), s);
                         pc = pc.wrapping_add(1);
                         continue 'vm;
@@ -2091,7 +2111,13 @@ fn put_groups(msa: &mut MatchArg<'_>) {
 /// most of them do about ASCII. Apart, because all that is in `run` competes for the registers
 /// of its loop.
 #[inline(never)]
-fn step(op: &Op, enc: Encoding, str: &[u8], mut s: usize, right_range: usize) -> Option<usize> {
+pub(super) fn step(
+    op: &Op,
+    enc: Encoding,
+    str: &[u8],
+    mut s: usize,
+    right_range: usize,
+) -> Option<usize> {
     let end = str.len();
     match op {
         Op::CClassMbNot { mb } => {
@@ -2227,13 +2253,19 @@ fn step(op: &Op, enc: Encoding, str: &[u8], mut s: usize, right_range: usize) ->
         }
 
         Op::TextSegmentBoundary { kind, not } => {
-            let sprev = onigenc_get_prev_char_head(enc, str, 0, s);
+            let prev = || onigenc_get_prev_char_head(enc, str, 0, s);
             let is_break = match kind {
+                // what the below comes to between two of these
+                TextSegmentBoundaryType::ExtendedGraphemeCluster
+                    if ascii_pair(str, s).is_some() =>
+                {
+                    ascii_pair(str, s) != Some((b'\r', b'\n'))
+                }
                 TextSegmentBoundaryType::ExtendedGraphemeCluster => {
-                    onigenc_egcb_is_break_position(enc, str, s, sprev, 0, end)
+                    onigenc_egcb_is_break_position(enc, str, s, prev(), 0, end)
                 }
                 TextSegmentBoundaryType::Word => {
-                    onigenc_wb_is_break_position(enc, str, s, sprev, 0, end)
+                    onigenc_wb_is_break_position(enc, str, s, prev(), 0, end)
                 }
             };
             if is_break == *not {
@@ -2245,10 +2277,7 @@ fn step(op: &Op, enc: Encoding, str: &[u8], mut s: usize, right_range: usize) ->
         Op::Move { n } => {
             let n = *n;
             if n < 0 {
-                match onigenc_step_back(enc, str, 0, s, -n) {
-                    Some(p) => s = p,
-                    None => return None,
-                }
+                s = onigenc_step_back(enc, str, 0, s, -n)?;
             } else {
                 let mut left = n;
                 while left > 0 {
@@ -2269,12 +2298,18 @@ fn step(op: &Op, enc: Encoding, str: &[u8], mut s: usize, right_range: usize) ->
 // The operations that take one character: where they leave off, or `None` for failure.
 
 #[inline(always)]
-fn step_byte(str: &[u8], s: usize, right_range: usize, c: u8) -> Option<usize> {
+pub(super) fn step_byte(str: &[u8], s: usize, right_range: usize, c: u8) -> Option<usize> {
     (s < right_range && byte(str, s) == c).then(|| s + 1)
 }
 
 #[inline(always)]
-fn step_mb(enc: Encoding, str: &[u8], s: usize, right_range: usize, mb: &Ranges) -> Option<usize> {
+pub(super) fn step_mb(
+    enc: Encoding,
+    str: &[u8],
+    s: usize,
+    right_range: usize,
+    mb: &Ranges,
+) -> Option<usize> {
     if s >= right_range || !enc.is_mbc_head(str, s) {
         return None;
     }
@@ -2283,7 +2318,7 @@ fn step_mb(enc: Encoding, str: &[u8], s: usize, right_range: usize, mb: &Ranges)
 }
 
 #[inline(always)]
-fn step_cclass(
+pub(super) fn step_cclass(
     enc: Encoding,
     str: &[u8],
     s: usize,
@@ -2299,7 +2334,7 @@ fn step_cclass(
 }
 
 #[inline(always)]
-fn step_cclass_not(
+pub(super) fn step_cclass_not(
     enc: Encoding,
     str: &[u8],
     s: usize,
@@ -2320,7 +2355,7 @@ fn step_cclass_not(
 }
 
 #[inline(always)]
-fn step_mix(
+pub(super) fn step_mix(
     enc: Encoding,
     str: &[u8],
     s: usize,
@@ -2358,7 +2393,7 @@ fn step_mix(
 }
 
 #[inline(always)]
-fn step_word(enc: Encoding, str: &[u8], s: usize, right_range: usize) -> Option<usize> {
+pub(super) fn step_word(enc: Encoding, str: &[u8], s: usize, right_range: usize) -> Option<usize> {
     #[inline(never)]
     fn other(enc: Encoding, str: &[u8], s: usize) -> Option<usize> {
         enc.is_mbc_word(str, s, str.len())
@@ -2378,13 +2413,24 @@ fn step_word(enc: Encoding, str: &[u8], s: usize, right_range: usize) -> Option<
 
 /// The step of `body`, one of the operations that `ascii_of` knows, over what is not ASCII.
 #[inline(never)]
-fn step_other(body: &Op, enc: Encoding, str: &[u8], s: usize, right_range: usize) -> Option<usize> {
+pub(super) fn step_other(
+    body: &Op,
+    enc: Encoding,
+    str: &[u8],
+    s: usize,
+    right_range: usize,
+) -> Option<usize> {
     match body {
         Op::CClass { bs, .. } => step_cclass(enc, str, s, right_range, bs),
         Op::CClassMix { bs, mb, .. } => step_mix(enc, str, s, right_range, bs, mb),
         Op::CClassNot { bs, .. } => step_cclass_not(enc, str, s, right_range, bs),
         Op::CClassMb { mb } => step_mb(enc, str, s, right_range, mb),
         Op::Word { .. } => step_word(enc, str, s, right_range),
+        Op::AnyChar | Op::AnyCharMl => {
+            let newline = matches!(body, Op::AnyChar) && byte(str, s) == b'\n';
+            let e = s + enc.mbc_enc_len(str, s);
+            (s < right_range && !newline && e <= right_range).then_some(e)
+        }
         _ => step(body, enc, str, s, right_range),
     }
 }
@@ -2393,7 +2439,13 @@ fn step_other(body: &Op, enc: Encoding, str: &[u8], s: usize, right_range: usize
 /// on, and how many those are: ASCII and well-formed ones of more bytes only, whose starts
 /// `char_before` finds again.
 #[inline(never)]
-fn chars(body: &Op, enc: Encoding, str: &[u8], s: usize, right_range: usize) -> (usize, usize) {
+pub(super) fn chars(
+    body: &Op,
+    enc: Encoding,
+    str: &[u8],
+    s: usize,
+    right_range: usize,
+) -> (usize, usize) {
     #[inline(always)]
     fn scan(
         str: &[u8],
@@ -2443,16 +2495,11 @@ fn chars(body: &Op, enc: Encoding, str: &[u8], s: usize, right_range: usize) -> 
     if enc != Encoding::Utf8 {
         return (s, 0);
     }
-    let ascii = match body {
-        Op::AnyCharStar { .. } => (&ASCII_NOT_NEWLINE, 0),
-        Op::AnyCharMlStar { .. } => (&ASCII_ALL, 0),
-        _ => match ascii_of(body) {
-            Some(ascii) => ascii,
-            None => return (s, 0),
-        },
+    let Some(ascii) = ascii_of(body) else {
+        return (s, 0);
     };
     match body {
-        Op::AnyCharStar { .. } | Op::AnyCharMlStar { .. } => {
+        Op::AnyCharStar { .. } | Op::AnyCharMlStar { .. } | Op::AnyChar | Op::AnyCharMl => {
             scan(str, s, right_range, ascii, |_, _| true)
         }
         Op::CClassMix { mb, .. } | Op::CClassMb { mb } => {
@@ -2474,7 +2521,7 @@ fn chars(body: &Op, enc: Encoding, str: &[u8], s: usize, right_range: usize) -> 
 
 /// The start of the character that ends at `p`, one that `chars` has passed.
 #[inline]
-fn char_before(str: &[u8], p: usize) -> usize {
+pub(super) fn char_before(str: &[u8], p: usize) -> usize {
     let mut p = p - 1;
     while p > 0 && byte(str, p) & 0xc0 == 0x80 {
         p -= 1;
@@ -2484,7 +2531,7 @@ fn char_before(str: &[u8], p: usize) -> usize {
 
 /// `last_place` for characters, and how many there are after it.
 #[inline(never)]
-fn last_char(
+pub(super) fn last_char(
     follow: &Follow,
     str: &[u8],
     lo: usize,
@@ -2506,17 +2553,17 @@ fn last_char(
 }
 
 /// The words of a `BitSet` that have the ASCII characters.
-type Ascii = [u32; 4];
+pub(super) type Ascii = [u32; 4];
 
 /// The ASCII characters of `Op::Word`.
 const ASCII_WORD: Ascii = [0, 0x03ff_0000, 0x87ff_fffe, 0x07ff_fffe];
-const ASCII_ALL: Ascii = [!0; 4];
-const ASCII_NOT_NEWLINE: Ascii = [!(1 << 0x0a), !0, !0, !0];
+pub(super) const ASCII_ALL: Ascii = [!0; 4];
+pub(super) const ASCII_NOT_NEWLINE: Ascii = [!(1 << 0x0a), !0, !0, !0];
 
 /// The ASCII characters that `body` takes, an operation for one character of a class: those of
 /// the first with the bits of the second flipped.
 #[inline(always)]
-fn ascii_of(body: &Op) -> Option<(&Ascii, u32)> {
+pub(super) fn ascii_of(body: &Op) -> Option<(&Ascii, u32)> {
     let (bs, invert) = match body {
         Op::CClass { bs, .. } | Op::CClassMix { bs, .. } => (bs, 0),
         Op::CClassNot { bs, .. } => (bs, !0),
@@ -2524,7 +2571,10 @@ fn ascii_of(body: &Op) -> Option<(&Ascii, u32)> {
         Op::NoWord | Op::NoWordAscii => return Some((&ASCII_WORD, !0)),
         Op::CClassMixNot { bs, .. } => (bs, !0),
         Op::CClassMb { .. } => return Some((&ASCII_ALL, !0)),
-        Op::CClassMbNot { .. } => return Some((&ASCII_ALL, 0)),
+        Op::CClassMbNot { .. } | Op::AnyCharMl | Op::AnyCharMlStar { .. } => {
+            return Some((&ASCII_ALL, 0))
+        }
+        Op::AnyChar | Op::AnyCharStar { .. } => return Some((&ASCII_NOT_NEWLINE, 0)),
         _ => return None,
     };
     Some((bs.first_chunk()?, invert))
@@ -2536,7 +2586,13 @@ const NEAR: usize = 16;
 /// The first place from `s` on that has no ASCII character of `set`, as `ascii_of` gives it, or
 /// `right_range`.
 #[inline(always)]
-fn skip_ascii(set: &Ascii, invert: u32, str: &[u8], mut s: usize, right_range: usize) -> usize {
+pub(super) fn skip_ascii(
+    set: &Ascii,
+    invert: u32,
+    str: &[u8],
+    mut s: usize,
+    right_range: usize,
+) -> usize {
     #[cold]
     #[inline(never)]
     fn far(set: &Ascii, invert: u32, str: &[u8], s: usize, right_range: usize) -> usize {
@@ -2566,7 +2622,7 @@ fn skip_ascii(set: &Ascii, invert: u32, str: &[u8], mut s: usize, right_range: u
 
 /// The first place from `s` on that has not the byte `c`, or `right_range`.
 #[inline(always)]
-fn skip_byte(c: u8, str: &[u8], mut s: usize, right_range: usize) -> usize {
+pub(super) fn skip_byte(c: u8, str: &[u8], mut s: usize, right_range: usize) -> usize {
     #[cold]
     #[inline(never)]
     fn far(c: u8, str: &[u8], s: usize, right_range: usize) -> usize {
@@ -2623,7 +2679,7 @@ fn end_of_run(
 
 /// The last place from `lo` to `hi` where what follows the loop can succeed.
 #[inline]
-fn last_place(
+pub(super) fn last_place(
     follow: &Follow,
     str: &[u8],
     lo: usize,
@@ -2632,7 +2688,9 @@ fn last_place(
 ) -> Option<usize> {
     (lo..=hi).rev().find(|&p| {
         if p < right_range {
-            bitset_at(&follow.set, u32::from(byte(str, p)))
+            // past the end anything can be
+            str.get(p)
+                .is_none_or(|&c| bitset_at(&follow.set, u32::from(c)))
         } else {
             follow.at_end
         }
@@ -2651,13 +2709,13 @@ fn go(pc: *const Op, next: Next) -> *const Op {
 
 /// The bytes on both sides of `s`, if both are ASCII characters.
 #[inline(always)]
-fn ascii_pair(str: &[u8], s: usize) -> Option<(u8, u8)> {
+pub(super) fn ascii_pair(str: &[u8], s: usize) -> Option<(u8, u8)> {
     let (a, b) = (*str.get(s.wrapping_sub(1))?, *str.get(s)?);
     ((a | b) < 0x80).then_some((a, b))
 }
 
 #[inline(always)]
-fn ascii_word(c: u8) -> bool {
+pub(super) fn ascii_word(c: u8) -> bool {
     c < 0x80 && ASCII_WORD[usize::from(c >> 5)] & 1 << (c & 0x1f) != 0
 }
 

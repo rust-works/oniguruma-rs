@@ -1,0 +1,1227 @@
+//! What `exec::one_pass` has to know of a program: `Program::one_pass`.
+
+use core::sync::atomic::{
+    AtomicU32,
+    Ordering::{Acquire, Relaxed, Release},
+};
+
+use super::fuse::{first_bytes, takes_one, target};
+use super::{CheckPositionType, Literal, Next, Op, Program, NOT_FIRST_MATCH};
+use crate::enc::unicode::words_below_256;
+use crate::enc::Encoding;
+use crate::parse::{SAVE_KEEP, UPDATE_VAR_KEEP_FROM_STACK_LAST};
+use crate::types::*;
+
+/// How `exec::one_pass` can make an attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnePass {
+    /// How many entries C's stack can have more, for a while, than what stays on it.
+    pub(crate) room: u8,
+    /// One of `Mode`.
+    pub(crate) mode: u8,
+    /// For `ONIG_OPTION_FIND_LONGEST`, how long a match can be, if that is known, or 0:
+    /// `Program::most_bytes`.
+    pub(crate) most: u8,
+}
+
+/// What `exec::one_pass` has to know of what it has passed.
+#[derive(Debug, Clone, Copy)]
+pub struct Mode;
+
+impl Mode {
+    /// Nothing: a failure is the end.
+    pub(crate) const NONE: u8 = 0;
+    /// The other way of a choice, and places and counts to come back to, but nothing from before
+    /// the last character. Or there are operations that are left out of `NONE`.
+    pub(crate) const SOME: u8 = 1;
+    /// All that can be come back to.
+    pub(crate) const ALL: u8 = 2;
+    /// The same, with what has failed: `Program::known_from`. No program has this one; an attempt
+    /// gets to it.
+    pub(crate) const KNOWN: u8 = 3;
+}
+
+/// What `Program::only_one_pass` says, if it has been asked: it is only worth it for a program that
+/// has much to do. That is a hint: any thread finds the same, whether it sees what another found or
+/// not.
+#[derive(Debug, Default)]
+pub(crate) struct Found {
+    how: AtomicU32,
+    /// The sets of `First`, if `how` has `FIRST`: written before that.
+    first: [AtomicSet; 2],
+}
+
+type AtomicSet = [AtomicU32; BITSET_REAL_SIZE];
+
+/// What an attempt has to start with: one of the first set, and if that is an ASCII character, then
+/// one of the second. Otherwise it fails before it has taken any more, after no more than
+/// `MOST_BEFORE` backtracks and with no more entries than that.
+#[derive(Clone, Copy)]
+pub(crate) struct First<'a> {
+    sets: &'a [AtomicSet; 2],
+    /// Whether it can go on at the end, before and after the first character.
+    at_end: [bool; 2],
+}
+
+/// For the first character and the second.
+pub(crate) const MOST_BEFORE: u32 = 2 * MOST_LOOKED_AT;
+
+impl First<'_> {
+    #[inline(always)]
+    pub(crate) fn set(&self, i: usize) -> BitSet {
+        self.sets[i].each_ref().map(|w| w.load(Relaxed))
+    }
+
+    #[inline(always)]
+    fn has(&self, i: usize, c: Option<&u8>) -> bool {
+        match c {
+            Some(&c) => self.sets[i][usize::from(c / 32)].load(Relaxed) >> (c % 32) & 1 != 0,
+            None => self.at_end[i],
+        }
+    }
+
+    /// Whether an attempt at the start of `str` can come to anything.
+    #[inline(always)]
+    pub(crate) fn is_at(&self, str: &[u8]) -> bool {
+        let c = str.first();
+        self.has(0, c) && (c.is_none_or(|&c| c >= 0x80) || self.has(1, str.get(1)))
+    }
+}
+
+impl Found {
+    const NEW: u32 = 0;
+    const USED: u32 = 1;
+    const NO: u32 = 2;
+    const YES: u32 = 4;
+    const MODE: u32 = 8;
+    /// There is a `First`, and its `at_end`.
+    const FIRST: u32 = 32;
+    const AT_END: [u32; 2] = [64, 128];
+    const ROOM: u32 = 1 << 8;
+    const MOST: u32 = 1 << 16;
+}
+
+impl Clone for Found {
+    fn clone(&self) -> Self {
+        // it finds the same again
+        Found::default()
+    }
+}
+
+/// A first search in no more text than this does without.
+const SHORT: usize = 256;
+
+/// The number of operations that are looked at to decide about one: C makes no more backtracks
+/// than that for a way that fails at its first character.
+pub(crate) const MOST_LOOKED_AT: u32 = 40;
+
+/// For `Program::most_bytes`.
+pub(crate) const MOST_TRIED: u64 = 1000;
+pub(crate) const MOST_TRIED_OPS: usize = 40;
+
+/// How deep `Repeat`s can be: `exec::one_pass` counts for as many ids.
+pub(crate) const MOST_REPEATS: usize = 4;
+
+/// What a way through the program can start with.
+#[derive(Clone, Copy)]
+struct Start<'a> {
+    /// The bytes that it needs one of, and maybe others.
+    set: BitSet,
+    /// Whether it can go on at the end.
+    at_end: bool,
+    /// The operation, if it is one that takes a character, in UTF-8.
+    op: Option<&'a Op>,
+    /// Whether the way there pushes a group that the stack would restore.
+    has_group: bool,
+    /// Where the operation is that takes this, if one does.
+    at: Option<usize>,
+}
+
+/// What all ways from a place can start with.
+#[derive(Clone, Copy, Default)]
+struct Starts {
+    set: BitSet,
+    at_end: bool,
+    has_group: bool,
+    is_known: bool,
+    /// `Look::room` for them.
+    room: u32,
+}
+
+impl Starts {
+    fn add(&mut self, x: &Start<'_>) {
+        for (all, w) in self.set.iter_mut().zip(x.set) {
+            *all |= w;
+        }
+        self.at_end |= x.at_end;
+        self.has_group |= x.has_group;
+    }
+
+    fn is_any(&self) -> bool {
+        self.set == [!0; BITSET_REAL_SIZE]
+    }
+}
+
+struct Look {
+    left: u32,
+    /// The pushes on the way, and the most there were.
+    depth: u32,
+    room: u32,
+    has_group: bool,
+    /// Whether the next byte alone does not decide.
+    has_ways: bool,
+    /// Whether that is so for a loop.
+    is_loop_by_character: bool,
+    /// Where the choice looked at last is, and all it can start with: the exit of the one before
+    /// it in an alternation.
+    last: Option<(usize, Starts)>,
+}
+
+/// For `cannot_fail`: how many operations it may look at, and a place that it need not, because
+/// that is what is to be shown.
+struct Left {
+    ops: u32,
+    known: Option<usize>,
+}
+
+impl Left {
+    fn new(known: Option<usize>) -> Left {
+        Left {
+            ops: MOST_LOOKED_AT,
+            known,
+        }
+    }
+}
+
+impl Look {
+    fn new() -> Look {
+        Look {
+            left: MOST_LOOKED_AT,
+            depth: 0,
+            room: 0,
+            has_group: false,
+            has_ways: false,
+            is_loop_by_character: false,
+            last: None,
+        }
+    }
+
+    fn push(&mut self, n: u32) {
+        self.depth += n;
+        self.room = self.room.max(self.depth);
+    }
+}
+
+impl Program {
+    /// How `exec::one_pass` can make the attempts of a search in `len` bytes, if it can.
+    #[inline(always)]
+    pub(crate) fn one_pass(&self, len: usize) -> Option<OnePass> {
+        let mut found = self.one_pass.how.load(Acquire);
+        if found < Found::NO {
+            found = self.look_for_one_pass(found, len);
+        }
+        (found & Found::YES != 0).then_some(OnePass {
+            room: (found / Found::ROOM) as u8,
+            mode: (found / Found::MODE % 4) as u8,
+            most: (found / Found::MOST) as u8,
+        })
+    }
+
+    /// The mode, for the tools.
+    #[doc(hidden)]
+    pub fn how(&self) -> &'static str {
+        match self.only_one_pass().or_else(|| self.only_light()) {
+            None => "none",
+            Some(one) => ["NONE", "SOME", "ALL"][usize::from(one.mode)],
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn look_for_one_pass(&self, found: u32, len: usize) -> u32 {
+        let found = if self.literal != Literal::No {
+            Found::NO
+        } else if found == Found::NEW && len <= SHORT {
+            Found::USED
+        } else {
+            let how = match self.only_one_pass().or_else(|| self.only_light()) {
+                None => Found::NO,
+                Some(one) => {
+                    let mode = u32::from(one.mode) * Found::MODE;
+                    Found::YES
+                        | mode
+                        | (u32::from(one.room) * Found::ROOM)
+                        | (u32::from(one.most) * Found::MOST)
+                }
+            };
+            how | self.look_for_first()
+        };
+        self.one_pass.how.store(found, Release);
+        found
+    }
+
+    /// Finds what `first_of_attempts` has, and what is to be noted for it.
+    fn look_for_first(&self) -> u32 {
+        const ANY: BitSet = [!0; BITSET_REAL_SIZE];
+
+        let [mut first, mut second] = [Starts::default(); 2];
+        let mut look = Look::new();
+        first.is_known = self.starts(0, &mut Look::new(), &mut |x| {
+            first.add(&x);
+            if !(second.is_any() && second.at_end)
+                && !self.after_one(&x, &mut look, &mut |y| second.add(&y))
+            {
+                (second.set, second.at_end) = (ANY, true);
+            }
+            true
+        });
+        if !first.is_known || first.is_any() && second.is_any() && second.at_end {
+            return 0;
+        }
+        let mut found = Found::FIRST;
+        for (i, x) in [first, second].iter().enumerate() {
+            for (to, w) in self.one_pass.first[i].iter().zip(x.set) {
+                to.store(w, Relaxed);
+            }
+            if x.at_end {
+                found |= Found::AT_END[i];
+            }
+        }
+        found
+    }
+
+    /// Calls `f` with each start of the ways on from `x`, after an ASCII character there. False if
+    /// not all of them are known.
+    fn after_one(&self, x: &Start<'_>, look: &mut Look, f: &mut dyn FnMut(Start<'_>)) -> bool {
+        let len = self.ops.len();
+        let (Some(at), Some(op)) = (x.at, x.at.and_then(|at| self.ops.get(at))) else {
+            return false;
+        };
+        let bytes = match op {
+            Op::Str2 { d, .. } => Some(*d),
+            Op::Str { s, .. } => match s.get(1) {
+                Some(&d) => Some(d),
+                None => return false,
+            },
+            _ => None,
+        };
+        if let Some(d) = bytes {
+            f(Start {
+                set: only(d),
+                at_end: false,
+                op: None,
+                has_group: false,
+                at: None,
+            });
+            return true;
+        }
+        let mut to = match op {
+            Op::Str1 { next, .. }
+            | Op::CClass { next, .. }
+            | Op::CClassNot { next, .. }
+            | Op::CClassMix { next, .. }
+            | Op::Word { next } => match next.target(at, len) {
+                Some(to) => to,
+                None => return false,
+            },
+            Op::AnyCharStar { .. } | Op::AnyCharMlStar { .. } => at,
+            _ => at + 1,
+        };
+        // the end of a loop that gives nothing back
+        if let Some(Op::Pop) = self.ops.get(to) {
+            to += 1;
+        }
+        self.starts(to, look, &mut |y| {
+            f(y);
+            true
+        })
+    }
+
+    /// What the attempts have to start with, if that is known and `one_pass` has been asked.
+    #[inline(always)]
+    pub(crate) fn first_of_attempts(&self) -> Option<First<'_>> {
+        let found = self.one_pass.how.load(Acquire);
+        (found & Found::FIRST != 0).then(|| First {
+            sets: &self.one_pass.first,
+            at_end: Found::AT_END.map(|bit| found & bit != 0),
+        })
+    }
+
+    /// Whether at each choice it can be told which way can match, if any does. What C comes back
+    /// to after a failure then fails as well, and an attempt can end at the first one, or after
+    /// what it was about to try next.
+    ///
+    /// For a choice between two ways that is so
+    /// * if no character can start both, or
+    /// * if the first way cannot fail any more after its first operation, up to the end of the
+    ///   pattern or of an atomic group, after which it is not come back to.
+    pub fn only_one_pass(&self) -> Option<OnePass> {
+        const OTHER_OPTIONS: OnigOptionType = NOT_FIRST_MATCH
+            | ONIG_OPTION_NOTBOL
+            | ONIG_OPTION_NOTEOL
+            | ONIG_OPTION_NOT_BEGIN_STRING
+            | ONIG_OPTION_NOT_END_STRING
+            | ONIG_OPTION_NOT_BEGIN_POSITION;
+
+        if self.options & OTHER_OPTIONS != 0
+            || !self.callouts.is_empty()
+            || self.repeat_range.len() > MOST_REPEATS
+        {
+            return None;
+        }
+        let mut room = 0;
+        let mut has_ways = false;
+        // A table can lead into a loop past its push. The first character may then fail, unless
+        // the next byte has decided already.
+        let mut has_table = false;
+        let mut has_loop_by_character = false;
+        let mut last = None;
+        for i in (0..self.ops.len()).rev() {
+            let mut look = Look {
+                last,
+                ..Look::new()
+            };
+            if !self.is_decided(i, &mut look) {
+                return None;
+            }
+            has_table |= matches!(self.ops[i], Op::PushTable { .. });
+            has_loop_by_character |= look.is_loop_by_character;
+            last = look.last;
+            room = room.max(look.room);
+            has_ways |= look.has_ways
+                || matches!(
+                    self.ops[i],
+                    Op::Push { .. }
+                        | Op::Repeat { .. }
+                        | Op::RepeatInc { .. }
+                        | Op::Mark { .. }
+                        | Op::CutToMark { .. }
+                        | Op::PopToMark { .. }
+                        | Op::CheckPosition { .. }
+                        | Op::BackrefCheck { .. }
+                        | Op::Backref1
+                        | Op::Backref2
+                        | Op::BackrefN { .. }
+                        | Op::BackrefNIc { .. }
+                );
+        }
+        Some(OnePass {
+            room: u8::try_from(room + 2).ok()?,
+            mode: if has_ways || has_table && has_loop_by_character {
+                Mode::SOME
+            } else {
+                Mode::NONE
+            },
+            most: 0,
+        })
+    }
+
+    /// Whether all operations are ones that `exec::one_pass` can come back from: `Mode::ALL`.
+    fn only_light(&self) -> Option<OnePass> {
+        const OTHER_OPTIONS: OnigOptionType = NOT_FIRST_MATCH & !ONIG_OPTION_FIND_LONGEST
+            | ONIG_OPTION_NOTBOL
+            | ONIG_OPTION_NOTEOL
+            | ONIG_OPTION_NOT_BEGIN_STRING
+            | ONIG_OPTION_NOT_END_STRING
+            | ONIG_OPTION_NOT_BEGIN_POSITION;
+
+        if self.options & OTHER_OPTIONS != 0
+            || self.options & ONIG_OPTION_FIND_LONGEST != 0 && self.num_mem != 0
+            || !self.callouts.is_empty()
+            || self.repeat_range.len() > MOST_REPEATS
+        {
+            return None;
+        }
+        let mut room = 1;
+        for op in &self.ops {
+            match op {
+                Op::PushLoop { follow, .. }
+                | Op::PushOrJumpLoop { follow, .. }
+                | Op::AnyCharStar { follow }
+                | Op::AnyCharMlStar { follow }
+                | Op::RepeatOne { follow, .. }
+                | Op::PushSet { first: follow, .. }
+                | Op::PushMem { first: follow, .. } => room = room.max(follow.room),
+                op if is_test(op) => {}
+                Op::End
+                | Op::CheckPosition {
+                    kind: CheckPositionType::SearchStart,
+                }
+                | Op::Backref1
+                | Op::Backref2
+                | Op::BackrefN { .. }
+                | Op::BackrefNIc { .. }
+                | Op::MemStart { .. }
+                | Op::MemStartPush { .. }
+                | Op::MemEnd { .. }
+                | Op::MemEndPush { .. }
+                | Op::Jump { .. }
+                | Op::PushPopLoop { .. }
+                | Op::Pop
+                | Op::Push { .. }
+                | Op::PushStr1 { .. }
+                | Op::PushTable { .. }
+                | Op::PushIfPeekNext { .. }
+                | Op::PushOrJumpExact1 { .. }
+                | Op::PushOrJumpMem { .. }
+                | Op::Repeat { .. }
+                | Op::RepeatInc { .. }
+                | Op::Call { .. }
+                | Op::Return
+                | Op::MemEndRec { .. }
+                | Op::MemEndPushRec { .. }
+                | Op::RepeatNg { .. }
+                | Op::RepeatIncNg { .. }
+                | Op::Mark { .. }
+                | Op::CutToMark { .. }
+                | Op::PopToMark { .. }
+                | Op::StepBackStart { remaining: 0, .. }
+                | Op::Fail
+                | Op::EmptyCheckStart { .. }
+                | Op::EmptyCheckEnd { .. } => {}
+                op if is_keep(op) && self.options & ONIG_OPTION_FIND_LONGEST == 0 => {}
+                _ => return None,
+            }
+        }
+        Some(OnePass {
+            room: u8::try_from(room + 2).ok()?,
+            mode: Mode::ALL,
+            most: if self.options & ONIG_OPTION_FIND_LONGEST != 0 {
+                self.most_bytes().unwrap_or(0)
+            } else {
+                0
+            },
+        })
+    }
+
+    /// How long a match can be, for a program of a few strings that are alternatives. C pushes no
+    /// more entries for one of these than there are operations, and makes no more backtracks in an
+    /// attempt than `MOST_TRIED`.
+    fn most_bytes(&self) -> Option<u8> {
+        let len = self.ops.len();
+        // for each operation the length from there on, and how many ways there are
+        let mut from = [(0usize, 0u64); MOST_TRIED_OPS];
+        if len > MOST_TRIED_OPS {
+            return None;
+        }
+        for (i, op) in self.ops.iter().enumerate().rev() {
+            let on = |to: Option<usize>| to.filter(|&to| to > i && to < len).map(|to| from[to]);
+            let next = |n: usize, next: Next| {
+                let (most, ways) = on(next.target(i, len))?;
+                Some((n + most, ways))
+            };
+            let or = |a: (usize, u64), b: (usize, u64)| (a.0.max(b.0), a.1.saturating_add(b.1));
+            from[i] = match *op {
+                Op::End => (0, 1),
+                Op::Str1 { next: n, .. } => next(1, n)?,
+                Op::Str2 { next: n, .. } => next(2, n)?,
+                Op::Str { ref s, next: n, .. } => next(s.len(), n)?,
+                Op::Jump { addr } => on(target(i, addr, len))?,
+                Op::Push { addr }
+                | Op::PushSet { addr, .. }
+                | Op::PushOrJumpExact1 { addr, .. }
+                | Op::PushTable { addr, .. } => or(on(Some(i + 1))?, on(target(i, addr, len))?),
+                Op::PushStr1 { addr, next: n, .. } => or(next(1, n)?, on(target(i, addr, len))?),
+                _ => return None,
+            };
+        }
+        let (most, ways) = *from.first()?;
+        (ways * len as u64 <= MOST_TRIED).then(|| u8::try_from(most).ok())?
+    }
+
+    /// Whether what comes of an operation, from this one on, only depends on the place in the text,
+    /// for a program of `Mode::ALL`: nothing looks at groups or counts, and nothing is taken off
+    /// the stack.
+    ///
+    /// Then that it has failed can be remembered. What it does to the groups cannot, so it must
+    /// not be seen. For a group whose start is pushed, a failure restores both ends, or the match
+    /// goes on in the group and sets the end again. The others start before the first choice,
+    /// where every match comes through, and the operation is after that.
+    pub(crate) fn known_from(&self) -> Option<usize> {
+        if self.options & ONIG_OPTION_FIND_LONGEST != 0 {
+            return None;
+        }
+        let mut from = 0;
+        let mut is_straight = true;
+        for (i, op) in self.ops.iter().enumerate() {
+            match op {
+                Op::MemStart { .. } if is_straight => from = i + 1,
+                Op::MemStart { .. }
+                | Op::BackrefCheck { .. }
+                | Op::Backref1
+                | Op::Backref2
+                | Op::BackrefN { .. }
+                | Op::BackrefNIc { .. }
+                | Op::Pop
+                | Op::Repeat { .. }
+                | Op::RepeatInc { .. }
+                | Op::RepeatNg { .. }
+                | Op::RepeatIncNg { .. }
+                | Op::Mark { .. }
+                | Op::CutToMark { .. }
+                | Op::PopToMark { .. }
+                | Op::EmptyCheckStart { .. }
+                | Op::EmptyCheckEnd { .. }
+                | Op::SaveVal { .. }
+                | Op::UpdateVar { .. }
+                | Op::Call { .. } => return None,
+                Op::MemEnd { .. } | Op::MemStartPush { .. } | Op::MemEndPush { .. } => {}
+                op => is_straight &= is_test(op),
+            }
+        }
+        Some(from)
+    }
+
+    /// Whether the operation at `i` is one that `exec::one_pass` knows, and leaves no choice.
+    fn is_decided(&self, i: usize, look: &mut Look) -> bool {
+        let len = self.ops.len();
+        match self.ops[i] {
+            Op::End
+            | Op::Str1 { .. }
+            | Op::Str2 { .. }
+            | Op::Str { .. }
+            | Op::CClass { .. }
+            | Op::CClassNot { .. }
+            | Op::CClassMix { .. }
+            | Op::CClassMb { .. }
+            | Op::CClassMbNot { .. }
+            | Op::CClassMixNot { .. }
+            | Op::AnyChar
+            | Op::AnyCharMl
+            | Op::Word { .. }
+            | Op::WordAscii
+            | Op::NoWord
+            | Op::NoWordAscii
+            | Op::WordBoundary { .. }
+            | Op::NoWordBoundary { .. }
+            | Op::WordBegin { .. }
+            | Op::WordEnd { .. }
+            | Op::TextSegmentBoundary { .. }
+            | Op::BeginBuf
+            | Op::EndBuf
+            | Op::BeginLine
+            | Op::EndLine
+            | Op::SemiEndBuf
+            | Op::CheckPosition {
+                kind: CheckPositionType::SearchStart,
+            }
+            | Op::Backref1
+            | Op::Backref2
+            | Op::BackrefN { .. }
+            | Op::BackrefNIc { .. }
+            | Op::BackrefCheck { .. }
+            | Op::MemStart { .. }
+            | Op::MemStartPush { .. }
+            | Op::MemEnd { .. }
+            | Op::MemEndPush { .. }
+            | Op::Jump { .. }
+            | Op::StepBackStart { remaining: 0, .. }
+            | Op::Fail
+            // nor does this, and it counts for both of its marks and groups
+            | Op::PopToMark { .. } => true,
+            // it leaves nothing to come back to
+            Op::PushPopLoop { .. } => {
+                let body = self.ops.get(i + 1);
+                let set = body.and_then(first_bytes);
+                look.is_loop_by_character = !matches!(body, Some(Op::Str1 { .. }))
+                    && set.is_none_or(|set| set[4..].iter().any(|&w| w != 0));
+                true
+            }
+            // of a loop, which does it itself, or where a look ahead or behind has not matched
+            Op::Pop => true,
+            Op::Mark { id, .. } | Op::CutToMark { id, .. } => {
+                usize::try_from(id).is_ok_and(|id| id < MOST_REPEATS)
+            }
+
+            Op::PushLoop { addr, .. } | Op::RepeatOne { addr, .. } => {
+                let Some(body) = self.ops.get(i + 1) else {
+                    return false;
+                };
+                let set = first_bytes(body).unwrap_or([!0; BITSET_REAL_SIZE]);
+                self.is_loop_decided(i, addr, set, Some(body), look)
+            }
+            Op::PushOrJumpLoop { addr, c, .. } => {
+                self.is_loop_decided(i, addr, only(c), None, look)
+            }
+            Op::AnyCharStar { .. } => {
+                let mut set = [!0; BITSET_REAL_SIZE];
+                bitset_clear_bit(&mut set, 0x0a);
+                self.is_loop_decided(i, 1, set, None, look)
+            }
+            Op::AnyCharMlStar { .. } => {
+                self.is_loop_decided(i, 1, [!0; BITSET_REAL_SIZE], None, look)
+            }
+
+            Op::PushOrJumpExact1 { addr, c } | Op::PushOrJumpMem { addr, c, .. } => {
+                let Some(exit) = target(i, addr, len) else {
+                    return false;
+                };
+                let first = Start {
+                    set: only(c),
+                    at_end: false,
+                    op: None,
+                    has_group: false,
+                    at: None,
+                };
+                self.starts(exit, look, &mut |b| are_apart(&first, &b))
+            }
+            // only if it is `c` can what follows the way it leads into match
+            Op::PushIfPeekNext { addr, c } => {
+                let first = Start {
+                    set: only(c),
+                    at_end: false,
+                    op: None,
+                    has_group: false,
+                    at: None,
+                };
+                target(i, addr, len).is_some()
+                    && self.starts(i + 1, look, &mut |b| are_apart(&first, &b))
+            }
+            Op::Push { addr } => {
+                target(i, addr, len)
+                    .is_some_and(|exit| self.is_choice_decided(i + 1, exit, look))
+                    || self.is_negative_look(i)
+            }
+            Op::PushStr1 { addr, .. }
+            | Op::PushSet { addr, .. }
+            | Op::PushMem { addr, .. }
+            | Op::PushTable { addr, .. } => target(i, addr, len)
+                .is_some_and(|exit| self.is_choice_decided_if(i + 1, exit, true, look)),
+            Op::Repeat { id, addr } => {
+                let range = usize::try_from(id).ok().and_then(|id| self.repeat_range.get(id));
+                range.is_some_and(|r| r.lower > 0)
+                    || target(i, addr, len)
+                        .is_some_and(|exit| self.is_choice_decided(i + 1, exit, look))
+            }
+            Op::RepeatInc { id } => {
+                let range = usize::try_from(id).ok().and_then(|id| self.repeat_range.get(id));
+                range.is_some_and(|r| {
+                    r.lower == r.upper || self.is_choice_decided(r.pcode, i + 1, look)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether at most one of the ways from `a` and `b` can match, or `a` for sure after its
+    /// first operation.
+    fn is_choice_decided(&self, a: usize, b: usize, look: &mut Look) -> bool {
+        self.is_choice_decided_if(a, b, false, look)
+    }
+
+    /// The same. `peeks`: whether the first way is only gone into if the next byte is one that it
+    /// can start with. If not, then no group that would have to be restored can be on it before
+    /// its first character.
+    fn is_choice_decided_if(&self, a: usize, b: usize, peeks: bool, look: &mut Look) -> bool {
+        look.push(1);
+        let other = match look.last {
+            Some((at, set)) if at == b => set,
+            _ => self.all_starts(b, MOST_LOOKED_AT, 0),
+        };
+        look.room = look.room.max(other.room);
+        let all = self.all_starts(a, MOST_LOOKED_AT, look.depth);
+        look.room = look.room.max(all.room);
+        // what the ways from the push itself can start with
+        look.last = Some((
+            a.wrapping_sub(1),
+            Starts {
+                set: core::array::from_fn(|w| all.set[w] | other.set[w]),
+                at_end: all.at_end || other.at_end,
+                has_group: all.has_group || other.has_group,
+                is_known: all.is_known && other.is_known,
+                room: all.room.max(other.room),
+            },
+        ));
+        if all.is_known && other.is_known && (peeks || !all.has_group) {
+            let in_common = (0..BITSET_REAL_SIZE).any(|w| all.set[w] & other.set[w] != 0);
+            if !in_common && !(all.at_end && other.at_end) {
+                look.has_ways |= !peeks;
+                return true;
+            }
+            let mut here = Look::new();
+            let mut left = MOST_LOOKED_AT;
+            if in_common
+                && self.starts(a, &mut here, &mut |x| {
+                    let mut there = Look {
+                        left,
+                        ..Look::new()
+                    };
+                    let apart = self.starts(b, &mut there, &mut |y| are_apart(&x, &y));
+                    left = there.left;
+                    apart
+                })
+            {
+                look.has_ways = true;
+                return true;
+            }
+        }
+        look.has_ways = true;
+        // If it does not matter where it ends, this may be a loop back to here.
+        let ends = self.cannot_fail(b, &mut Left::new(None));
+        let here = ends.then(|| a.wrapping_sub(1));
+        self.is_sure_after_one(a, &mut Left::new(here))
+    }
+
+    /// What `starts` finds, in one.
+    fn all_starts(&self, at: usize, left: u32, depth: u32) -> Starts {
+        let mut all = Starts::default();
+        let mut look = Look {
+            left,
+            depth,
+            ..Look::new()
+        };
+        all.is_known = self.starts(at, &mut look, &mut |x| {
+            all.add(&x);
+            true
+        });
+        all.room = look.room;
+        all
+    }
+
+    /// For a greedy loop at `i` over the characters that `body` takes or `set` can start, and
+    /// that goes on at `i + addr`: whether it can do that only from its last place.
+    fn is_loop_decided(
+        &self,
+        i: usize,
+        addr: i32,
+        set: BitSet,
+        body: Option<&Op>,
+        look: &mut Look,
+    ) -> bool {
+        let Some(exit) = target(i, addr, self.ops.len()) else {
+            return false;
+        };
+        look.is_loop_by_character = body.is_none_or(|op| !matches!(op, Op::Str1 { .. }));
+        if self.cannot_fail(exit, &mut Left::new(None)) {
+            return true;
+        }
+        // After all the word characters there are, `\\b` is true (`exec::one_pass` looks out for
+        // text where it is not).
+        if let (Some(Op::Word { .. }), Some((at, Op::WordBoundary { mode: false }))) =
+            (body, self.after_groups(exit))
+        {
+            if self.cannot_fail(at + 1, &mut Left::new(None)) {
+                return true;
+            }
+        }
+        let first = Start {
+            set,
+            at_end: false,
+            op: body.and_then(|op| self.char_op(op)),
+            has_group: false,
+            at: None,
+        };
+        let mut by_byte = true;
+        let is_decided = self.starts(exit, look, &mut |b| {
+            by_byte &= !have_byte_in_common(&first, &b);
+            are_apart(&first, &b)
+        });
+        look.is_loop_by_character &= !by_byte;
+        is_decided
+    }
+
+    /// `op` for `Start::op`.
+    fn char_op<'a>(&self, op: &'a Op) -> Option<&'a Op> {
+        (self.enc == Encoding::Utf8).then_some(op)
+    }
+
+    /// The operation that comes after the ends of groups at `at`, and where.
+    fn after_groups(&self, mut at: usize) -> Option<(usize, &Op)> {
+        for _ in 0..MOST_LOOKED_AT {
+            match self.ops.get(at)? {
+                Op::MemEnd { next, .. } => at = next.target(at, self.ops.len())?,
+                op => return Some((at, op)),
+            }
+        }
+        None
+    }
+
+    /// Whether the `Push` at `i` is the start of a negative look ahead or behind of operations
+    /// that push nothing, so that the first failure in it goes on after it.
+    fn is_negative_look(&self, i: usize) -> bool {
+        let rest = &self.ops[i + 1..];
+        let body = rest
+            .iter()
+            .position(|op| matches!(op, Op::PopToMark { .. }))
+            .map(|n| &rest[..n]);
+        body.is_some_and(|body| {
+            body.iter().all(|op| {
+                is_test(op)
+                    || matches!(
+                        op,
+                        Op::Mark { .. }
+                            | Op::StepBackStart { remaining: 0, .. }
+                            | Op::MemStart { .. }
+                    )
+            })
+        })
+    }
+
+    /// Whether the program always matches from the place `at` on, or gets to where an atomic
+    /// group ends, seen from no more than `left` operations.
+    fn cannot_fail(&self, at: usize, left: &mut Left) -> bool {
+        if left.known == Some(at) {
+            return true;
+        }
+        let len = self.ops.len();
+        let (Some(op), Some(now)) = (self.ops.get(at), left.ops.checked_sub(1)) else {
+            return false;
+        };
+        left.ops = now;
+        match *op {
+            Op::End | Op::CutToMark { .. } => true,
+            Op::MemStart { .. }
+            | Op::MemStartPush { .. }
+            | Op::AnyCharStar { .. }
+            | Op::AnyCharMlStar { .. } => self.cannot_fail(at + 1, left),
+            Op::MemEnd { next, .. } | Op::MemEndPush { next, .. } => next
+                .target(at, len)
+                .is_some_and(|to| self.cannot_fail(to, left)),
+            Op::Jump { addr }
+            | Op::PushLoop { addr, .. }
+            | Op::PushOrJumpLoop { addr, .. }
+            | Op::PushPopLoop { addr }
+            | Op::RepeatOne { addr, lower: 0, .. } => {
+                target(at, addr, len).is_some_and(|to| self.cannot_fail(to, left))
+            }
+            Op::Push { addr }
+            | Op::PushStr1 { addr, .. }
+            | Op::PushSet { addr, .. }
+            | Op::PushTable { addr, .. } => {
+                self.is_sure_after_one(at + 1, left)
+                    && target(at, addr, len).is_some_and(|to| self.cannot_fail(to, left))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether at `at` there is one operation that can fail, and then nothing can.
+    fn is_sure_after_one(&self, mut at: usize, left: &mut Left) -> bool {
+        let len = self.ops.len();
+        loop {
+            let (Some(op), Some(now)) = (self.ops.get(at), left.ops.checked_sub(1)) else {
+                return false;
+            };
+            left.ops = now;
+            let next = match *op {
+                // what these do stays if it fails, as in C
+                Op::MemEnd { next, .. } => next.target(at, len),
+                Op::MemStart { .. } => Some(at + 1),
+                Op::Jump { addr } => target(at, addr, len),
+                // these take nothing, so that a failure of what follows is as good as theirs
+                Op::WordBoundary { .. }
+                | Op::NoWordBoundary { .. }
+                | Op::WordBegin { .. }
+                | Op::WordEnd { .. }
+                | Op::TextSegmentBoundary { .. }
+                | Op::BeginLine
+                | Op::EndLine => Some(at + 1),
+                ref op if is_test(op) => {
+                    let to = next_of(op).target(at, len);
+                    return to.is_some_and(|to| self.cannot_fail(to, left));
+                }
+                _ => return self.cannot_fail(at, left),
+            };
+            let Some(next) = next else {
+                return false;
+            };
+            at = next;
+        }
+    }
+
+    /// Calls `f` with each start of the ways from `at`, while that is true. False if not all of
+    /// them are known, or for one that needs no more than there is.
+    fn starts<'a>(
+        &'a self,
+        at: usize,
+        look: &mut Look,
+        f: &mut dyn FnMut(Start<'a>) -> bool,
+    ) -> bool {
+        let len = self.ops.len();
+        let (Some(op), Some(now)) = (self.ops.get(at), look.left.checked_sub(1)) else {
+            return false;
+        };
+        look.left = now;
+        let (depth, had_group) = (look.depth, look.has_group);
+        let mut newline = Start {
+            set: only(b'\n'),
+            at_end: true,
+            op: None,
+            has_group: look.has_group,
+            at: None,
+        };
+        let all_ok = match *op {
+            Op::EndLine | Op::SemiEndBuf => f(newline),
+            Op::EndBuf => {
+                newline.set = BitSet::default();
+                f(newline)
+            }
+            // tests that take nothing: with them it is no more that can match
+            Op::WordBoundary { .. }
+            | Op::NoWordBoundary { .. }
+            | Op::WordBegin { .. }
+            | Op::WordEnd { .. }
+            | Op::TextSegmentBoundary { .. }
+            | Op::BeginLine
+            | Op::BeginBuf
+            | Op::BackrefCheck { .. }
+            | Op::CutToMark {
+                restore_pos: false, ..
+            }
+            | Op::MemStart { .. } => self.starts(at + 1, look, f),
+            ref op if is_keep(op) => {
+                look.push(1);
+                self.starts(at + 1, look, f)
+            }
+            Op::MemStartPush { .. } | Op::Mark { .. } | Op::EmptyCheckStart { .. } => {
+                look.push(1);
+                look.has_group |= matches!(op, Op::MemStartPush { .. });
+                self.starts(at + 1, look, f)
+            }
+            Op::MemEnd { next, .. } => {
+                let to = next.target(at, len);
+                to.is_some_and(|to| self.starts(to, look, f))
+            }
+            Op::MemEndPush { next, .. } => {
+                look.push(1);
+                look.has_group = true;
+                let to = next.target(at, len);
+                to.is_some_and(|to| self.starts(to, look, f))
+            }
+            Op::Jump { addr } => target(at, addr, len).is_some_and(|to| self.starts(to, look, f)),
+            Op::Call { addr } => {
+                look.push(1);
+                self.starts(addr, look, f)
+            }
+            Op::PushOrJumpExact1 { addr, c }
+            | Op::PushOrJumpLoop { addr, c, .. }
+            | Op::PushOrJumpMem { addr, c, .. } => {
+                look.push(2);
+                let first = Start {
+                    set: only(c),
+                    at_end: false,
+                    op: None,
+                    has_group: false,
+                    at: None,
+                };
+                f(first) && {
+                    look.depth = depth;
+                    target(at, addr, len).is_some_and(|to| self.starts(to, look, f))
+                }
+            }
+            Op::AnyCharStar { .. } => {
+                look.push(1);
+                let mut first = newline;
+                first.at_end = false;
+                first.set = first.set.map(|w| !w);
+                first.at = Some(at);
+                f(first) && self.starts(at + 1, look, f)
+            }
+            Op::Push { addr }
+            | Op::PushSet { addr, .. }
+            | Op::PushMem { addr, .. }
+            | Op::PushStr1 { addr, .. }
+            | Op::PushTable { addr, .. }
+            | Op::PushLoop { addr, .. }
+            | Op::PushPopLoop { addr }
+            | Op::PushIfPeekNext { addr, .. } => {
+                look.push(1);
+                self.starts(at + 1, look, f) && {
+                    look.depth = depth;
+                    target(at, addr, len).is_some_and(|to| self.starts(to, look, f))
+                }
+            }
+            Op::EmptyCheckEnd { .. } => {
+                self.starts(at + 1, look, f) && self.starts(at + 2, look, f)
+            }
+            Op::Repeat { id, addr }
+            | Op::RepeatOne { id, addr, .. }
+            | Op::RepeatNg { id, addr } => {
+                look.push(2);
+                let range = usize::try_from(id)
+                    .ok()
+                    .and_then(|id| self.repeat_range.get(id));
+                self.starts(at + 1, look, f)
+                    && (range.is_some_and(|r| r.lower > 0)
+                        || target(at, addr, len).is_some_and(|to| self.starts(to, look, f)))
+            }
+            // any more may follow a repeat, but no more than these
+            Op::RepeatInc { id } | Op::RepeatIncNg { id } => {
+                look.push(2);
+                let range = usize::try_from(id)
+                    .ok()
+                    .and_then(|id| self.repeat_range.get(id));
+                range.is_some_and(|r| self.starts(r.pcode, look, f)) && self.starts(at + 1, look, f)
+            }
+            Op::CClassMbNot { .. } | Op::AnyCharMl => f(Start {
+                set: [!0; BITSET_REAL_SIZE],
+                at_end: false,
+                op: self.char_op(op),
+                has_group: look.has_group,
+                at: Some(at),
+            }),
+            Op::AnyChar => {
+                newline.at_end = false;
+                newline.set = newline.set.map(|w| !w);
+                newline.at = Some(at);
+                f(newline)
+            }
+            ref op => first_bytes(op).is_some_and(|set| {
+                f(Start {
+                    set,
+                    at_end: false,
+                    op: self.char_op(op),
+                    has_group: look.has_group,
+                    at: Some(at),
+                })
+            }),
+        };
+        (look.depth, look.has_group) = (depth, had_group);
+        all_ok
+    }
+}
+
+/// Whether `op` goes on at `next_of` or fails, and leaves nothing on the stack.
+fn is_test(op: &Op) -> bool {
+    takes_one(op)
+        || matches!(
+            op,
+            Op::Str2 { .. }
+                | Op::Str { .. }
+                | Op::AnyChar
+                | Op::AnyCharMl
+                | Op::WordBoundary { .. }
+                | Op::NoWordBoundary { .. }
+                | Op::WordBegin { .. }
+                | Op::WordEnd { .. }
+                | Op::TextSegmentBoundary { .. }
+                | Op::BeginBuf
+                | Op::EndBuf
+                | Op::BeginLine
+                | Op::EndLine
+                | Op::SemiEndBuf
+                | Op::BackrefCheck { .. }
+        )
+}
+
+/// Whether `op` is one of the two for `\K`.
+fn is_keep(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::SaveVal {
+            kind: SAVE_KEEP,
+            ..
+        } | Op::UpdateVar {
+            kind: UPDATE_VAR_KEEP_FROM_STACK_LAST,
+            ..
+        }
+    )
+}
+
+fn next_of(op: &Op) -> Next {
+    match op {
+        Op::Str1 { next, .. }
+        | Op::Str2 { next, .. }
+        | Op::Str { next, .. }
+        | Op::CClass { next, .. }
+        | Op::CClassNot { next, .. }
+        | Op::CClassMix { next, .. }
+        | Op::Word { next } => *next,
+        _ => Next::default(),
+    }
+}
+
+fn only(c: u8) -> BitSet {
+    let mut set = BitSet::default();
+    bitset_set_bit(&mut set, u32::from(c));
+    set
+}
+
+fn have_byte_in_common(a: &Start<'_>, b: &Start<'_>) -> bool {
+    (0..BITSET_REAL_SIZE).any(|w| a.set[w] & b.set[w] != 0)
+}
+
+/// Whether nothing can be a start for both.
+fn are_apart(a: &Start<'_>, b: &Start<'_>) -> bool {
+    if a.at_end && b.at_end {
+        return false;
+    }
+    if !have_byte_in_common(a, b) {
+        return true;
+    }
+    if a.has_group {
+        // it would have to be restored after a look at more than the first byte
+        return false;
+    }
+    // Apart in ASCII, and lead bytes in common: then by the characters.
+    let ascii = (0..4).any(|w| a.set[w] & b.set[w] != 0);
+    match (a.op, b.op) {
+        (Some(x), Some(y)) if !ascii => are_apart_above_ascii(x, y),
+        _ => false,
+    }
+}
+
+fn are_apart_above_ascii(a: &Op, b: &Op) -> bool {
+    /// More characters than this are not gone through.
+    const FEW: u32 = 64;
+
+    if matches!(
+        (a, b),
+        (Op::Word { .. }, Op::NoWord) | (Op::NoWord, Op::Word { .. })
+    ) {
+        return true;
+    }
+    let (Some(x), Some(y)) = (bytes_alone(a), bytes_alone(b)) else {
+        return false;
+    };
+    if (0..4).any(|w| x[w] & y[w] != 0) {
+        return false;
+    }
+    fn ranges(op: &Op) -> Option<&[OnigCodePoint]> {
+        let (Op::CClassMix { mb, .. } | Op::CClassMb { mb }) = op else {
+            return None;
+        };
+        let mut n = 0u32;
+        for r in mb[1..].as_chunks::<2>().0 {
+            n = n.saturating_add((r[1] - r[0]).saturating_add(1));
+            if n > FEW {
+                return None;
+            }
+        }
+        Some(&mb[1..])
+    }
+    let (few, other) = match (ranges(a), ranges(b)) {
+        (Some(few), _) => (few, b),
+        (_, Some(few)) => (few, a),
+        _ => return false,
+    };
+    few.as_chunks::<2>()
+        .0
+        .iter()
+        .all(|r| (r[0]..=r[1]).all(|code| !takes_code(other, code)))
+}
+
+/// The bytes from 0x80 on that `op` takes where they are no part of a character, for UTF-8.
+fn bytes_alone(op: &Op) -> Option<[u32; 4]> {
+    let high = |bs: &BitSet| [bs[4], bs[5], bs[6], bs[7]];
+    match op {
+        Op::CClassMix { bs, .. } => Some(high(bs)),
+        Op::CClassMixNot { bs, .. } => Some(high(bs).map(|w| !w)),
+        Op::CClassMb { .. } => Some([0; 4]),
+        Op::CClassMbNot { .. } => Some([!0; 4]),
+        Op::Word { .. } => Some(words_below_256()),
+        Op::NoWord => Some(words_below_256().map(|w| !w)),
+        _ => None,
+    }
+}
+
+/// Whether `op`, one that `bytes_alone` knows, takes a character of more than one byte.
+fn takes_code(op: &Op, code: OnigCodePoint) -> bool {
+    match op {
+        Op::CClassMix { mb, .. } | Op::CClassMb { mb } => mb.contains(code),
+        Op::CClassMixNot { mb, .. } | Op::CClassMbNot { mb } => !mb.contains(code),
+        Op::Word { .. } => Encoding::Utf8.is_code_word(code),
+        Op::NoWord => !Encoding::Utf8.is_code_word(code),
+        _ => true,
+    }
+}

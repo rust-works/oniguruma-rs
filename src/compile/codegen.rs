@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use super::tune::MinMaxCharLen;
 use super::{CheckPositionType, TextSegmentBoundaryType};
 use super::{Compiler, Follow, Next, Op, RepeatRange};
+use crate::bytes::Bytes;
 use crate::enc::{Encoding, Ranges};
 use crate::parse::*;
 use crate::types::*;
@@ -90,27 +91,33 @@ fn add_string(ops: &mut Vec<Op>, s: &[u8], mb_len: usize, n: usize) {
     let byte_len = mb_len * n;
     // what is missing of a cut off character reads as zero
     let at = |i: usize| s.get(i).copied().unwrap_or(0);
-    ops.push(match byte_len {
-        1 => Op::Str1 {
+    if byte_len == 1 {
+        return ops.push(Op::Str1 {
             c: at(0),
             next: Next::default(),
-        },
-        2 => Op::Str2 {
+        });
+    }
+    if byte_len == 2 {
+        return ops.push(Op::Str2 {
             c: at(0),
             d: at(1),
             mb_len: mb_len as u8,
             next: Next::default(),
-        },
-        _ => Op::Str {
-            mb_len: mb_len as u32,
-            n: n as u32,
-            s: match s.get(..byte_len) {
-                Some(s) => s.into(),
-                None => (0..byte_len).map(at).collect::<Vec<u8>>()[..].into(),
-            },
-            next: Next::default(),
-        },
+        });
+    }
+    ops.push(Op::Str {
+        mb_len: mb_len as u32,
+        n: n as u32,
+        s: Bytes::default(),
+        next: Next::default(),
     });
+    if let Some(Op::Str { s: to, .. }) = ops.last_mut() {
+        // In its place: where it is copied from, it would still be being written.
+        match s.get(..byte_len) {
+            Some(s) => to.extend_from_slice(s),
+            None => to.extend_from_slice(&(0..byte_len).map(at).collect::<Vec<u8>>()),
+        }
+    }
 }
 
 impl Compiler<'_, '_> {
@@ -541,7 +548,7 @@ impl Compiler<'_, '_> {
             } else {
                 Op::BackrefWithLevel { ns: ns(), level }
             }
-        } else if let &[num] = br.backs.as_slice() {
+        } else if let &[num] = &br.backs[..] {
             match num {
                 _ if ic => Op::BackrefNIc { n: num },
                 1 => Op::Backref1,

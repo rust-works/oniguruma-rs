@@ -10,6 +10,7 @@
 //! do nothing) and the global setters of the default limits, which are fields of [`MatchParam`].
 
 mod callout;
+mod one_pass;
 mod search;
 mod stack;
 mod vm;
@@ -86,6 +87,8 @@ pub struct MatchParam {
     pub(crate) stack: Stack,
     /// `mem_start_stk` and `mem_end_stk`.
     pub(crate) mem: Vec<[usize; 2]>,
+    /// For `one_pass`.
+    pub(crate) light: one_pass::Work,
 }
 
 impl Default for MatchParam {
@@ -97,6 +100,7 @@ impl Default for MatchParam {
             callout_data: Vec::new(),
             stack: Stack::default(),
             mem: Vec::new(),
+            light: one_pass::Work::default(),
         }
     }
 }

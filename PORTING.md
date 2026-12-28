@@ -25,9 +25,35 @@ Translate; do not redesign. Keep quirks and upstream bugs, and keep function nam
 - No global mutable state: what C keeps in globals becomes a parameter or a field.
 - Unicode tables are generated from `reference/src` by a script in `tools/`, and the output is committed.
 - Where C's algorithm is only a slower way to the same answer, it may be another one, if nothing that can be observed changes: not
-  the answer, and not the backtracks counted or the stack used, which the limits make visible. The function says so. So far:
-  `find_exact` and the `is_literal` shortcut in `src/exec/search.rs`, and the ASCII case of `WordBoundary`.
+  the answer, and not the backtracks counted or the stack used, which the limits make visible. The function says so. "Faster than C"
+  below lists them.
 - C that can read past a buffer or relies on undefined behaviour: keep the observable result, and say so in a comment.
+
+## Faster than C
+
+What is done in another way than in C, and where it is argued that nobody can tell:
+
+- **Looking for a start** (`src/exec/search.rs`, `src/simd.rs`): strings, bytes of a set and pairs of bytes are looked for a block at
+  a time. A pattern that is only a string has no attempt made at all. Where something is needed that is not in the text, the search ends
+  before anything is set up.
+- **Skipping attempts** (`compile::one_pass::First`): what the first two bytes of a match can be is worked out once, and attempts at other
+  places are not made. C makes them, but they take a bounded number of backtracks and entries, which the limits have to have room for.
+- **The light matcher** (`src/exec/one_pass.rs`, analysis in `src/compile/one_pass.rs`): most programs are run by a second matcher that
+  keeps no `StackType` entries but counts how high C's stack gets and how many backtracks it makes. It gives an attempt up, and
+  `match_at` makes it again, if a count could come near a limit or it meets something that it does not know. Its modes, `Mode`, are
+  `NONE` (no failure can lead to a match, so there is nothing to go back to), `SOME`, `ALL` (goes back as C does, over fewer entries) and
+  `KNOWN` (`ALL` after 50 returns in an attempt: what has failed at a place is remembered with what it cost, so that `(a+)+b`
+  is linear; it still ends with the error of the retry limit where C does).
+- **Fused operations** (`src/compile/fuse.rs`): a loop over one character is one step, a branch that the next byte rules out is not
+  pushed, and an alternation of many branches goes to the first that can match. A fused operation stays where the first of those it stands
+  for is, the others stay behind it, and `tools/compile_dump.rs` prints them as C's. `Program::verify` checks each kind.
+- **Runs on the stack** (`STK_ALT_RUN` in `src/exec/stack.rs`): one entry for all that a loop over one character pushes. `Now::extra` is by
+  how much C's stack is higher, and it grows when C's would.
+- **`ONIG_OPTION_FIND_LONGEST`** ends once a match is as long as any can be (`Program::most_bytes`).
+- **ASCII first**: in classes, `\w`, `\b` and `\X`, tables are only looked at for other characters.
+
+A search with a limit for all its retries (`retry_limit_in_search`) uses neither the light matcher nor the skipping. `tests/light.rs`
+runs patterns both ways and compares.
 
 ## Modules
 
