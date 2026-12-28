@@ -183,8 +183,16 @@ fn known_cases() {
         (r"[^\d]\w*(?:x|-\w)\X|c\b", b"z-c", 10_000, 0),
         // the range of a search from the end goes past it
         (r"(?-m:$){10,}", b"\xf0", 0, 0),
+        (r"$(?!a)(?=\W)", b"\xc3", 10_000, 0),
         // a look behind that ends before the start
         (r"(?<=a)\w*", b"a\xe3\x81", 10_000, 0),
+        // from which character the search for `b` goes on, where one takes the byte after it
+        (
+            r"ababaaab|b?abab|a?b",
+            b"cAa  \xc3\xa9Aa\xc3ababbabc\xc3\xa9b\xc3\xa9A",
+            10_000,
+            0,
+        ),
     ];
     for &(pattern, subject, retries, stack) in cases {
         for longest in [0, ONIG_OPTION_FIND_LONGEST] {

@@ -135,7 +135,7 @@ impl OnigError {
 pub(crate) struct Compiler<'a, 'p> {
     pub(crate) reg: &'a mut ParseReg,
     pub(crate) env: &'a mut ParseEnv<'p>,
-    pub(crate) re: Program,
+    pub(crate) re: &'a mut Program,
     /// `UnsetAddrList`: the index of an `OP_CALL` and the group it calls.
     pub(crate) unset_addr_list: Vec<(usize, NodeId)>,
     /// One that is not in use, for the next that is needed.
@@ -174,11 +174,11 @@ pub fn onig_compile(
 ) -> Result<Regex, OnigError> {
     let enc = reg.enc;
     let mut env = ParseEnv::new(pattern, parse_depth_limit);
-    let re = Program::empty(reg);
+    let mut re = Program::empty(reg);
     let mut c = Compiler {
-        reg,
+        reg: &mut *reg,
         env: &mut env,
-        re,
+        re: &mut re,
         unset_addr_list: Vec::new(),
         spare_opt: None,
     };
@@ -191,9 +191,11 @@ pub fn onig_compile(
         }
     };
 
-    match c.compile(root) {
+    let compiled = c.compile(root);
+    // its borrows end here
+    drop(c);
+    match compiled {
         Ok(()) => {
-            let Compiler { reg, mut re, .. } = c;
             re.options = reg.options;
             re.case_fold_flag = reg.case_fold_flag;
             re.num_mem = reg.num_mem;

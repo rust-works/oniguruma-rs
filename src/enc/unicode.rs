@@ -410,6 +410,22 @@ impl Ranges {
         self.search(code)
     }
 
+    /// The bytes from 0x80 on that a character of these can start with in UTF-8, as the upper half
+    /// of a `BitSet`: also in a form that is longer than it has to be.
+    pub(crate) fn lead_bytes(&self) -> [u32; 4] {
+        let mut bytes = 0u128;
+        for r in self.ranges[1..].as_chunks::<2>().0 {
+            // the first of those for 2, 3 and 4 bytes, how many there are, and what each stands for
+            for (first, n, shift) in [(0xc0, 32, 6), (0xe0, 16, 12), (0xf0, 5, 18)] {
+                let [from, to] = r.map(|code| code >> shift);
+                for lead in from..=to.min(n - 1) {
+                    bytes |= 1 << (first - 0x80 + lead);
+                }
+            }
+        }
+        [0, 32, 64, 96].map(|shift| (bytes >> shift) as u32)
+    }
+
     #[inline(never)]
     fn search(&self, code: OnigCodePoint) -> bool {
         let n = self.ranges[0] as usize;

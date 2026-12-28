@@ -235,3 +235,30 @@ fn ranges_find_what_a_search_does_whatever_came_before() {
     let none = Ranges::from(&[0][..]);
     assert!(!none.contains(0) && !none.contains(9));
 }
+
+#[test]
+fn lead_bytes_are_those_of_members() {
+    let classes: [&[OnigCodePoint]; 5] = [
+        &[1, 0xe9, 0xfc],
+        &[2, 0x3b1, 0x3c9, 0x4e00, 0x9fff],
+        &[1, 0x1f600, 0x1f64f],
+        &[1, 0x80, 0x7fff_ffff],
+        &[2, 0x80, 0xff, 0x10_ffff, 0x10_ffff],
+    ];
+    for class in classes {
+        let ranges = Ranges::from(class);
+        let leads = ranges.lead_bytes();
+        for lead in 0x80..=0xffu8 {
+            let is_lead = leads[usize::from(lead - 0x80) / 32] >> (lead % 32) & 1 != 0;
+            let n = U.mbc_enc_len(&[lead], 0);
+            // all characters with it that have their bytes, well-formed or not
+            let step = if cfg!(miri) { 4097 } else { 1 };
+            let has_member = (0..1u32 << (6 * (n - 1))).step_by(step).any(|i| {
+                let trail = |k: usize| (i >> (6 * k)) as u8 & 0x3f | 0x80;
+                let text = [&[lead][..], &[trail(2), trail(1), trail(0)][4 - n..]].concat();
+                n > 1 && ranges.contains(U.mbc_to_code(&text, 0, n))
+            });
+            assert!(is_lead || !has_member, "{lead:#x} {class:?}");
+        }
+    }
+}

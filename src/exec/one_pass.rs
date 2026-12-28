@@ -132,6 +132,9 @@ const ALT: u32 = 0;
 const RUN: u32 = 1;
 /// The same for well-formed characters of any length.
 const RUN_CHARS: u32 = 2;
+/// On at `a` from the place `c`, and from as many before it as are above this in `kind`, which are
+/// those where the same byte is, down to `b`.
+const PEEK: u32 = 14;
 /// A group, whose number is above this in `kind`, was from `b` to `c`, and starts at `a`.
 const START: u32 = 3;
 /// A group was from `b` to `c`, and ends.
@@ -159,6 +162,7 @@ const KEEP: u32 = 12;
 const VOID: u32 = 13;
 
 const KIND_BITS: u32 = 8;
+const KIND: u32 = (1 << KIND_BITS) - 1;
 
 /// `CutToMark`: voids what can be gone back to since mark `id` was set, and that. Returns where
 /// that was. C's stack stays as high as it is.
@@ -169,6 +173,7 @@ fn cut(back: &mut [Back], n_back: &mut usize, id: usize) -> Option<usize> {
         let e = &mut back[k];
         match e.kind {
             ALT | RUN | RUN_CHARS | EMPTY => e.kind = VOID,
+            kind if kind & KIND == PEEK => e.kind = VOID,
             MARK if e.a == id => {
                 e.kind = VOID;
                 let s = e.b;
@@ -204,7 +209,7 @@ fn start_of(back: &[Back], call: usize, num: u32) -> Option<usize> {
     }
     let mut level = 0;
     for e in back.iter().rev().filter(|e| e.kind >> KIND_BITS == num) {
-        match e.kind & ((1 << KIND_BITS) - 1) {
+        match e.kind & KIND {
             END | END_MARK => level += 1,
             START if level == 0 => return Some(e.a),
             START => level -= 1,
@@ -214,8 +219,9 @@ fn start_of(back: &[Back], call: usize, num: u32) -> Option<usize> {
     None
 }
 
-/// How many of those there can be. C's stack has room for 160 entries at first.
-const MOST_BACK: usize = 160;
+/// How many of those there is room for, or as many as C's stack has: that is 160 at first, and what a
+/// search before has made of it later.
+const MIN_BACK: usize = 160;
 
 /// For `Mode::KNOWN`: what has failed, so that it is not tried again.
 ///
@@ -260,7 +266,7 @@ const MOST_COUNTED: u64 = 1 << 60;
 /// How many times fewer the backtracks counted have to be than what C may make.
 const COUNT_MARGIN: u64 = 2;
 const MOST_FAILED: usize = 1 << 13;
-/// `MOST_BACK` with the `FAILED` entries.
+/// `MIN_BACK` with the `FAILED` entries.
 const MOST_BACK_KNOWN: usize = 1024;
 
 impl Known {
@@ -350,6 +356,10 @@ impl<'a> Light<'a> {
         }
     }
 
+    pub(super) fn subject(&self) -> (&'a Regex, &'a [u8]) {
+        (self.reg, self.str)
+    }
+
     /// How to make the attempts of a search.
     #[inline]
     pub(super) fn attempt(&mut self, way: OnePass) -> Attempt {
@@ -359,8 +369,9 @@ impl<'a> Light<'a> {
             (Encoding::Ascii, Mode::NONE) => run::<false, { Mode::NONE }>,
             (Encoding::Ascii, Mode::SOME) => run::<false, { Mode::SOME }>,
             (enc, _) => {
-                if self.work.back.is_empty() {
-                    self.work.back.resize(MOST_BACK, Back::default());
+                let room = self.bounds.stack.max(MIN_BACK);
+                if self.work.back.len() < room {
+                    self.work.back.resize(room, Back::default());
                 }
                 if self.reg.options & ONIG_OPTION_FIND_LONGEST != 0 {
                     if way.most != 0
@@ -616,6 +627,25 @@ fn run<const UTF8: bool, const MODE: u8>(light: &mut Light<'_>, start: usize) ->
             }
         };
     }
+    // Operations like the one before that take the next bytes, without a dispatch for each: many
+    // patterns have rows of them. What does not match, or is not ASCII, is left to the dispatch.
+    macro_rules! go_straight {
+        () => {
+            while MODE != Mode::KNOWN && s < end {
+                let c = byte(str, s);
+                match ops.get(i) {
+                    Some(Op::CClass { bs, next } | Op::CClassMix { bs, next, .. })
+                        if c < 0x80 && bitset_at(bs, u32::from(c)) =>
+                    {
+                        i = after(i, *next);
+                    }
+                    Some(Op::Str1 { c: d, next }) if *d == c => i = after(i, *next),
+                    _ => break,
+                }
+                s += 1;
+            }
+        };
+    }
     macro_rules! check {
         ($ok:expr) => {{
             if !$ok {
@@ -677,7 +707,10 @@ fn run<const UTF8: bool, const MODE: u8>(light: &mut Light<'_>, start: usize) ->
                 break n;
             }
 
-            Op::Str1 { c, next } => step!(step_byte(str, s, end, *c), *next),
+            Op::Str1 { c, next } => {
+                step!(step_byte(str, s, end, *c), *next);
+                go_straight!();
+            }
             Op::Str2 { c, d, next, .. } => {
                 let there = str.get(s..s + 2) == Some(&[*c, *d][..]);
                 step!(there.then_some(s + 2), *next);
@@ -688,9 +721,15 @@ fn run<const UTF8: bool, const MODE: u8>(light: &mut Light<'_>, start: usize) ->
                     .is_some_and(|t| crate::simd::starts_with(t, lit));
                 step!(there.then(|| s + lit.len()), *next);
             }
-            Op::CClass { bs, next } => step!(step_cclass(enc, str, s, end, bs), *next),
+            Op::CClass { bs, next } => {
+                step!(step_cclass(enc, str, s, end, bs), *next);
+                go_straight!();
+            }
             Op::CClassNot { bs, next } => step!(step_cclass_not(enc, str, s, end, bs), *next),
-            Op::CClassMix { bs, mb, next } => step!(step_mix(enc, str, s, end, bs, mb), *next),
+            Op::CClassMix { bs, mb, next } => {
+                step!(step_mix(enc, str, s, end, bs, mb), *next);
+                go_straight!();
+            }
             Op::CClassMb { mb } => step!(step_mb(enc, str, s, end, mb), Next::default()),
             Op::Word { next } => step!(step_word(enc, str, s, end), *next),
             Op::AnyChar | Op::AnyCharMl => {
@@ -764,7 +803,29 @@ fn run<const UTF8: bool, const MODE: u8>(light: &mut Light<'_>, start: usize) ->
                     }
                     s += n.max(0) as usize;
                 }
+                let at = i;
                 i += 1;
+                if let Some(Op::Jump { addr }) = ops.get(i) {
+                    i = i.wrapping_add_signed(*addr as isize);
+                    if let (Mode::ALL, 1.., Some(Op::Push { addr })) = (MODE, n, ops.get(i)) {
+                        if i + 1 == at {
+                            // a loop of it, round to where it is not there any more
+                            let exit = i.wrapping_add_signed(*addr as isize);
+                            loop {
+                                other_way!(exit);
+                                pushed += 1;
+                                let there = s + n as usize <= end
+                                    && byte(str, s) == byte(str, beg)
+                                    && (n == 1 || same_bytes(str, s, beg, n));
+                                if !there {
+                                    break;
+                                }
+                                s += n as usize;
+                            }
+                            fail!();
+                        }
+                    }
+                }
             }
             Op::BeginBuf => check!(s == 0),
             Op::EndBuf => check!(s == end),
@@ -791,6 +852,7 @@ fn run<const UTF8: bool, const MODE: u8>(light: &mut Light<'_>, start: usize) ->
                 mem[*num as usize] = [s, INVALID];
                 pushed += 1;
                 i += 1;
+                go_straight!();
             }
             Op::MemEnd { num, next } => {
                 mem[*num as usize][1] = s;
@@ -816,6 +878,14 @@ fn run<const UTF8: bool, const MODE: u8>(light: &mut Light<'_>, start: usize) ->
                 calls.last = last;
                 calls.depth += 1;
                 i = *addr;
+                if let Some(Op::MemStartPush { num }) = ops.get(i) {
+                    let [b, c] = mem[*num as usize];
+                    back!(START | (*num as u32) << KIND_BITS, s, b, c, 1);
+                    mem[*num as usize] = [s, INVALID];
+                    pushed += 1;
+                    i += 1;
+                    go_straight!();
+                }
             }
             Op::Return if MODE == Mode::ALL => {
                 let Some(&Back { a, b, .. }) = back.get(calls.last) else {
@@ -847,6 +917,19 @@ fn run<const UTF8: bool, const MODE: u8>(light: &mut Light<'_>, start: usize) ->
                 mem[*num as usize] = [start, s];
                 back!(END_MARK | (*num as u32) << KIND_BITS, 0, 0, 0, 1);
                 i += 1;
+                // mostly the end of what has been called
+                if let (Some(Op::Return), true) = (ops.get(i), reg.repeat_range.is_empty()) {
+                    let Some(&Back { a, b, .. }) = back.get(calls.last) else {
+                        return LEFT;
+                    };
+                    back!(RETURN, 0, calls.last, 0, 1);
+                    calls.last = b;
+                    calls.depth -= 1;
+                    i = a;
+                    if let Some(Op::Jump { addr }) = ops.get(i) {
+                        i = i.wrapping_add_signed(*addr as isize);
+                    }
+                }
             }
             Op::MemEndPushRec { num } if MODE == Mode::ALL => {
                 let Some(start) = start_of(&back[..n_back], calls.last, *num as u32) else {
@@ -892,6 +975,34 @@ fn run<const UTF8: bool, const MODE: u8>(light: &mut Light<'_>, start: usize) ->
                 failed!(u64::from(e < end));
                 s = e;
                 pushed += n + 1;
+                i += 1;
+            }
+            Op::AnyCharStarPeekNext { c } | Op::AnyCharMlStarPeekNext { c } => {
+                let (body, set) = if matches!(op, Op::AnyCharStarPeekNext { .. }) {
+                    (&Op::AnyChar, &ASCII_NOT_NEWLINE)
+                } else {
+                    (&Op::AnyCharMl, &ASCII_ALL)
+                };
+                let (e, n) = run_of(body, (set, 0), enc, str, s);
+                // it looks at the one that it ends at as well
+                let looked_at = str.get(s..end.min(e + 1)).unwrap_or_default();
+                if let Some(last) = last_byte(*c, looked_at) {
+                    let has_starts = n == e - s
+                        || str
+                            .get(s..e)
+                            .is_some_and(|t| core::str::from_utf8(t).is_ok());
+                    let times = looked_at[..=last].iter().filter(|&d| d == c).count();
+                    if !has_starts || times >= 1 << (u32::BITS - KIND_BITS) {
+                        return LEFT;
+                    }
+                    let kind = PEEK | (times as u32 - 1) << KIND_BITS;
+                    back!(kind, i + 1, s, s + last, times);
+                    pushed += times;
+                }
+                if e < end {
+                    fail!();
+                }
+                s = e;
                 i += 1;
             }
             Op::RepeatOne {
@@ -1291,7 +1402,7 @@ const MOST_BYTES: usize = 6;
 /// Undoes what an entry stands for that is no place to go back to.
 #[inline(always)]
 fn undo(e: &Back, mem: &mut [[usize; 2]], counts: &mut [u32; MOST_REPEATS], calls: &mut Calls) {
-    match e.kind & ((1 << KIND_BITS) - 1) {
+    match e.kind & KIND {
         START | END => mem[(e.kind >> KIND_BITS) as usize] = [e.b, e.c],
         CALL => {
             calls.last = e.b;
@@ -1308,8 +1419,10 @@ fn undo(e: &Back, mem: &mut [[usize; 2]], counts: &mut [u32; MOST_REPEATS], call
 
 /// Goes back to the last place from which there is another way, and undoes what has been done
 /// since. Returns where to go on, or `None` if there is none.
-#[allow(clippy::too_many_arguments)] // locals of `run`, its one caller, and to stay in registers
-#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+// locals of `run`, its one caller, and to stay in registers
+// it has many callers, whose frame would be too much for a small stack without optimization
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn go_back<const MODE: u8>(
     ops: &[Op],
     str: &[u8],
@@ -1335,7 +1448,7 @@ fn go_back<const MODE: u8>(
             }
             return Some((e.a, e.b));
         }
-        match e.kind & ((1 << KIND_BITS) - 1) {
+        match e.kind & KIND {
             // `run` sees to it
             FAILED => return None,
             RUN | RUN_CHARS => {
@@ -1379,9 +1492,29 @@ fn go_back<const MODE: u8>(
                 }
                 return Some((e.a.wrapping_add_signed(addr as isize), p));
             }
+            PEEK => {
+                let (p, left) = (e.c, e.kind >> KIND_BITS);
+                *others += 1;
+                if MODE == Mode::KNOWN {
+                    *least += 1;
+                }
+                *height = e.height + left;
+                if left != 0 {
+                    e.kind -= 1 << KIND_BITS;
+                    e.c = e.b + last_byte(byte(str, p), str.get(e.b..p)?)?;
+                    *n_back = k + 1;
+                }
+                return Some((e.a, p));
+            }
             _ => undo(e, mem, counts, calls),
         }
     }
+}
+
+/// The last place of `c`.
+#[inline]
+fn last_byte(c: u8, str: &[u8]) -> Option<usize> {
+    str.iter().rposition(|&d| d == c)
 }
 
 /// The step of an operation that takes one character.

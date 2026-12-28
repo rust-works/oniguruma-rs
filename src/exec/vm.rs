@@ -126,8 +126,9 @@ pub(super) fn string_cmp_ic(
 #[inline]
 pub(super) fn same_bytes(s: &[u8], a: usize, b: usize, n: isize) -> bool {
     let n = n.max(0) as usize;
-    match (s.get(a..a.wrapping_add(n)), s.get(b..b.wrapping_add(n))) {
-        (Some(x), Some(y)) => x == y,
+    match (s.get(a..a.wrapping_add(n)), s.get(b..)) {
+        (Some(&[x]), Some(&[y, ..])) => x == y,
+        (Some(x), Some(y)) if y.len() >= n => crate::simd::starts_with(y, x),
         _ => (0..n).all(|i| byte(s, a.wrapping_add(i)) == byte(s, b.wrapping_add(i))),
     }
 }
