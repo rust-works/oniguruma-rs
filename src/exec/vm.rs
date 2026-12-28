@@ -1096,6 +1096,12 @@ fn run(
                     continue 'vm;
                 }
 
+                Op::MemEndJump { num, addr } => {
+                    set_end!(*num as usize, s);
+                    pc = rel(pc, *addr);
+                    continue 'vm;
+                }
+
                 Op::MemEndPushRec { num } => {
                     let m = *num as usize;
                     // before the mem-end is pushed
@@ -1151,12 +1157,16 @@ fn run(
                     }
                     let pstart = mem_start_pos!(mem);
                     let n = mem_end_pos!(mem) as isize - pstart as isize;
+                    // a copy, as in the two below: a reference to `s` would keep it in memory
+                    // rather than in a register, for every operation
+                    let mut swork = s;
                     if n != 0
                         && (s as isize + n > right_range as isize
-                            || !string_cmp_ic(enc, reg.case_fold_flag, str, pstart, &mut s, n))
+                            || !string_cmp_ic(enc, reg.case_fold_flag, str, pstart, &mut swork, n))
                     {
                         break 'fail;
                     }
+                    s = swork;
                     pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
@@ -1208,9 +1218,12 @@ fn run(
                 op
                 @ (Op::BackrefWithLevel { ns, level } | Op::BackrefWithLevelIc { ns, level }) => {
                     let ic = matches!(op, Op::BackrefWithLevelIc { .. });
-                    if !stack!().backref_match_at_nested_level(reg, str, ic, *level, ns, &mut s) {
+                    let mut swork = s;
+                    if !stack!().backref_match_at_nested_level(reg, str, ic, *level, ns, &mut swork)
+                    {
                         break 'fail;
                     }
+                    s = swork;
                     pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
@@ -1381,6 +1394,18 @@ fn run(
                     } else {
                         pc = rel(pc, *addr);
                     }
+                    continue 'vm;
+                }
+
+                // Each time round, the `ALT` that `PushOrJumpExact1` would leave, and the byte that
+                // it has seen and `Str1` takes. It leaves the loop by the jump.
+                Op::PushOrJumpLoop { addr, c } => {
+                    let exit = rel(pc, *addr);
+                    while let Some(next) = step_byte(str, s, right_range, *c) {
+                        push_alt!(exit.addr(), s);
+                        s = next;
+                    }
+                    pc = exit;
                     continue 'vm;
                 }
 

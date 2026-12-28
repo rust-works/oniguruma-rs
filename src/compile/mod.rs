@@ -284,6 +284,23 @@ impl Program {
             )
         };
         for i in 0..self.ops.len() {
+            if let Op::PushOrJumpExact1 { addr, c } = self.ops[i] {
+                if let Some([Op::Str1 { c: d }, Op::Jump { addr: -2 }, ..]) = self.ops.get(i + 1..)
+                {
+                    if c == *d {
+                        self.ops[i] = Op::PushOrJumpLoop { addr, c };
+                    }
+                }
+                continue;
+            }
+            if let Op::MemEnd { num } = self.ops[i] {
+                if let Some(Op::Jump { addr }) = self.ops.get(i + 1) {
+                    if let Some(addr) = addr.checked_add(1) {
+                        self.ops[i] = Op::MemEndJump { num, addr };
+                    }
+                }
+                continue;
+            }
             let Op::Push { addr } = self.ops[i] else {
                 continue;
             };
@@ -324,6 +341,7 @@ impl Program {
                 | Op::Push { addr }
                 | Op::PushSuper { addr }
                 | Op::PushOrJumpExact1 { addr, .. }
+                | Op::PushOrJumpLoop { addr, .. }
                 | Op::PushIfPeekNext { addr, .. }
                 | Op::StepBackStart { addr, .. } => inside(i, addr),
                 Op::Repeat { id, addr } | Op::RepeatNg { id, addr } => {
@@ -335,6 +353,7 @@ impl Program {
                 Op::EmptyCheckEnd { .. }
                 | Op::EmptyCheckEndMemst { .. }
                 | Op::EmptyCheckEndMemstPush { .. } => i + 2 < len,
+                Op::MemEndJump { num, addr } => group(num) && inside(i, addr),
                 Op::MemStart { num }
                 | Op::MemStartPush { num }
                 | Op::MemEnd { num }
@@ -484,6 +503,8 @@ mod tests {
                 Op::PushLoop { addr },
                 Op::PushPopLoop { addr },
                 Op::PushOrJumpExact1 { addr, c: 0 },
+                Op::PushOrJumpLoop { addr, c: 0 },
+                Op::MemEndJump { num: 0, addr },
                 Op::PushIfPeekNext { addr, c: 0 },
                 Op::Repeat { id: 0, addr },
                 Op::RepeatNg { id: 0, addr },
@@ -504,6 +525,7 @@ mod tests {
         assert!(accepts(&[Op::EmptyCheckEnd { mem: 0 }, Op::Fail]));
         for num in [-1, 3] {
             assert!(!accepts(&[Op::MemStart { num }]));
+            assert!(!accepts(&[Op::MemEndJump { num, addr: 1 }]));
             assert!(!accepts(&[Op::MemEndPushRec { num }]));
             assert!(!accepts(&[Op::BackrefN { n: num }]));
             assert!(!accepts(&[Op::BackrefCheck {

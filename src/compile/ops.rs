@@ -90,6 +90,13 @@ pub enum Op {
     PushPopLoop {
         addr: i32,
     },
+    /// A `PushOrJumpExact1` whose next operation is the `Str1` of the same byte and whose next
+    /// but one jumps back to it: the greedy loop of `x+` or `x*` for one byte. Made and used as
+    /// `PushLoop`.
+    PushOrJumpLoop {
+        addr: i32,
+        c: u8,
+    },
     CClassNot {
         bs: BitSet,
     },
@@ -182,6 +189,12 @@ pub enum Op {
     },
     MemStartPush {
         num: i32,
+    },
+    /// A `MemEnd` and the `Jump` after it, which stays where it is: the end of a round of
+    /// `(x)*`. `addr` is from here. Made by `Regex::specialize`.
+    MemEndJump {
+        num: i32,
+        addr: i32,
     },
     MemEndPush {
         num: i32,

@@ -141,7 +141,7 @@ fn op(out: &mut String, op: &Op) {
         Op::MemStartPush { num } => p!("mem-start-push {num}"),
         Op::MemEndPush { num } => p!("mem-end-push {num}"),
         Op::MemEndPushRec { num } => p!("mem-end-push-rec {num}"),
-        Op::MemEnd { num } => p!("mem-end {num}"),
+        Op::MemEnd { num } | Op::MemEndJump { num, .. } => p!("mem-end {num}"),
         Op::MemEndRec { num } => p!("mem-end-rec {num}"),
         Op::Fail => p!("fail"),
         Op::Jump { addr } => p!("jump {addr}"),
@@ -149,7 +149,9 @@ fn op(out: &mut String, op: &Op) {
         Op::PushSuper { addr } => p!("push-super {addr}"),
         Op::Pop => p!("pop"),
         Op::PopToMark { id } => p!("pop-to-mark {id}"),
-        Op::PushOrJumpExact1 { addr, c } => p!("push-or-jump {addr} {c}"),
+        Op::PushOrJumpExact1 { addr, c } | Op::PushOrJumpLoop { addr, c } => {
+            p!("push-or-jump {addr} {c}")
+        }
         Op::PushIfPeekNext { addr, c } => p!("push-if-peek {addr} {c}"),
         Op::Repeat { id, addr } => p!("repeat {id} {addr}"),
         Op::RepeatNg { id, addr } => p!("repeat-ng {id} {addr}"),
