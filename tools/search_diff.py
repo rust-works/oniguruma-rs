@@ -272,6 +272,12 @@ def main():
         r = random.Random(args.seed)
         all_cases = [c[:5] + (r.choice([0, 0, 50, 200, 320, 321, 400, 640, 1000, 2000]),) + c[6:]
                      for c in all_cases]
+        # After a search that met a limit the port may leave its light matcher out for some time,
+        # with a pattern at the same address. Searches without an attempt run that down, and leave
+        # the stack as it is.
+        filler = ('utf8', CAPTURE_GROUP, 0, 100000, 0, 0, 0, b'zq[ab]', b'.' * 40)
+        all_cases = [x for c in all_cases
+                     for x in ((c, filler) if c[5] and r.random() < 0.75 else (c,))]
     all_cases = [with_stack_limit(c) for c in all_cases]
     if args.state:
         extra.append('state')
