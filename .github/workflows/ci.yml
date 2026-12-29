@@ -64,6 +64,7 @@ jobs:
           python3 tools/option_diff.py --count 40000
           python3 tools/option_diff.py --count 10000 --shared
           python3 tools/nested_diff.py --count 60000
+          tools/loops_diff.sh 15000
 
   aarch64:
     if: github.event_name != 'schedule'
@@ -114,4 +115,5 @@ jobs:
           python3 tools/option_diff.py --count 300000 --seed "$SEED"
           python3 tools/option_diff.py --count 60000 --seed "$SEED" --shared
           python3 tools/nested_diff.py --count 400000 --seed "$SEED"
+          tools/loops_diff.sh 100000 "$SEED"
           python3 tools/scan_diff.py --count 50000 --seed "$SEED" --shared

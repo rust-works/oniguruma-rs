@@ -69,7 +69,7 @@ def cases(count, seed):
                              search_diff.NOT_BEGIN_POSITION, search_diff.WHOLE_STRING])
         for _ in range(3):
             retm = r.choice([0, 1, 2, 15, 16, 17, 33, 100] + [2000] * 16)
-            rets = r.choice([1, 10, 40, 100, 1000] + [20000] * 12)
+            rets = r.choice([1, 10, 40, 100, 1000] + [20000] * 4 + [0] * 16)
             stack = r.choice([0] * 10 + [1, 2, 5, 16, 17, 18, 33, 34, 50, 160, 161, 320])
             mode = r.choice([0] * 6 + [1, 2, 3])
             yield enc, copt, sopt, retm, rets, stack, mode, pat, subject(r)
