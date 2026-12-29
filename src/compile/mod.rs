@@ -254,12 +254,6 @@ impl Program {
             }
             _ => return Literal::No,
         };
-        // Where the end is in what may be the middle of a character, C starts before that. So it can
-        // find such a string there, or try it first where the end does not come after it.
-        let is_stray = |c: &u8| matches!(c, 0x80..=0xbf);
-        if anchor != 0 && self.enc == Encoding::Utf8 && self.exact.first().is_some_and(is_stray) {
-            return Literal::No;
-        }
         let n = match string {
             Op::Str1 { .. } => 1,
             Op::Str2 { .. } => 2,
