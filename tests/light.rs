@@ -339,3 +339,22 @@ fn one_scratch_for_many_patterns() {
         }
     }
 }
+
+/// Where an anchor says that no match starts from a place on, C can still make an attempt there,
+/// which can meet a limit.
+#[test]
+fn attempts_past_the_range_meet_the_limits() {
+    let re = compile(
+        r"(?:[^x]?(?:a|b)+?(?:a|b)+){3}\z",
+        ONIG_OPTION_CAPTURE_GROUP,
+    )
+    .unwrap();
+    let mut scratch = Scratch::new();
+    scratch.set_retry_limit_in_match(100);
+    for _ in 0..3 {
+        assert_eq!(search(&re, &mut scratch, b"xxaxxabaab", 0), Err(-17));
+    }
+    for retries in 75..210 {
+        agree(&re, "", b"xxaxxabaab", retries, 0);
+    }
+}

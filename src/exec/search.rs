@@ -1507,7 +1507,9 @@ fn search_loop(
                         let past = to.saturating_add(reg.dist_min as usize + 1).min(end);
                         can_jump = str[s..past].is_ascii();
                         if can_jump {
-                            s = to;
+                            // From the last place before `range` C goes on up to `high`, which can
+                            // be past it. No match starts there, but an attempt can meet a limit.
+                            s = if range < end { to.min(range - 1) } else { to };
                         }
                     }
                     if s >= range {
