@@ -922,8 +922,9 @@ impl Compiler<'_, '_> {
                 Ok(())
             }
             BagType::IfElse { then, els } => {
-                // nothing is known without an Else
+                // nothing is known without an Else, not even that it can take something
                 let Some(els) = els else {
+                    self.re.lacks_else = true;
                     return Ok(());
                 };
                 let mut pos = mm;

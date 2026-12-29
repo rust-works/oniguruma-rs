@@ -93,6 +93,8 @@ pub struct Program {
     /// Whether an attempt never has to go back, so that `exec::one_pass` can make it, once it is
     /// known.
     pub(crate) one_pass: one_pass::Found,
+    /// Whether there is a condition without an else, for `can_lack`.
+    pub(crate) lacks_else: bool,
 
     pub enc: Encoding,
     pub options: OnigOptionType,
@@ -287,6 +289,7 @@ impl Program {
             num_mem: 0,
             literal: Literal::No,
             one_pass: one_pass::Found::default(),
+            lacks_else: false,
             num_repeat: 0,
             num_empty_check: 0,
             num_call: 0,

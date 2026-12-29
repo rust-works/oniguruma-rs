@@ -467,6 +467,11 @@ pub fn onig_search_with_param(
         } else {
             find_at_end(reg, str, start)
         };
+        debug_assert_eq!(
+            Ok(found),
+            search_by_attempts(reg, str, start, range),
+            "from {start}"
+        );
         if let Some(s) = found {
             mp.stack.search_without_growing(ptr_num(reg));
             if let Some(region) = region {
@@ -514,10 +519,8 @@ pub fn onig_search_with_param(
     };
     // Where only the one at the start of the text can match, and there is a stack from a search
     // before, a search that fails leaves nothing. The attempt can then as well be made as looking
-    // whether what it needs is there, unless it could go back and try more. Not with a look-behind:
-    // in a character, or after one that is cut off, that can end after the start, and then what is
-    // needed is not where C looks for it. Nor with what can be shorter than C takes it to be, such as
-    // a back reference that ignores case: C does not find such a match, and an attempt does.
+    // whether what it needs is there, unless it could go back and try more. Not if what is needed
+    // may not be where C looks for it: C does not find such a match, and an attempt does.
     if let (Some(way), true) = (one_pass, is_at_begin && mp.stack.has_kept()) {
         let way = if way.can_lack { None } else { Some(way) };
         if reg.optimize != OptimizeType::None
@@ -539,6 +542,10 @@ pub fn onig_search_with_param(
             let region = region.as_deref_mut();
             let at = Some(start);
             if let Ok(found) = light_first(reg, str, &area, region, mp, way, at, Then::Stop) {
+                debug_assert!(
+                    !matches!(found, Ok(Some(_))) || is_attempted(reg, str, start, start + 1),
+                    "C makes no attempt at {start}"
+                );
                 return found;
             }
             one_pass = None;
@@ -636,6 +643,10 @@ pub fn onig_search_with_param(
                 let found = light_first(reg, str, &area, region, mp, way, at, Then::Forget);
                 mp.guess.was(found.is_ok());
                 if let Ok(found) = found {
+                    debug_assert!(
+                        !matches!(found, Ok(Some(_))) || is_attempted(reg, str, start, range),
+                        "C makes no attempt at {start}"
+                    );
                     return found;
                 }
             }
@@ -792,6 +803,47 @@ pub fn onig_search_with_param(
     }
 
     general_search(reg, str, &area, region, option, mp, is_plain, left_at)
+}
+
+/// A search as C makes it, with no short way: to check those, in debug builds. For a pattern that is
+/// only a string.
+fn search_by_attempts(
+    reg: &Regex,
+    str: &[u8],
+    from: usize,
+    range: usize,
+) -> Result<Option<usize>, i32> {
+    let data_range = if range > from { range } else { str.len() };
+    let anchored = if str.is_empty() {
+        Anchored::Empty
+    } else if reg.anchor == 0 {
+        Anchored::Range(from, range)
+    } else {
+        apply_anchor(reg, str, from, range)
+    };
+    // the pattern is not empty
+    let Anchored::Range(start, range) = anchored else {
+        return Ok(None);
+    };
+    if range >= start && ((str.len() - start) as i64) < i64::from(reg.threshold_len) {
+        return Ok(None);
+    }
+    let mut places = None;
+    if range > start {
+        places = first_places(reg, str, start, range);
+        if places.is_none() {
+            return Ok(None);
+        }
+    }
+    let area = Area {
+        from,
+        start,
+        range,
+        data_range,
+        places,
+    };
+    let mut mp = MatchParam::new();
+    general_search(reg, str, &area, None, ONIG_OPTION_NONE, &mut mp, false, 0)
 }
 
 /// The anchors that narrow where a search can start.
@@ -1324,6 +1376,16 @@ fn first_places(reg: &Regex, str: &[u8], start: usize, range: usize) -> Option<L
     } else {
         forward_search(reg, str, start, search_range(reg, str, range))
     }
+}
+
+/// Whether the optimization lets C make an attempt at `start`, for a forward search from there: to
+/// check, in debug builds, what has not looked before it made one.
+fn is_attempted(reg: &Regex, str: &[u8], start: usize, range: usize) -> bool {
+    reg.optimize == OptimizeType::None
+        || (str.len() - start) as i64 >= i64::from(reg.threshold_len)
+            && first_places(reg, str, start, range).is_some_and(|places| {
+                reg.dist_max == INFINITE_LEN || (places.low..=places.high).contains(&start)
+            })
 }
 
 /// `search_loop` with `light`, whose first attempt has been made and came to `first`.

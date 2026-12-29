@@ -23,8 +23,8 @@ pub struct OnePass {
     /// `Program::most_bytes`.
     pub(crate) most: u8,
     /// Whether a match can lack what the optimization looks for, where that looks for it: something
-    /// looks at what is before the place where the attempt starts, or can take fewer bytes than the
-    /// optimization counts with.
+    /// looks at what is before the place where the attempt starts, or can take fewer bytes or more
+    /// than the optimization counts with.
     pub(crate) can_lack: bool,
     /// Bits of `Found`, of which the methods below are.
     routes: u32,
@@ -339,17 +339,109 @@ impl Program {
 
     /// `OnePass::can_lack`.
     ///
-    /// The optimization takes a back reference to be as long as its group is at least. It can be
-    /// shorter where it ignores case, as the case variants of a character can have fewer bytes. (Those
-    /// to several groups, and those with a level, are not for the light matcher.) And in what is
-    /// called it can come while its group has started again and not ended: then it takes nothing.
+    /// An operation is only listed as counted if it takes nothing, or what the optimization counts
+    /// for it. To list one as not counted can only cost time.
+    ///
+    /// * The optimization takes a condition without an else to be empty. No operation tells that.
+    /// * A look-behind can end after the start, in a character or after one that is cut off.
+    /// * A back reference and a call are taken to be as long as the group can be, whose length may
+    ///   be noted before its case variants are known. These can have fewer bytes or more, and so
+    ///   can what a back reference that ignores case takes. In what is called one takes nothing
+    ///   while its group has started again and not ended, or more after a call in it.
     fn can_lack(&self) -> bool {
-        let has_calls = self.ops.iter().any(|op| matches!(op, Op::Call { .. }));
-        self.ops.iter().any(|op| match op {
-            Op::StepBackStart { .. } | Op::BackrefNIc { .. } => true,
-            Op::Backref1 | Op::Backref2 | Op::BackrefN { .. } => has_calls,
-            _ => false,
-        })
+        // without a `_`, so that a new operation has to be put in its place
+        let is_counted = |op: &Op| match op {
+            Op::Str { .. }
+            | Op::Str1 { .. }
+            | Op::Str2 { .. }
+            | Op::CClass { .. }
+            | Op::CClassNot { .. }
+            | Op::CClassMb { .. }
+            | Op::CClassMbNot { .. }
+            | Op::CClassMix { .. }
+            | Op::CClassMixNot { .. }
+            | Op::AnyChar
+            | Op::AnyCharMl
+            | Op::AnyCharStar { .. }
+            | Op::AnyCharMlStar { .. }
+            | Op::AnyCharStarPeekNext { .. }
+            | Op::AnyCharMlStarPeekNext { .. }
+            | Op::Word { .. }
+            | Op::WordAscii
+            | Op::NoWord
+            | Op::NoWordAscii => true,
+
+            Op::End
+            | Op::Fail
+            | Op::BeginBuf
+            | Op::EndBuf
+            | Op::BeginLine
+            | Op::EndLine
+            | Op::SemiEndBuf
+            | Op::WordBoundary { .. }
+            | Op::NoWordBoundary { .. }
+            | Op::WordBegin { .. }
+            | Op::WordEnd { .. }
+            | Op::TextSegmentBoundary { .. }
+            | Op::CheckPosition { .. }
+            | Op::BackrefCheck { .. }
+            | Op::MemStart { .. }
+            | Op::MemStartPush { .. }
+            | Op::MemEnd { .. }
+            | Op::MemEndPush { .. } => true,
+
+            Op::Jump { .. }
+            | Op::Push { .. }
+            | Op::PushSet { .. }
+            | Op::PushMem { .. }
+            | Op::PushStr1 { .. }
+            | Op::PushTable { .. }
+            | Op::PushLoop { .. }
+            | Op::PushPopLoop { .. }
+            | Op::PushOrJumpLoop { .. }
+            | Op::PushOrJumpExact1 { .. }
+            | Op::PushOrJumpMem { .. }
+            | Op::PushIfPeekNext { .. }
+            | Op::Pop
+            | Op::Mark { .. }
+            | Op::CutToMark { .. }
+            | Op::PopToMark { .. }
+            | Op::Repeat { .. }
+            | Op::RepeatOne { .. }
+            | Op::RepeatNg { .. }
+            | Op::RepeatInc { .. }
+            | Op::RepeatIncNg { .. }
+            | Op::EmptyCheckStart { .. }
+            | Op::EmptyCheckEnd { .. } => true,
+
+            Op::SaveVal { .. } | Op::UpdateVar { .. } => is_keep(op),
+
+            Op::Backref1
+            | Op::Backref2
+            | Op::BackrefN { .. }
+            | Op::BackrefNIc { .. }
+            | Op::BackrefMulti { .. }
+            | Op::BackrefMultiIc { .. }
+            | Op::BackrefWithLevel { .. }
+            | Op::BackrefWithLevelIc { .. }
+            | Op::StepBackStart { .. }
+            | Op::Call { .. }
+            | Op::Return
+            | Op::MemEndRec { .. }
+            | Op::MemEndPushRec { .. } => false,
+
+            // these are not for the light matcher
+            Op::Finish
+            | Op::BackrefCheckWithLevel { .. }
+            | Op::EmptyCheckEndMemst { .. }
+            | Op::EmptyCheckEndMemstPush { .. }
+            | Op::PushSuper { .. }
+            | Op::Move { .. }
+            | Op::StepBackNext
+            | Op::CalloutContents { .. }
+            | Op::CalloutName { .. } => false,
+        };
+        self.lacks_else || !self.ops.iter().all(is_counted)
     }
 
     /// Finds what `first_of_attempts` has, and what is to be noted for it.

@@ -379,29 +379,103 @@ fn a_search_leaves_the_stack_that_it_leaves_in_c() {
     }
 }
 
-/// `K` as the sign for Kelvin has three bytes, and `k` one: C looks for the `x` behind as many as
-/// the group has at least, and makes no attempt where it is nearer. From the second search on that
-/// must not be left out.
-#[test]
-fn a_back_reference_shorter_than_its_group_is_not_found() {
-    for anchor in [r"\A", r"\G", ""] {
-        for (p, start) in [
-            (r"(ſ|é)(?i:\1)x", "ſsx"),
-            (r"(\u{212a}|あ)(?i:\1)x", "\u{212a}kx"),
-            (r"(\u{212a}|あ)(?i:\1)[xy]", "\u{212a}ky"),
-        ] {
-            let p = format!("{anchor}{}", p.replace(r"\u{212a}", "\u{212a}"));
-            for end in ["....", "........"] {
-                let re = Regex::new(p.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
-                let subject = format!("{start}{end}");
-                if !anchor.is_empty() {
-                    let mut scratch = Scratch::new();
-                    for _ in 0..4 {
-                        let found = search(&re, &mut scratch, subject.as_bytes(), 0);
-                        assert_eq!(found, Ok(None), "{p} on {subject}");
-                    }
+/// What a search with `re` from the start of `subject` finds after one with another pattern that
+/// has left its stack: only then the light matcher is tried at `\A` and `\G` before it is looked
+/// for what a match needs. Four of them have to find the same as the matcher that does what C does.
+fn after_another(re: &Regex, name: &str, subject: &str) -> Found {
+    let other = Regex::new(b"(a)", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let [mut light, mut full] = [(); 2].map(|()| Scratch::new());
+    full.set_retry_limit_in_search(u64::MAX);
+    for scratch in [&mut light, &mut full] {
+        assert_eq!(other.search_in(scratch, b"a", 0).ok(), Some(true));
+    }
+    let want = search(re, &mut full, subject.as_bytes(), 0);
+    for _ in 0..4 {
+        let found = search(re, &mut light, subject.as_bytes(), 0);
+        assert_eq!(found, want, "{name} on {subject:?}");
+    }
+    want
+}
+
+/// C does not find all matches of patterns with parts that can be longer or shorter than it takes
+/// them to be: it looks for what comes after them where that would be, and makes no attempt if it
+/// is not there. No short way may find more. What C finds, where it was asked: whether there is a
+/// match at the start.
+fn not_as_long_as_counted(cases: &[(&str, &str, Option<bool>)]) {
+    for &(p, start, is_found) in cases {
+        for anchor in [r"\A", r"\G", ""] {
+            let p = format!("{anchor}{p}");
+            let re = Regex::new(p.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
+            for n in [4, 30] {
+                let subject = format!("{start}{}", ".".repeat(n));
+                let found = after_another(&re, &p, &subject);
+                if let (Some(is_found), false) = (is_found, anchor.is_empty()) {
+                    assert_eq!(found.unwrap().is_some(), is_found, "{p} on {subject:?}");
                 }
                 agree(&re, &p, subject.as_bytes(), 100_000, 0);
+            }
+        }
+    }
+}
+
+/// `K` as the sign for Kelvin has three bytes, and `k` one. The length of a group may also be noted
+/// before its variants are known. For `[xy]` C looks for what the group starts with, not for that.
+#[test]
+fn a_group_and_its_case_variants() {
+    not_as_long_as_counted(&[
+        (r"(ſ|é)(?i:\1)x", "ſsx", Some(false)),
+        ("(\u{212a}|あ)(?i:\\1)x", "\u{212a}kx", Some(false)),
+        ("(\u{212a}|あ)(?i:\\1)[xy]", "\u{212a}ky", Some(true)),
+        (r"(k|m)(?i:\1)x", "k\u{212a}x", None),
+        (r"(k|m)(?i:\1)[\x01\x02]", "k\u{212a}\x01", None),
+        // the first two bytes of the second are the first with another case
+        ("(é|m)(?i:\\1)[\\x01\\x02]", "é\u{3240}\x01", None),
+        (r"(?i:(ſ)){2}\1[\x01\x02]", "sss\x01", Some(false)),
+        (r"(?i:(ſ)){1,2}\1[\x01\x02]", "ss\x01", None),
+        ("(?i:(\u{212a})+)[^kK\u{212a}]\\1x", "k-kx", Some(false)),
+        ("(?i:(\u{212a}))[^kK\u{212a}]\\1x", "k-kx", Some(true)),
+        (
+            "(?i:(?<n>\u{212a}){1,2})[^kK\u{212a}]\\g<n>\\g<n>\\g<n>\\g<n>\\g<n>\\g<n>\\g<n>[xy]",
+            "k-kkkkkkkx",
+            Some(false),
+        ),
+        (r"(?<a>x\g<a>?\k<a>)[\x01\x02]", "xxx\x01", None),
+    ]);
+}
+
+/// C takes a condition without an else to be empty, for the length and for the string: that of the
+/// third is `ax`.
+#[test]
+fn a_condition_without_an_else() {
+    not_as_long_as_counted(&[
+        (r"(a)?(?(1)bcd)[\x01\x02]", "abcd\x01", Some(false)),
+        (r"()(?(a)bcd)[\x01\x02]", "abcd\x01", Some(false)),
+        (r"(a)(?(1)bcd)x", "abcdx", Some(false)),
+        (r"(?(a)bcd)x", "abcdx", Some(false)),
+        (r"(?(a)bcd)[xy]", "abcdx", Some(false)),
+        (r"()(?((?=a))abcd)[\x01\x02]", "abcd\x01", Some(false)),
+        (r"(?m)()(?(a)\n)^[bd]", "a\nb", None),
+    ]);
+    let re = Regex::new(br"\A(?(a)b)x$", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    assert_eq!(after_another(&re, "with an end", "abx"), Ok(None));
+}
+
+/// C does not check the limit the first time that the stack grows. After that, an attempt that needs
+/// little can meet it, and none of those may be passed over.
+#[test]
+fn attempts_after_one_that_has_filled_the_stack() {
+    const PATTERN: &str = "x[mnc]*[cd]|a(?:(?:(?:x|y)c|z)d|w)";
+    let re = Regex::new(PATTERN.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    for n in 310..=325 {
+        let subject = format!("x{}aq", "m".repeat(n));
+        for limit in 1..=3 {
+            agree(&re, PATTERN, subject.as_bytes(), 100_000, limit);
+            if n == 318 {
+                let mut scratch = Scratch::new();
+                scratch.set_retry_limit_in_match(100_000);
+                scratch.set_match_stack_limit(limit);
+                let found = search(&re, &mut scratch, subject.as_bytes(), 0);
+                assert_eq!(found, Err(-15), "with {limit} entries");
             }
         }
     }
