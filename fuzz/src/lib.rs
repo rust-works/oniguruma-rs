@@ -22,6 +22,7 @@ const TOKENS: &[&str] = &[
     "(*TOTAL_COUNT[u]{<})", "(*CMP{t,<,u})", "(*CMP{t,==,1})", "(*CMP{1,>=,2})", "(*ERROR)", "(*ERROR{-3})", "(*ERROR{-1})",
     "(?{c})", "(?{c}[t]<)", "(?{{c}}X)", "(*", "(?@", "(?@<h>", "aaaaaaaa", "abcdefgh", "x", "y", "z",
     "\\(", "\\)", "(?<n>\\(\\g<n>?\\))",
+    "a++", "a*+", "[a-z]++", "[a-z]*+", "[^,]++", "[^é]*+", "\\w++", "[a-zé]++", "[@#%]", "[é,]", "é|0", "(?i)k",
 ];
 
 /// Pieces of subjects, for the same mode.
@@ -34,6 +35,7 @@ const PIECES: &[&[u8]] = &[
     "ſ".as_bytes(), "\u{212a}".as_bytes(), "İ".as_bytes(), "ı".as_bytes(), "\u{301}".as_bytes(), "\u{200d}".as_bytes(),
     "\u{1f468}".as_bytes(), "\u{1f1fa}".as_bytes(), "\u{1100}".as_bytes(), "\u{1161}".as_bytes(), "\u{2028}".as_bytes(),
     "\u{85}".as_bytes(), "\u{5d0}".as_bytes(), "\"".as_bytes(),
+    &[b'a'; 15], &[b'a'; 16], &[b'a'; 17], &[b'a'; 33], &[b'z'; 40], &[b'.'; 31], &[b'.'; 64], &[0xc3; 5], b",", b"@", b"\xf0", b"\xe3",
 ];
 
 pub struct Bytes<'a>(pub &'a [u8]);

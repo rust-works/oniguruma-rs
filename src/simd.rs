@@ -22,7 +22,12 @@ pub(crate) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
         // SAFETY: the target has NEON.
         return unsafe { neon::find(set, hay) };
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        not(target_env = "sgx"),
+        not(miri)
+    ))]
     if hay.len() >= avx2::BLOCK && avx2::available() {
         #[allow(unsafe_code)]
         // SAFETY: the processor has AVX2 and the system saves its registers.
@@ -95,7 +100,13 @@ mod neon {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+// CPUID cannot be used in an SGX enclave.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "sse2",
+    not(target_env = "sgx"),
+    not(miri)
+))]
 #[allow(unsafe_code)]
 mod avx2 {
     use super::BitSet;

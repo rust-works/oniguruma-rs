@@ -1310,7 +1310,8 @@ fn run(
                 }
 
                 // The same with a `Pop` after the step: each round leaves the stack as it was, so
-                // only the last `ALT` is pushed.
+                // only the last `ALT` is pushed, and the first: where the limit is below the size
+                // of a full stack, C lets one push through and refuses the next.
                 Op::PushPopLoop { addr } => {
                     let exit = rel(pc, *addr).addr();
                     debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
@@ -1318,6 +1319,10 @@ fn run(
                     let body = unsafe { &*pc.wrapping_add(1) };
                     match end_of_run(body, enc, str, s, right_range) {
                         Some(e) => {
+                            if e != s {
+                                push_alt!(exit, s);
+                                top -= 1;
+                            }
                             push_alt!(exit, e);
                             break 'fail;
                         }

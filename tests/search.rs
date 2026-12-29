@@ -202,3 +202,20 @@ fn a_possessive_loop_ends_where_its_characters_do() {
         }
     }
 }
+
+#[test]
+fn a_possessive_loop_on_a_full_stack_meets_the_limit() {
+    // C pushes in each round: the first push on a full stack goes through, the second does not
+    let limit = 200;
+    for (tail, run) in [("b*+", "bb"), ("[bc]*+", "bcb"), ("c*b", "ccb")] {
+        for (n, over) in [(318, false), (319, true)] {
+            let re = compile(&format!("{}{tail}", "a?".repeat(n)));
+            let subject = format!("{}{run}", "a".repeat(n));
+            let mut scratch = Scratch::new();
+            scratch.set_match_stack_limit(limit);
+            let r = re.search_in(&mut scratch, subject.as_bytes(), 0);
+            let want = if over { Err(-15) } else { Ok(true) };
+            assert_eq!(r.map_err(|e| e.code), want, "{tail} {n}");
+        }
+    }
+}
