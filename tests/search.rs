@@ -276,3 +276,16 @@ fn a_pattern_compiled_for_a_text_that_goes_on_does_not_match_at_its_end() {
         }
     }
 }
+
+/// Where a counted loop has taken nothing, C's stack still holds the count, and no more. One entry
+/// decides whether the next loop meets the limit. The answers are the C library's.
+#[test]
+fn a_counted_loop_that_takes_nothing_leaves_its_count_on_the_stack() {
+    let re = compile("a{0,40}(.*)");
+    let subject = [&b"b"[..], &[0xf5; 319]].concat();
+    let mut scratch = Scratch::new();
+    scratch.set_match_stack_limit(200);
+    scratch.set_retry_limit_in_match(100_000);
+    let r = re.search_in(&mut scratch, &subject, 0);
+    assert_eq!(r.map_err(|e| e.code), Err(-15));
+}

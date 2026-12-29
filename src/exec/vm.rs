@@ -1636,7 +1636,8 @@ fn run<const UTF8: bool>(
                     if n < upper {
                         // back to the last `ALT`, which goes on here
                         backtracks!(1);
-                        msa.now.extra -= 2;
+                        // and with it the count of the last time, but not that of `Repeat`
+                        msa.now.extra -= if n == 0 { 1 } else { 2 };
                     }
                     match n - lower {
                         0 => {}
@@ -1646,7 +1647,7 @@ fn run<const UTF8: bool>(
                                 zid: 0,
                                 a: exit.addr(),
                                 b: e - 1,
-                                c: first_extra,
+                                c: first_extra + usize::from(lower == 0),
                             });
                             msa.now.extra -= 1;
                         }
@@ -1995,12 +1996,18 @@ fn run<const UTF8: bool>(
             debug_assert!(ops.as_ptr_range().contains(&pc));
             // SAFETY: the address is that of the operation that pushed the entry.
             // `each` is how many entries C has for a place.
-            let (addr, follow, each) = match unsafe { &*pc } {
+            // `under` is how many it has more under the first place than the entry has.
+            let (addr, follow, each, under) = match unsafe { &*pc } {
                 Op::PushLoop { addr, follow } | Op::PushOrJumpLoop { addr, follow, .. } => {
-                    (*addr, follow, 1)
+                    (*addr, follow, 1, 0)
                 }
-                Op::AnyCharStar { follow } | Op::AnyCharMlStar { follow } => (1, follow, 1),
-                Op::RepeatOne { addr, follow, .. } => (*addr, follow, 2),
+                Op::AnyCharStar { follow } | Op::AnyCharMlStar { follow } => (1, follow, 1, 0),
+                Op::RepeatOne {
+                    addr,
+                    follow,
+                    lower,
+                    ..
+                } => (*addr, follow, 2, usize::from(*lower == 0)),
                 _ => ret!(ONIGERR_STACK_BUG),
             };
             let (lo, hi) = (e.c, e.b);
@@ -2043,6 +2050,8 @@ fn run<const UTF8: bool>(
                         e.b = p - 1;
                         top = top.wrapping_add(1);
                         msa.now.extra += (p - lo) * each - 1;
+                    } else {
+                        msa.now.extra += under;
                     }
                     set_lim!();
                     backtracks!((hi - p) as u64 * u64::from(follow.fails) + 1);
