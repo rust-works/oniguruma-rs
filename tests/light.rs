@@ -274,6 +274,29 @@ fn anchored_patterns() {
     }
 }
 
+/// The end of a round can come with a choice of that round still open. To go back to it is to go
+/// back to the count from before the end. A pattern is only looked at from its second search on.
+#[test]
+fn a_round_that_is_gone_back_into_is_counted_once() {
+    for (p, subject, start, at) in [
+        ("(?:xa*?){1,3}$", "xaxaxa", 0, Some((0, 6))),
+        ("(?:[xy]a*?){2,3}$", "xa", 0, None),
+        (r"(xa??){2}\z", "xa", 0, None),
+        ("(xa++b??){2}$", "xaaxaab", 2, None),
+        ("(x(a)+b??){2}$", "xabxabxab", 0, Some((3, 9))),
+        ("(?:xa+?){2}b", "xaaxaab", 0, Some((0, 7))),
+        (r"((x)a??){2}+\z", "xa", 0, None),
+    ] {
+        let re = Regex::new(p.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let mut scratch = Scratch::new();
+        for _ in 0..3 {
+            let found = search(&re, &mut scratch, subject.as_bytes(), start).unwrap();
+            assert_eq!(found.and_then(|spans| spans[0]), at, "{p}");
+        }
+        agree(&re, p, subject.as_bytes(), 10_000, 0);
+    }
+}
+
 /// What a `Scratch` keeps of the searches before does not change what is found, whichever pattern
 /// they were of.
 #[test]

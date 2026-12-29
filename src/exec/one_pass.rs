@@ -1263,6 +1263,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                     let id = *id as usize;
                     if MODE >= Mode::ALL {
                         back!(COUNT, id, counts[id] as usize, 0, 1);
+                    } else if ways.n != 0 && ways.s == s {
+                        // to go back to one of these would be to go back to the count before
+                        return LEFT;
                     }
                     let range = &reg.repeat_range[id];
                     let n = counts[id] + 1;
