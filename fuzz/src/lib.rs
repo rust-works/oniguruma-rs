@@ -38,6 +38,62 @@ const PIECES: &[&[u8]] = &[
     &[b'a'; 15], &[b'a'; 16], &[b'a'; 17], &[b'a'; 33], &[b'z'; 40], &[b'.'; 31], &[b'.'; 64], &[0xc3; 5], b",", b"@", b"\xf0", b"\xe3",
 ];
 
+/// For patterns that are made by a grammar, so that most are accepted however deep the groups are. In
+/// each list the first is what a zero stands for, and is the plainest.
+#[rustfmt::skip]
+const LEAVES: &[&str] = &["a", "b", "c", "a", "b", "ab", "[ab]", "[^a]", ".", "\\w", "é", "[aé]", "(?i:b)", "\\s", "\\R"];
+/// Without a repeat, which is refused after some of them.
+const PLACES: &[&str] = &["", "^", "$", "\\b", "\\B", "\\A", "\\z", "\\Z", "\\G", "\\K"];
+#[rustfmt::skip]
+const OPENS: &[&str] = &[
+    "(", "(", "(", "(", "(?:", "(?:", "(?>", "(?=", "(?!", "(?<=", "(?i:", "(?(1)", "(?(2)", "(?~",
+];
+#[rustfmt::skip]
+const REFERENCES: &[&str] = &[
+    "\\1", "\\2", "\\3", "\\k<-1>", "(?i:\\1)", "\\g<0>", "\\g<1>", "\\g<2>", "\\g<3>", "\\g<-1>", "\\g<0>", "\\g<1>",
+];
+#[rustfmt::skip]
+const TIMES: &[&str] = &[
+    "", "", "", "", "+", "*", "?", "+", "*", "?", "+?", "*?", "??", "++", "*+", "?+", "{2}", "{1,3}", "{2,}", "{,2}",
+    "{2,3}?", "{0}",
+];
+/// A call mostly has to be one that can be left out.
+const CALL_TIMES: &[&str] = &["?", "?", "?", "??", "*", "{0,2}", "?+", "", ""];
+/// The subjects for them, of few different characters. One piece is long, as texts of up to 256
+/// bytes are searched in another way at first.
+#[rustfmt::skip]
+const FEW: &[&[u8]] = &[
+    b"a", b"b", b"a", b"b", b"c", b"a", b"b", b"c", b"A", b"B", b" ", b"\n", "é".as_bytes(), b"\xff", b"aaaaaaaa", b"abababab",
+    &[b'.'; 260],
+];
+
+fn pick<T: Copy>(from: &[T], b: u8) -> T {
+    from[usize::from(b) % from.len()]
+}
+
+/// A pattern on the way.
+struct Grown {
+    pattern: Vec<u8>,
+    /// How many more parts there can be.
+    left: u8,
+    groups: u8,
+    /// The last group that something refers to: a pattern without it would be refused.
+    needed: u8,
+}
+
+impl Grown {
+    fn add(&mut self, part: &str) {
+        self.pattern.extend(part.bytes());
+        if part == "(" {
+            self.groups += 1;
+        } else if let Some(n) = part.bytes().find(u8::is_ascii_digit) {
+            if !part.starts_with('{') {
+                self.needed = self.needed.max(n - b'0');
+            }
+        }
+    }
+}
+
 pub struct Bytes<'a>(pub &'a [u8]);
 
 impl<'a> Bytes<'a> {
@@ -80,6 +136,65 @@ impl<'a> Bytes<'a> {
             .flat_map(|&b| PIECES[usize::from(b) % PIECES.len()])
             .copied()
             .collect()
+    }
+
+    /// The ways of a group, or of the whole pattern.
+    fn ways(&mut self, to: &mut Grown, depth: u8) {
+        for i in 0..pick(&[1, 2, 1, 2, 3], self.u8()) {
+            if i > 0 {
+                to.pattern.push(b'|');
+            }
+            for _ in 0..pick(&[1, 2, 3, 1, 2, 0], self.u8()) {
+                if to.left == 0 {
+                    return;
+                }
+                to.left -= 1;
+                let times = match self.u8() % 8 {
+                    3..=5 if depth > 0 => {
+                        to.add(pick(OPENS, self.u8()));
+                        self.ways(to, depth - 1);
+                        to.pattern.push(b')');
+                        TIMES
+                    }
+                    6 => {
+                        let reference = pick(REFERENCES, self.u8());
+                        to.add(reference);
+                        if reference.starts_with("\\g") {
+                            CALL_TIMES
+                        } else {
+                            TIMES
+                        }
+                    }
+                    7 => {
+                        to.add(pick(PLACES, self.u8()));
+                        continue;
+                    }
+                    _ => {
+                        to.add(pick(LEAVES, self.u8()));
+                        TIMES
+                    }
+                };
+                to.add(pick(times, self.u8()));
+            }
+        }
+    }
+
+    /// A pattern by the grammar, and a subject for it.
+    fn grown(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let mut to = Grown {
+            pattern: Vec::new(),
+            left: 24,
+            groups: 0,
+            needed: 0,
+        };
+        self.ways(&mut to, 4);
+        for _ in to.groups..to.needed {
+            to.add("(");
+            to.pattern.push(b')');
+        }
+        let n = usize::from(self.u8() % 24);
+        let subject = self.take(n).iter().flat_map(|&b| pick(FEW, b));
+        (to.pattern, subject.copied().collect())
     }
 }
 
@@ -145,8 +260,11 @@ pub fn cases(data: &[u8]) -> Vec<Case> {
         } else {
             1024
         };
-        let pattern = b.pattern(mode & 4 != 0);
-        let subject = b.subject(mode & 8 != 0);
+        let (pattern, subject) = if mode & 0x30 == 0x10 {
+            b.grown()
+        } else {
+            (b.pattern(mode & 4 != 0), b.subject(mode & 8 != 0))
+        };
         let len = subject.len();
         let mut searches = Vec::new();
         for i in 0..4 {
@@ -195,4 +313,24 @@ pub fn cases(data: &[u8]) -> Vec<Case> {
 #[test]
 fn a_byte_reaches_every_token() {
     assert!(TOKENS.len() <= 256 && PIECES.len() <= 256);
+}
+
+#[test]
+fn a_grown_pattern_ends_and_has_its_groups_closed() {
+    let (pattern, subject) = Bytes(&[]).grown();
+    assert_eq!((&pattern[..], &subject[..]), (&b"a"[..], &b""[..]));
+    let mut x = 1u32;
+    for _ in 0..100_000 {
+        let data: Vec<u8> = (0..200)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (x >> 16) as u8
+            })
+            .collect();
+        let (pattern, subject) = Bytes(&data).grown();
+        assert!(pattern.len() < 512 && subject.len() < 24 * 260);
+        // no `(` or `)` in it is one of the text
+        let count = |c| pattern.iter().filter(|&&b| b == c).count();
+        assert_eq!(count(b'('), count(b')'));
+    }
 }
