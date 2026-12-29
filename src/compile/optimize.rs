@@ -1063,7 +1063,10 @@ mod tests {
                 s.iter().any(|c| *c != s[0]),
                 "{s:?}"
             );
-            assert_eq!((s[usize::from(a)], s[usize::from(b)]), (s[want.0], s[want.1]));
+            assert_eq!(
+                (s[usize::from(a)], s[usize::from(b)]),
+                (s[want.0], s[want.1])
+            );
         }
     }
 }
