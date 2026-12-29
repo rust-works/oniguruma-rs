@@ -42,15 +42,15 @@ const PIECES: &[&[u8]] = &[
 /// each list the first is what a zero stands for, and is the plainest.
 #[rustfmt::skip]
 const LEAVES: &[&str] = &["a", "b", "c", "a", "b", "ab", "[ab]", "[^a]", ".", "\\w", "é", "[aé]", "(?i:b)", "\\s", "\\R"];
-/// Without a repeat, which is refused after some of them.
+/// Without a repeat, which is refused after most of them.
 const PLACES: &[&str] = &["", "^", "$", "\\b", "\\B", "\\A", "\\z", "\\Z", "\\G", "\\K"];
 #[rustfmt::skip]
 const OPENS: &[&str] = &[
-    "(", "(", "(", "(", "(?:", "(?:", "(?>", "(?=", "(?!", "(?<=", "(?i:", "(?(1)", "(?(2)", "(?~",
+    "(", "(", "(", "(", "(", "(", "(?:", "(?:", "(?>", "(?=", "(?!", "(?<=", "(?i:", "(?(1)", "(?(2)", "(?~",
 ];
 #[rustfmt::skip]
 const REFERENCES: &[&str] = &[
-    "\\1", "\\2", "\\3", "\\k<-1>", "(?i:\\1)", "\\g<0>", "\\g<1>", "\\g<2>", "\\g<3>", "\\g<-1>", "\\g<0>", "\\g<1>",
+    "\\1", "\\1", "\\2", "\\3", "(?i:\\1)", "\\g<0>", "\\g<0>", "\\g<1>", "\\g<1>", "\\g<2>", "\\g<3>",
 ];
 #[rustfmt::skip]
 const TIMES: &[&str] = &[
@@ -58,13 +58,14 @@ const TIMES: &[&str] = &[
     "{2,3}?", "{0}",
 ];
 /// A call mostly has to be one that can be left out.
-const CALL_TIMES: &[&str] = &["?", "?", "?", "??", "*", "{0,2}", "?+", "", ""];
+#[rustfmt::skip]
+const CALL_TIMES: &[&str] = &["?", "?", "?", "?", "?", "??", "??", "*", "{0,2}", "?+", ""];
 /// The subjects for them, of few different characters. One piece is long, as texts of up to 256
 /// bytes are searched in another way at first.
 #[rustfmt::skip]
 const FEW: &[&[u8]] = &[
-    b"a", b"b", b"a", b"b", b"c", b"a", b"b", b"c", b"A", b"B", b" ", b"\n", "é".as_bytes(), b"\xff", b"aaaaaaaa", b"abababab",
-    &[b'.'; 260],
+    b"a", b"b", b"a", b"b", b"c", b"a", b"b", b"a", b"b", b"c", b"a", b"b", b"a", b"b", b"c", b"ab",
+    b"a", b"b", b"a", b"b", b"c", b"A", b" ", b"\n", "é".as_bytes(), b"\xff", b"aaaaaaaa", b"abababab", &[b'.'; 260],
 ];
 
 fn pick<T: Copy>(from: &[T], b: u8) -> T {
@@ -151,9 +152,13 @@ impl<'a> Bytes<'a> {
                 to.left -= 1;
                 let times = match self.u8() % 8 {
                     3..=5 if depth > 0 => {
-                        to.add(pick(OPENS, self.u8()));
+                        let open = pick(OPENS, self.u8());
+                        to.add(open);
                         self.ways(to, depth - 1);
                         to.pattern.push(b')');
+                        if matches!(open, "(?=" | "(?!" | "(?<=") {
+                            continue;
+                        }
                         TIMES
                     }
                     6 => {
@@ -183,7 +188,8 @@ impl<'a> Bytes<'a> {
     fn grown(&mut self) -> (Vec<u8>, Vec<u8>) {
         let mut to = Grown {
             pattern: Vec::new(),
-            left: 24,
+            // short ones too, as in a long one there is mostly a part that nothing gets past
+            left: pick(&[5, 7, 9, 12, 24], self.u8()),
             groups: 0,
             needed: 0,
         };
