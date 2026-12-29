@@ -358,3 +358,23 @@ fn attempts_past_the_range_meet_the_limits() {
         agree(&re, "", b"xxaxxabaab", retries, 0);
     }
 }
+
+/// Whether a search has made an attempt decides which stack the next one starts with, and so where
+/// that meets the limit for the stack.
+#[test]
+fn a_search_leaves_the_stack_that_it_leaves_in_c() {
+    let dots = "あ1-1".to_string() + &".".repeat(300);
+    for (p, subject) in [("[ab]1", dots.as_bytes()), (r"a\Z", b"a\n\x80")] {
+        let before = Regex::new(p.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let after = Regex::new(b"(?:a|[bc]d)*", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let mut scratch = Scratch::new();
+        scratch.set_retry_limit_in_match(5000);
+        scratch.set_match_stack_limit(100);
+        assert_eq!(search(&before, &mut scratch, subject, 0), Ok(None), "{p}");
+        assert_eq!(
+            search(&after, &mut scratch, &[b'a'; 120], 0),
+            Err(-15),
+            "after {p}"
+        );
+    }
+}

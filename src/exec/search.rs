@@ -455,7 +455,11 @@ pub fn onig_search_with_param(
         return Err(ONIGERR_INVALID_WIDE_CHAR_VALUE);
     }
 
-    if reg.literal != Literal::No && option == ONIG_OPTION_NONE && range == str.len() {
+    // Before what is left of a character after a newline, C looks for the string as well, and can make
+    // an attempt that fails, which leaves its stack.
+    let is_cut =
+        reg.literal == Literal::AtLastLine && str.last().is_some_and(|c| matches!(c, 0x80..=0xbf));
+    if reg.literal != Literal::No && option == ONIG_OPTION_NONE && range == str.len() && !is_cut {
         // Where the string is, is the match: `match_at` would only compare it again. At the end,
         // where C searches backward, there is no room for it.
         let found = if reg.literal == Literal::Anywhere {
@@ -1508,7 +1512,8 @@ fn search_loop(
                     // So do they than one, or whether it is the start of a line. The optimization
                     // goes on from there as it would from here if all are characters of one byte.
                     let is_weak = reg.optimize == OptimizeType::Map || reg.exact.len() == 1;
-                    if can_jump && s < range && (is_weak || reg.is_of_line()) {
+                    // Not before the first attempt: that leaves its stack for the next search.
+                    if can_jump && !is_first && s < range && (is_weak || reg.is_of_line()) {
                         let to = next(s, range);
                         let past = to.saturating_add(reg.dist_min as usize + 1).min(end);
                         can_jump = str[s..past].is_ascii();
