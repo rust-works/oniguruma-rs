@@ -202,3 +202,65 @@ fn a_possessive_loop_ends_where_its_characters_do() {
         }
     }
 }
+
+#[test]
+fn a_possessive_loop_on_a_full_stack_meets_the_limit() {
+    // C pushes in each round: the first push on a full stack goes through, the second does not
+    let limit = 200;
+    for (tail, run) in [("b*+", "bb"), ("[bc]*+", "bcb"), ("c*b", "ccb")] {
+        for (n, over) in [(318, false), (319, true)] {
+            let re = compile(&format!("{}{tail}", "a?".repeat(n)));
+            let subject = format!("{}{run}", "a".repeat(n));
+            let mut scratch = Scratch::new();
+            scratch.set_match_stack_limit(limit);
+            let r = re.search_in(&mut scratch, subject.as_bytes(), 0);
+            let want = if over { Err(-15) } else { Ok(true) };
+            assert_eq!(r.map_err(|e| e.code), want, "{tail} {n}");
+        }
+    }
+}
+
+/// What is needed is not always where an attempt with a look-behind has found it: in a character
+/// that can end after the start. The answers are the C library's.
+#[test]
+fn a_look_behind_from_inside_a_character() {
+    let re = compile(r"\G(?<=[[:^digit:]])İ");
+    let mut scratch = Scratch::new();
+    let subject = "iGİİ".as_bytes();
+    // the first leaves a stack, which the others go on with
+    for (start, found) in [(2, true), (3, false), (4, true), (3, false), (5, false)] {
+        let r = re.search_in(&mut scratch, subject, start);
+        assert_eq!(r.map_err(|e| e.code), Ok(found), "{start}");
+    }
+}
+
+/// C takes the newline to be the last character when only what is left of one comes after it.
+#[test]
+fn a_last_line_that_ends_in_a_cut_off_character() {
+    let re = compile(r"(?:a|)(?<=(?i:k)|a)a\Z");
+    let subject = b"\x80aaaaaaaaaaaaaaaaaa\xe3\x81\xf0\x9faaaaaaaaaaaaaaaaaaaa\n\xa9";
+    let mut scratch = Scratch::new();
+    scratch.set_retry_limit_in_match(3);
+    let r = re.search_in(&mut scratch, subject, 0);
+    assert_eq!(r.map_err(|e| e.code), Err(-17));
+}
+
+/// Backward from a character that is cut off, an attempt may look past the end of the text. A long
+/// run has to end where a short one does. The answers are the C library's.
+#[test]
+fn a_backward_search_from_a_cut_off_character() {
+    use oniguruma_rs::exec::{onig_search_with_param, MatchParam};
+    use oniguruma_rs::{compile::onig_new, enc::Encoding, syntax::ONIG_SYNTAX_PERL_NG};
+    for pattern in [".*+.", "k*+k", "[a-z]*+[a-z]"] {
+        let option = ONIG_OPTION_CAPTURE_GROUP;
+        let enc = Encoding::Utf8;
+        let re = onig_new(pattern.as_bytes(), option, enc, &ONIG_SYNTAX_PERL_NG, 0).unwrap();
+        for n in [3, 15, 16, 17, 31, 40, 70] {
+            let mut subject = vec![b'k'; n];
+            subject.push(0xf0);
+            let mut mp = MatchParam::new();
+            let r = onig_search_with_param(&re, &subject, n, 0, None, 0, &mut mp);
+            assert_eq!(r, Ok(None), "{pattern} {n}");
+        }
+    }
+}

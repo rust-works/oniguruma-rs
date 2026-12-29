@@ -1378,7 +1378,8 @@ fn run<const UTF8: bool>(
                 }
 
                 // The same with a `Pop` after the step: each round leaves the stack as it was, so
-                // only the last `ALT` is pushed.
+                // only the last `ALT` is pushed, and the first: where the limit is below the size
+                // of a full stack, C lets one push through and refuses the next.
                 Op::PushPopLoop { addr } => {
                     let exit = rel(pc, *addr).addr();
                     debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
@@ -1386,6 +1387,10 @@ fn run<const UTF8: bool>(
                     let body = unsafe { &*pc.wrapping_add(1) };
                     match end_of_run(body, enc, str, s, right_range) {
                         Some(e) => {
+                            if e != s {
+                                push_alt!(exit, s);
+                                top = top.wrapping_sub(1);
+                            }
                             push_alt!(exit, e);
                             break 'fail;
                         }
@@ -2584,6 +2589,22 @@ pub(super) fn ascii_of(body: &Op) -> Option<(&Ascii, u32)> {
 /// How many bytes to look at one at a time before looking at many at a time.
 const NEAR: usize = 16;
 
+/// The first place from `s` on that has a byte of `stop`, or `right_range`, which is past the end
+/// of the text in a backward search from a character that is cut off there.
+fn find_stop(stop: &BitSet, str: &[u8], s: usize, right_range: usize) -> usize {
+    let end = right_range.min(str.len());
+    let rest = str.get(s..end).unwrap_or(&[]);
+    if let Some(i) = simd::find(stop, rest) {
+        return s + i;
+    }
+    let past = s + rest.len();
+    if past < right_range && !bitset_at(stop, u32::from(byte(str, past))) {
+        // they are all the same there
+        return right_range;
+    }
+    past
+}
+
 /// The first place from `s` on that has no ASCII character of `set`, as `ascii_of` gives it, or
 /// `right_range`.
 #[inline(always)]
@@ -2602,8 +2623,7 @@ pub(super) fn skip_ascii(
         for (w, &bits) in stop.iter_mut().zip(set) {
             *w = !(bits ^ invert);
         }
-        let rest = str.get(s..right_range).unwrap_or(&[]);
-        s + simd::find(&stop, rest).unwrap_or(rest.len())
+        find_stop(&stop, str, s, right_range)
     }
 
     let near = right_range.min(s + NEAR);
@@ -2629,8 +2649,7 @@ pub(super) fn skip_byte(c: u8, str: &[u8], mut s: usize, right_range: usize) -> 
     fn far(c: u8, str: &[u8], s: usize, right_range: usize) -> usize {
         let mut stop: BitSet = [!0; BITSET_REAL_SIZE];
         bitset_clear_bit(&mut stop, u32::from(c));
-        let rest = str.get(s..right_range).unwrap_or(&[]);
-        s + simd::find(&stop, rest).unwrap_or(rest.len())
+        find_stop(&stop, str, s, right_range)
     }
 
     let near = right_range.min(s + NEAR);

@@ -510,8 +510,11 @@ pub fn onig_search_with_param(
     };
     // Where only the one at the start of the text can match, and there is a stack from a search
     // before, a search that fails leaves nothing. The attempt can then as well be made as looking
-    // whether what it needs is there, unless it could go back and try more.
+    // whether what it needs is there, unless it could go back and try more. Not with a look-behind:
+    // in a character, or after one that is cut off, that can end after the start, and then what is
+    // needed is not where C looks for it.
     if let (Some(way), true) = (one_pass, is_at_begin && mp.stack.has_kept()) {
+        let way = if way.goes_back { None } else { Some(way) };
         if reg.optimize != OptimizeType::None
             && ((str.len() - start) as i64) < i64::from(reg.threshold_len)
         {
@@ -520,7 +523,7 @@ pub fn onig_search_with_param(
         if can_start_at(reg, mp, &str[start..]) == Some(false) {
             return Ok(None);
         }
-        if way.mode < Mode::ALL {
+        if let Some(way) = way.filter(|way| way.mode < Mode::ALL) {
             let area = Area {
                 from: start,
                 start,
@@ -604,6 +607,8 @@ pub fn onig_search_with_param(
     if let (OptimizeType::Map, Some(way)) = (reg.optimize, one_pass) {
         if reg.anchor == 0
             && start < range
+            // see above
+            && !way.goes_back
             && reg.dist_max != INFINITE_LEN
             && reg.options & ONIG_OPTION_FIND_LONGEST == 0
             && (str.len() - start) as i64 >= i64::from(reg.threshold_len)

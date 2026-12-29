@@ -454,7 +454,14 @@ mod x86 {
         }
     }
 
+    /// CPUID cannot be used in an SGX enclave.
+    #[cfg(target_env = "sgx")]
+    fn detect() -> u8 {
+        NEITHER
+    }
+
     // `__cpuid` is a safe function in newer versions of Rust.
+    #[cfg(not(target_env = "sgx"))]
     #[allow(unused_unsafe)]
     #[cold]
     fn detect() -> u8 {
