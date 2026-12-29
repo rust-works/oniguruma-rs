@@ -529,11 +529,11 @@ fn a_string_after_what_cannot_match() {
     let subject = format!("c{}", "a".repeat(26));
     for pattern in [
         r"\A(?=(?:.|.)*b)((?<!))\1c",
-        r"\A(?=(?:.|.)*b)((?!))\1c",
-        r"\G(?=(?:.|.)*b)((?!))\1c",
-        r"(?=(?:.|.)*b)((?!))\1c",
-        r"\A(?=(?:.|.)*b)((?!))\1[cd]",
-        r"\A(?=(?:.|.)*b)((?!))\g<1>\1c",
+        r"^(?=(?:.|.)*b)((?<!))\1c",
+        r"\G(?=(?:.|.)*b)((?<!))\1c",
+        r"(?=(?:.|.)*b)((?<!))\1c",
+        r"\A(?=(?:.|.)*b)((?<!))\1[cd]",
+        r"\A(?=(?:.|.)*b)((?<!))\g<1>\1c",
     ] {
         let re = compile(pattern, ONIG_OPTION_CAPTURE_GROUP).unwrap();
         for retries in [10, 1000, 100_000] {
