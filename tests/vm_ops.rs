@@ -67,6 +67,9 @@ const PATTERNS: &[&str] = &[
     "(?I)\\w",
     "(?W:\\w\\b)",
     "a.b?c*d+e{1,2}",
+    "a{0,40}b",
+    "[ab]{3,5}c",
+    "(?:ab){2,}?c",
 ];
 
 const SUBJECTS: &[&str] = &[
@@ -100,7 +103,10 @@ fn every_operation_runs() {
             };
             compiled += 1;
             for s in SUBJECTS {
-                for start in [0, 1] {
+                // a limit for the retries of a search leaves all to the matcher that has no bounds
+                // checks
+                for (start, retries) in [(0, 0), (0, 100_000), (1, 100_000)] {
+                    scratch.set_retry_limit_in_search(retries);
                     matched +=
                         usize::from(re.search_in(&mut scratch, s.as_bytes(), start) == Ok(true));
                 }

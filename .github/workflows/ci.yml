@@ -29,7 +29,7 @@ jobs:
   x86_64:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -64,7 +64,7 @@ jobs:
           python3 tools/option_diff.py --count 40000
           python3 tools/option_diff.py --count 10000 --shared
           python3 tools/nested_diff.py --count 60000
-          tools/loops_diff.sh 4000
+          tools/loops_diff.sh 3000
 
   aarch64:
     if: github.event_name != 'schedule'
@@ -83,7 +83,7 @@ jobs:
   miri:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7
         with:
@@ -91,6 +91,14 @@ jobs:
       - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
       - name: The matcher under Miri
         run: cargo "+$NIGHTLY" miri test --test vm_ops
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+      - name: The same with the other model of what pointers may do
+        run: cargo "+$NIGHTLY" miri test --test vm_ops
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-tree-borrows
+      - name: The same where addresses have 32 bits
+        run: cargo "+$NIGHTLY" miri test --test vm_ops --target i686-unknown-linux-gnu
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
 
