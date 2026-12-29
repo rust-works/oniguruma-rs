@@ -530,6 +530,12 @@ fn run<const UTF8: bool>(
             lim = msa.stack.buf.as_mut_ptr().wrapping_add(room);
         }};
     }
+    // Whether there is no room for `$n` entries more.
+    macro_rules! lacks_room {
+        ($n:expr) => {
+            $n > entries_between(top.addr(), lim.addr())
+        };
+    }
     macro_rules! full {
         () => {
             top.addr() >= lim.addr()
@@ -636,7 +642,7 @@ fn run<const UTF8: bool>(
     macro_rules! push_run {
         ($lo:expr, $hi:expr, $used:expr, $exit:expr) => {{
             let (lo, hi, used): (usize, usize, usize) = ($lo, $hi, $used);
-            if used * size_of::<Entry>() > lim.addr().saturating_sub(top.addr()) {
+            if lacks_room!(used) {
                 grow!(used);
             }
             let n = hi - lo;
@@ -666,7 +672,7 @@ fn run<const UTF8: bool>(
     macro_rules! push_chars {
         ($lo:expr, $e:expr, $n:expr, $exit:expr) => {{
             let (lo, e, n): (usize, usize, usize) = ($lo, $e, $n);
-            if n * size_of::<Entry>() > lim.addr().saturating_sub(top.addr()) {
+            if lacks_room!(n) {
                 make_room!(n);
             }
             let is_one = n == 1;
@@ -732,7 +738,7 @@ fn run<const UTF8: bool>(
             } else {
                 $first.at_end
             }
-            || usize::from($first.room) * size_of::<Entry>() > lim.addr().saturating_sub(top.addr())
+            || lacks_room!(usize::from($first.room))
         };
     }
 
@@ -1623,8 +1629,9 @@ fn run<const UTF8: bool>(
                     };
 
                     let n = e - s;
-                    let pushed = n + 1 + (n + usize::from(n < upper)).saturating_sub(lower);
-                    if pushed * size_of::<Entry>() > lim.addr().saturating_sub(top.addr()) {
+                    let alts = (n + usize::from(n < upper)).saturating_sub(lower);
+                    let pushed = (n + 1).saturating_add(alts);
+                    if lacks_room!(pushed) {
                         grow!(pushed);
                     }
                     if n < lower {
@@ -2071,6 +2078,16 @@ fn run<const UTF8: bool>(
     }
 
     ret!(msa.now.best_len)
+}
+
+/// How many entries there is room for from the address `top` up to `lim`, which can be below it.
+///
+/// To compare with that, and not the bytes of so many entries with the bytes that there are: where
+/// addresses have 32 bits, a text can be so long that the entries for a run in it are more bytes
+/// than a `usize` can say.
+#[inline(always)]
+fn entries_between(top: usize, lim: usize) -> usize {
+    lim.saturating_sub(top) / size_of::<Entry>()
 }
 
 /// `Stack::grow` for `n` entries of C's above the `top` first ones.
@@ -2768,5 +2785,16 @@ mod tests {
             let word = Encoding::Utf8.is_mbc_word(&[c], 0, 1);
             assert_eq!(ascii_word(c), word, "{c:#x}");
         }
+    }
+
+    /// As many entries as are 2^32 bytes, or 2^64, and a few: the bytes would be few.
+    #[test]
+    fn room_is_counted_in_entries() {
+        let size = size_of::<Entry>();
+        let n = usize::MAX / size + 2;
+        assert!(n.wrapping_mul(size) < 2 * size);
+        assert_eq!(entries_between(4096, 4096 + 100 * size), 100);
+        assert!(n > entries_between(4096, 4096 + 100 * size));
+        assert_eq!(entries_between(4096 + size, 4096), 0);
     }
 }

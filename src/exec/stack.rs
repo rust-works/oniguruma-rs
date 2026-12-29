@@ -185,7 +185,8 @@ impl Stack {
     #[inline(never)]
     pub(super) fn grow(&mut self, n: usize, limit: u32) -> Result<(), i32> {
         let mut at = self.top + self.extra;
-        let end = at + n;
+        // not more than there can be, which `double` refuses
+        let end = at.saturating_add(n);
         while at < end {
             if at >= self.cap {
                 self.double(limit)?;
@@ -226,5 +227,22 @@ impl Stack {
         }
         self.cap = n;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn more_entries_than_there_can_be_are_an_error() {
+        for (limit, error) in [(0, ONIGERR_MEMORY), (1000, ONIGERR_MATCH_STACK_LIMIT_OVER)] {
+            let mut stack = Stack::default();
+            stack.search_start(0);
+            stack.match_start();
+            assert_eq!(stack.grow(1, limit), Ok(()));
+            stack.top = 1;
+            assert_eq!(stack.grow(usize::MAX, limit), Err(error));
+        }
     }
 }
