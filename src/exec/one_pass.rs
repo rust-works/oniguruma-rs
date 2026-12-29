@@ -256,15 +256,43 @@ struct Calls {
 #[inline]
 fn start_of(back: &[Back], num: u32) -> Option<usize> {
     let mut level = 0;
-    for e in back.iter().rev().filter(|e| e.kind >> KIND_BITS == num) {
-        match e.kind & KIND {
-            END | END_MARK => level += 1,
-            START if level == 0 => return Some(e.a),
-            START => level -= 1,
-            _ => {}
+    let mut k = back.len();
+    while let Some(e) = k.checked_sub(1).and_then(|k| back.get(k)) {
+        k -= 1;
+        if e.kind == RETURN {
+            // As many have ended in the call as have started.
+            k = k.min(e.b);
+        } else if e.kind >> KIND_BITS == num {
+            match e.kind & KIND {
+                END | END_MARK => level += 1,
+                START if level == 0 => return Some(e.a),
+                START => level -= 1,
+                _ => {}
+            }
         }
     }
     None
+}
+
+/// For `(?:[^()]|\g<0>)*` at `i`, a loop of `PushIfPeekNext`, `PushSet` and a class: how many
+/// characters of `rest` it takes one after another without a way back that could match, neither
+/// out of the loop, which only `c` can start, nor to the other branch. C pushes one for each.
+#[inline(always)]
+fn rounds(ops: &[Op], i: usize, c: u8, rest: &[u8]) -> usize {
+    let (Some(Op::PushSet { other: Some(d), .. }), Some(op)) = (ops.get(i + 1), ops.get(i + 2))
+    else {
+        return 0;
+    };
+    let (bs, next, is_not) = match op {
+        Op::CClass { bs, next } => (bs, next, false),
+        Op::CClassNot { bs, next } => (bs, next, true),
+        _ => return 0,
+    };
+    if after(i + 2, *next) != i {
+        return 0;
+    }
+    let takes = |&b: &u8| b < 0x80 && b != c && b != *d && bitset_at(bs, u32::from(b)) != is_not;
+    rest.iter().take_while(|b| takes(b)).count()
 }
 
 /// How many of those there is room for, or as many as C's stack has: that is 160 at first, and what a
@@ -1217,8 +1245,34 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                 }
                 Op::PushIfPeekNext { addr, c } if MODE >= Mode::ALL => {
                     if s < end && byte(str, s) == *c {
+                        if let (Mode::ALL, Some(Op::PushSet { first, other, .. })) =
+                            (MODE, ops.get(i + 1))
+                        {
+                            if other.is_some_and(|d| d != *c)
+                                && !bitset_at(&first.set, u32::from(*c))
+                            {
+                                // neither way of that can match, and this is the last
+                                others += u64::from(first.fails) + 2;
+                                i = i.wrapping_add_signed(*addr as isize);
+                                continue;
+                            }
+                        }
                         pushed += 1;
                         other_way!(i.wrapping_add_signed(*addr as isize));
+                    } else if MODE == Mode::ALL {
+                        let n = rounds(ops, i, *c, str.get(s..).unwrap_or_default());
+                        if n != 0 {
+                            s += n;
+                            pushed += n;
+                            others += n as u64;
+                            let n = u32::try_from(n).unwrap_or(u32::MAX);
+                            height = height.saturating_add(n);
+                            if height as usize > bounds.stack {
+                                return LEFT;
+                            }
+                            // here again, where the next character may be `c`
+                            continue;
+                        }
                     }
                     i += 1;
                 }
@@ -1236,7 +1290,10 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                     other_way!(i.wrapping_add_signed(*addr as isize));
                     i += 1;
                 }
-                Op::PushSet { addr, first } | Op::PushMem { addr, first, .. } => {
+                Op::PushSet { addr, first, other }
+                | Op::PushMem {
+                    addr, first, other, ..
+                } => {
                     let starts = if s < end {
                         bitset_at(&first.set, u32::from(byte(str, s)))
                     } else {
@@ -1259,7 +1316,17 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                             continue;
                         }
                         pushed += 1;
-                        other_way!(exit);
+                        match other {
+                            Some(c) if MODE == Mode::ALL && (s >= end || byte(str, s) != *c) => {
+                                // C pushes it, and comes back to it for nothing
+                                others += 1;
+                                height += 1;
+                                if height as usize > bounds.stack {
+                                    return LEFT;
+                                }
+                            }
+                            _ => other_way!(exit),
+                        }
                         i += 1;
                         if let (true, Op::PushMem { num, .. }) = (MODE >= Mode::ALL, op) {
                             // the operation after it, which starts the group
@@ -1275,6 +1342,10 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                             1
                         };
                         failed_for_all!(fails);
+                        if MODE == Mode::ALL && other.is_some_and(|c| s >= end || byte(str, s) != c)
+                        {
+                            fail!();
+                        }
                         i = exit;
                     }
                 }

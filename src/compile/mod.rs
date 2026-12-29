@@ -496,11 +496,13 @@ mod tests {
                 Op::PushSet {
                     addr,
                     first: Follow::default(),
+                    other: None,
                 },
                 Op::PushMem {
                     addr,
                     num: 0,
                     first: Follow::default(),
+                    other: None,
                 },
                 Op::PushStr1 {
                     addr,

@@ -10,6 +10,9 @@ use crate::types::*;
 /// The bytes below 0x80 of `Op::Word`.
 const ASCII_WORD: [u32; 4] = [0, 0x03ff_0000, 0x87ff_fffe, 0x07ff_fffe];
 
+/// How many entries the way that `other` of `Op::PushSet` is about can push before it fails.
+pub(super) const OTHER_ROOM: u16 = 3;
+
 /// The bytes that `op` can succeed on, and maybe others, if it is one that fails on some: it then
 /// looks at the byte before it does anything else.
 pub(super) fn first_bytes(op: &Op) -> Option<BitSet> {
@@ -110,6 +113,13 @@ impl Program {
         for i in 0..self.ops.len() {
             self.skip_jump(i);
         }
+        // but for those of the loops that are made one operation
+        let has_pop = (0..self.ops.len()).any(|i| {
+            self.ops[i] == Op::Pop && !i.checked_sub(2).is_some_and(|i| {
+                matches!(&self.ops[i..], [Op::Push { .. }, body, Op::Pop, Op::Jump { addr: -3 }, ..]
+                        if takes_one(body))
+            })
+        });
         for i in 0..self.ops.len() {
             match self.ops[i] {
                 Op::PushOrJumpExact1 { addr, c } => {
@@ -140,7 +150,7 @@ impl Program {
                     }
                 }
                 Op::Push { addr } => {
-                    let Some(op) = self.push_and_more(i, addr) else {
+                    let Some(op) = self.push_and_more(i, addr, has_pop) else {
                         continue;
                     };
                     let is_loop = matches!(op, Op::PushLoop { .. } | Op::PushPopLoop { .. });
@@ -154,7 +164,7 @@ impl Program {
                     // once for an alternation: the other branches get none
                     for b in branches {
                         if let Op::Push { addr } = self.ops[b] {
-                            if let Some(op) = self.push_and_more(b, addr) {
+                            if let Some(op) = self.push_and_more(b, addr, has_pop) {
                                 self.ops[b] = op;
                             }
                         }
@@ -267,6 +277,15 @@ impl Program {
                 first
             }
             Op::Jump { addr } => self.first(target(at, addr, len)?, left)?,
+            // It fails here if there are too many calls already, which has to come to the same.
+            Op::Call { addr } => {
+                let mut first = self.first(addr, left)?;
+                if first.fails != 1 || first.mem_end != 0 {
+                    return None;
+                }
+                first.room += 1;
+                first
+            }
             Op::PushOrJumpExact1 { addr, c }
             | Op::PushOrJumpLoop { addr, c, .. }
             | Op::PushOrJumpMem { addr, c, .. } => {
@@ -358,7 +377,7 @@ impl Program {
     }
 
     /// What to make of the `Push` at `i` and the operation after it.
-    fn push_and_more(&self, i: usize, addr: i32) -> Option<Op> {
+    fn push_and_more(&self, i: usize, addr: i32, has_pop: bool) -> Option<Op> {
         let body = self.ops.get(i + 1)?;
         if takes_one(body) {
             match self.ops.get(i + 2..) {
@@ -381,10 +400,35 @@ impl Program {
             return None;
         }
         first.room += 1;
+        // `Pop` takes the last entry off, and that has to be there
+        let other = target(i, addr, self.ops.len())
+            .filter(|_| !has_pop)
+            .and_then(|to| self.only_byte(to));
         if let Op::MemStartPush { num } = *body {
-            return Some(Op::PushMem { addr, num, first });
+            return Some(Op::PushMem {
+                addr,
+                num,
+                first,
+                other,
+            });
         }
-        Some(Op::PushSet { addr, first })
+        Some(Op::PushSet { addr, first, other })
+    }
+
+    /// The byte without which what comes at `at` fails, once, after no more than `OTHER_ROOM`
+    /// entries, if there is one.
+    fn only_byte(&self, mut at: usize) -> Option<u8> {
+        for _ in 0..=OTHER_ROOM {
+            at = match *self.ops.get(at)? {
+                Op::Str1 { c, .. } | Op::Str2 { c, .. } => return Some(c),
+                Op::Str { ref s, .. } => return s.first().copied(),
+                Op::Jump { addr } => target(at, addr, self.ops.len())?,
+                Op::Call { addr } => addr,
+                Op::MemStartPush { .. } => at + 1,
+                _ => return None,
+            };
+        }
+        None
     }
 
     /// The table for the alternation, or the like, that starts at `i`, if it has more than two

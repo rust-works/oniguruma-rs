@@ -1440,7 +1440,7 @@ fn run<const UTF8: bool>(
                     continue 'vm;
                 }
 
-                Op::PushSet { addr, first } => {
+                Op::PushSet { addr, first, .. } => {
                     let to = rel(pc, *addr);
                     if can_start!(first) {
                         push_alt!(to.addr(), s);
@@ -1452,7 +1452,9 @@ fn run<const UTF8: bool>(
                     continue 'vm;
                 }
 
-                Op::PushMem { addr, num, first } => {
+                Op::PushMem {
+                    addr, num, first, ..
+                } => {
                     let to = rel(pc, *addr);
                     if can_start!(first) {
                         push_alt!(to.addr(), s);

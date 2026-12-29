@@ -5,7 +5,7 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
-use super::fuse::{first_bytes, takes_one, target};
+use super::fuse::{first_bytes, takes_one, target, OTHER_ROOM};
 use super::{CheckPositionType, Literal, Next, Op, OptimizeType, Program, NOT_FIRST_MATCH};
 use crate::enc::unicode::words_below_256;
 use crate::enc::Encoding;
@@ -644,8 +644,20 @@ impl Program {
                 | Op::AnyCharStar { follow }
                 | Op::AnyCharMlStar { follow }
                 | Op::RepeatOne { follow, .. }
-                | Op::PushSet { first: follow, .. }
-                | Op::PushMem { first: follow, .. } => room = room.max(follow.room),
+                | Op::PushSet {
+                    first: follow,
+                    other: None,
+                    ..
+                }
+                | Op::PushMem {
+                    first: follow,
+                    other: None,
+                    ..
+                } => room = room.max(follow.room),
+                Op::PushSet { first, .. } | Op::PushMem { first, .. } => {
+                    // and the way out of a loop
+                    room = room.max(first.room).max(OTHER_ROOM + 1);
+                }
                 op if is_test(op) => {}
                 Op::End
                 | Op::CheckPosition {

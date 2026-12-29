@@ -174,15 +174,19 @@ pub enum Op {
     /// A `Push` with what is known of what comes after it, the `ALT` included. This and the
     /// three below are made by `Regex::specialize` as well, and leave the other operations
     /// where they are.
+    ///
+    /// `other`: the byte without which the `ALT` fails, once, and leaves nothing.
     PushSet {
         addr: i32,
         first: Follow,
+        other: Option<u8>,
     },
     /// The same with the `MemStartPush` after it.
     PushMem {
         addr: i32,
         num: i32,
         first: Follow,
+        other: Option<u8>,
     },
     /// `PushOrJumpExact1`, the `MemStartPush` after it, and the `Str1` of the byte, if that is
     /// next.
