@@ -33,7 +33,29 @@ fn fill<T: Copy>(x: &mut [T], v: T) {
         [a, b] => (*a, *b) = (v, v),
         [a, b, c] => (*a, *b, *c) = (v, v, v),
         [a, b, c, d] => (*a, *b, *c, *d) = (v, v, v, v),
+        _ => fill_more(x, v),
+    }
+}
+
+/// `fill` where there are more, out of the way of the others.
+#[inline(never)]
+fn fill_more<T: Copy>(x: &mut [T], v: T) {
+    match x.len() {
+        4..=8 => fill_ends::<T, 4>(x, v),
+        9..=16 => fill_ends::<T, 8>(x, v),
+        // which is a call that takes some time to begin
         _ => x.fill(v),
+    }
+}
+
+/// The first `N` and the last `N`, which are all where there are no more than twice as many.
+#[inline(always)]
+fn fill_ends<T: Copy, const N: usize>(x: &mut [T], v: T) {
+    if let Some(a) = x.first_chunk_mut::<N>() {
+        *a = [v; N];
+    }
+    if let Some(b) = x.last_chunk_mut::<N>() {
+        *b = [v; N];
     }
 }
 
@@ -89,6 +111,79 @@ pub struct MatchParam {
     pub(crate) mem: Vec<[usize; 2]>,
     /// For `one_pass`.
     pub(crate) light: one_pass::Work,
+    /// For `search`: whether to try first where a search starts.
+    pub(crate) guess: Guess,
+}
+
+/// What is likely to be of use in a search, from the searches before: to try first where it starts,
+/// and the light matcher. The answers do not depend on it, only how soon they are found.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Guess {
+    /// How often in a row it was not there; above `MOST` also the searches it was not tried in.
+    wrong: u8,
+    /// For each search that the light matcher has left where it started `LEFT`, less one for each
+    /// search since. From `MANY` on also how many of the next searches are not for it,
+    left: u8,
+    /// of the `Regex` of this address.
+    of: usize,
+}
+
+impl Guess {
+    /// After so many it is not tried,
+    const MOST: u8 = 2;
+    /// but once in about so many searches.
+    const AGAIN: u8 = 32;
+
+    #[inline(always)]
+    pub(crate) fn is_good(&mut self) -> bool {
+        if self.wrong < Self::MOST {
+            return true;
+        }
+        self.wrong += 1;
+        if self.wrong > Self::AGAIN {
+            self.wrong = Self::MOST - 1;
+        }
+        false
+    }
+
+    /// Whether the light matcher is to try. It is not where it has mostly left all to the general
+    /// one, which then does it all again.
+    #[inline(always)]
+    pub(crate) fn is_light(&mut self, reg: &Regex) -> bool {
+        self.left == 0 || self.is_light_again(reg)
+    }
+
+    const LEFT: u8 = 3;
+    const MANY: u8 = 5;
+
+    #[cold]
+    #[inline(never)]
+    fn is_light_again(&mut self, reg: &Regex) -> bool {
+        if self.of != core::ptr::from_ref(reg).addr() {
+            self.left = 0;
+            return true;
+        }
+        self.left -= 1;
+        self.left < Self::MANY
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn light_left_it(&mut self, reg: &Regex) {
+        let of = core::ptr::from_ref(reg).addr();
+        if self.of != of {
+            (self.of, self.left) = (of, 0);
+        }
+        self.left += Self::LEFT;
+        if self.left >= Self::MANY {
+            self.left = Self::MANY + Self::AGAIN;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn was(&mut self, right: bool) {
+        self.wrong = if right { 0 } else { self.wrong + 1 };
+    }
 }
 
 impl Default for MatchParam {
@@ -101,6 +196,7 @@ impl Default for MatchParam {
             stack: Stack::default(),
             mem: Vec::new(),
             light: one_pass::Work::default(),
+            guess: Guess::default(),
         }
     }
 }

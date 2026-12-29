@@ -67,6 +67,25 @@ pub(super) fn takes_one(op: &Op) -> bool {
     )
 }
 
+/// What two ways can go on with, of which the second is tried when the first has failed. With the
+/// `room` of the one that needs more.
+fn either(first: Follow, then: Follow) -> Option<Follow> {
+    if first.mem_end != 0 && then.mem_end != 0 && first.mem_end != then.mem_end {
+        return None;
+    }
+    let mut set = first.set;
+    for (w, t) in set.iter_mut().zip(then.set) {
+        *w |= t;
+    }
+    Some(Follow {
+        set,
+        at_end: first.at_end || then.at_end,
+        mem_end: first.mem_end | then.mem_end,
+        fails: first.fails + then.fails,
+        room: first.room.max(then.room),
+    })
+}
+
 /// `i + addr`, if it is a place in a program of `len` operations.
 pub(super) fn target(i: usize, addr: i32, len: usize) -> Option<usize> {
     let to = i.wrapping_add_signed(addr as isize);
@@ -219,6 +238,34 @@ impl Program {
                 first.room += 1;
                 first
             }
+            // what they push is no way back, and tells nothing once it is off again
+            Op::Mark { .. } => {
+                let mut first = self.first(at + 1, left)?;
+                first.room += 1;
+                first
+            }
+            // It fails here or at the next operation, which has to come to the same.
+            Op::WordBoundary { .. } | Op::NoWordBoundary { .. } | Op::BeginBuf | Op::BeginLine => {
+                let first = self.first(at + 1, left)?;
+                if first.fails != 1 || first.mem_end != 0 {
+                    return None;
+                }
+                first
+            }
+            // the count, and where it can be 0 a way back
+            Op::Repeat { id, addr }
+            | Op::RepeatNg { id, addr }
+            | Op::RepeatOne { id, addr, .. } => {
+                let range = self.repeat_range.get(usize::try_from(id).ok()?)?;
+                let body = self.first(at + 1, left)?;
+                let mut first = if range.lower == 0 {
+                    either(body, self.first(target(at, addr, len)?, left)?)?
+                } else {
+                    body
+                };
+                first.room += 2;
+                first
+            }
             Op::Jump { addr } => self.first(target(at, addr, len)?, left)?,
             Op::PushOrJumpExact1 { addr, c }
             | Op::PushOrJumpLoop { addr, c, .. }
@@ -235,19 +282,13 @@ impl Program {
             | Op::PushTable { addr, .. }
             | Op::PushLoop { addr, .. }
             | Op::PushPopLoop { addr } => {
-                let mut first = self.first(at + 1, left)?;
+                let first = self.first(at + 1, left)?;
                 let then = self.first(target(at, addr, len)?, left)?;
-                if first.mem_end != 0 && then.mem_end != 0 && first.mem_end != then.mem_end {
-                    return None;
+                let room = (first.room + 1).max(then.room);
+                Follow {
+                    room,
+                    ..either(first, then)?
                 }
-                for (w, t) in first.set.iter_mut().zip(then.set) {
-                    *w |= t;
-                }
-                first.at_end |= then.at_end;
-                first.mem_end |= then.mem_end;
-                first.fails += then.fails;
-                first.room = (first.room + 1).max(then.room);
-                first
             }
             ref op => Follow {
                 set: first_bytes(op)?,

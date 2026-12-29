@@ -45,7 +45,12 @@ What is done in another way than in C, and where it is argued that nobody can te
   `match_at` makes it again, if a count could come near a limit or it meets something that it does not know. Its modes, `Mode`, are
   `NONE` (no failure can lead to a match, so there is nothing to go back to), `SOME`, `ALL` (goes back as C does, over fewer entries) and
   `KNOWN` (`ALL` after 50 returns in an attempt: what has failed at a place is remembered with what it cost, so that `(a+)+b`
-  is linear; it still ends with the error of the retry limit where C does).
+  is linear; it still ends with the error of the retry limit where C does). An attempt that fails goes on with the next place
+  itself (`More`) if one is likely to be near.
+- **What the searches before were like** (`Guess` in `src/exec/mod.rs`): whether to try first where a search starts, and whether the light
+  matcher is of use, is taken from what became of it in the last searches with the same `Scratch`. Only the time depends on it.
+- **Near an anchor** (`lacks_exact` in `src/exec/search.rs`): what the optimization looks for is first looked for in the few bytes that the
+  anchor leaves, before the anchor is applied as in C.
 - **Fused operations** (`src/compile/fuse.rs`): a loop over one character is one step, a branch that the next byte rules out is not
   pushed, and an alternation of many branches goes to the first that can match. A fused operation stays where the first of those it stands
   for is, the others stay behind it, and `tools/compile_dump.rs` prints them as C's. `Program::verify` checks each kind.

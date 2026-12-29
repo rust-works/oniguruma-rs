@@ -231,3 +231,88 @@ fn strings_at_the_end_of_the_last_line() {
         assert_eq!(found, Ok(span.map(|_| vec![span])), "{pattern} {subject:?}");
     }
 }
+
+/// What a search needs is not there, close to an anchor, and the ends of texts that are not
+/// well-formed, where C looks at one more place.
+#[test]
+fn anchored_patterns() {
+    let patterns = [
+        r"[a-z]\z",
+        r"\De\z",
+        r"(?>[aeiou]in)$",
+        r"[a-zA-Z]??0\z",
+        r"\z\K(?:\werror)\z",
+        r"e\z\K",
+        r"\A(x\w{2})+?y",
+        r"\A[ab]é?",
+        r"\G.?in",
+        r"(?:.a|é)\Z",
+        r"(?!b).{1,3}in",
+        r"\n$",
+    ];
+    let subjects: [&[u8]; 14] = [
+        b"",
+        b"\n",
+        b"e",
+        b"in\n",
+        b"ain",
+        b"ain\n",
+        b"a\xc3",
+        b"\xa9\xa9e",
+        "aé".as_bytes(),
+        "éa\n".as_bytes(),
+        "\u{1f44d}".as_bytes(),
+        b"e\xf0\x9f\n",
+        b"xabyxab",
+        b"0a0",
+    ];
+    for pattern in patterns {
+        let re = compile(pattern, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for subject in subjects {
+            agree(&re, pattern, subject, 10_000, 0);
+        }
+    }
+}
+
+/// What a `Scratch` keeps of the searches before does not change what is found, whichever pattern
+/// they were of.
+#[test]
+fn one_scratch_for_many_patterns() {
+    let patterns = [
+        r"([a-z0-9_]=)|e+b|((?<n>\w)\k<n>?a)",
+        r"([^,]+)+\d=",
+        r"(?:(?:a|b)*c)+d|[^,]{3,8}?x",
+        r"\w",
+        r"(\w)(\w)?(\w)?(\w)?(\w)?(\w)?(\w)?(\w)?(\w)?(\w)?(\w)?(\w)?(\w)?(\w)?(\w)?(\w)?(\w)?z",
+    ];
+    let subjects = [
+        "12345",
+        "a1=",
+        "abababababababababababababababc,,,",
+        "bba",
+        "",
+        "ééé1=",
+        "wwwxz",
+    ];
+    let options = ONIG_OPTION_CAPTURE_GROUP;
+    let all: Vec<_> = patterns
+        .iter()
+        .map(|p| compile(p, options).unwrap())
+        .collect();
+    let mut one = Scratch::new();
+    let mut random = Random(5);
+    for _ in 0..20_000 {
+        let i = random.below(all.len());
+        // rows of the same, as that is what it goes by
+        for _ in 0..random.below(8) {
+            let subject = random.of(&subjects).as_bytes();
+            assert_eq!(
+                search(&all[i], &mut one, subject, 0),
+                search(&all[i], &mut Scratch::new(), subject, 0),
+                "{} on {}",
+                patterns[i],
+                subject.escape_ascii()
+            );
+        }
+    }
+}

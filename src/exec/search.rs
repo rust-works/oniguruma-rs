@@ -1,7 +1,7 @@
 //! `onig_search_with_param`: where a match can start, found with the optimization info, and
 //! `match_at` at each such place.
 
-use super::one_pass::{self, Bounds, Light};
+use super::one_pass::{self, Bounds, Light, More};
 use super::stack::INVALID;
 use super::vm::{match_at, ptr_num, MatchArg, Now};
 use super::{MatchParam, Region};
@@ -477,7 +477,7 @@ pub fn onig_search_with_param(
     // search. That is all there is to many.
     let mut looked = None;
     if reg.optimize == OptimizeType::StrFast
-        && reg.anchor & !ANCR_ANYCHAR_INF == 0
+        && reg.anchor & PLACED == 0
         && (reg.dist_min | reg.dist_max) != 0
         && range == str.len()
         && range > start
@@ -503,7 +503,7 @@ pub fn onig_search_with_param(
     let data_range = if range > start { range } else { str.len() };
     let is_plain =
         option == ONIG_OPTION_NONE && data_range == str.len() && mp.retry_limit_in_search == 0;
-    let mut one_pass = if is_plain {
+    let mut one_pass = if is_plain && mp.guess.is_light(reg) {
         reg.one_pass(str.len())
     } else {
         None
@@ -603,7 +603,8 @@ pub fn onig_search_with_param(
         };
     }
     // Where there may be a match right at the start, to see that is less than to look where the
-    // optimization finds the first. If there is one, it does find it.
+    // optimization finds the first. If there is one, it does find it. If there is none, it was for
+    // nothing, and more than all that C does where the optimization finds nothing.
     if let (OptimizeType::Map, Some(way)) = (reg.optimize, one_pass) {
         if reg.anchor == 0
             && start < range
@@ -613,6 +614,7 @@ pub fn onig_search_with_param(
             && reg.options & ONIG_OPTION_FIND_LONGEST == 0
             && (str.len() - start) as i64 >= i64::from(reg.threshold_len)
             && can_start_at(reg, mp, &str[start..]) == Some(true)
+            && mp.guess.is_good()
         {
             // else it may not, in text that is not well-formed
             let past = (start + reg.dist_max as usize).saturating_add(4);
@@ -626,7 +628,9 @@ pub fn onig_search_with_param(
                 };
                 let region = region.as_deref_mut();
                 let at = Some(start);
-                if let Ok(found) = light_first(reg, str, &area, region, mp, way, at, Then::Forget) {
+                let found = light_first(reg, str, &area, region, mp, way, at, Then::Forget);
+                mp.guess.was(found.is_ok());
+                if let Ok(found) = found {
                     return found;
                 }
             }
@@ -673,6 +677,34 @@ pub fn onig_search_with_param(
         }
     }
 
+    if is_at_begin
+        && reg.optimize == OptimizeType::StrFast
+        && reg.dist_max == 0
+        && reg.sub_anchor == 0
+        && range == str.len()
+    {
+        // there is one place for it
+        if !simd::starts_with(&str[start..], &reg.exact) {
+            return Ok(None);
+        }
+        looked = Some(LowHigh {
+            low: start,
+            high: start,
+        });
+    } else if reg.anchor & PLACED != 0
+        && range == str.len()
+        && range > start
+        && reg.optimize != OptimizeType::None
+        && (if is_at_begin {
+            reg.dist_max
+        } else {
+            reg.anc_dist_max
+        }) <= FEW
+        && lacks_exact(reg, str, start)
+    {
+        return Ok(None);
+    }
+
     let from = start;
     let anchored = if is_at_begin {
         Anchored::Range(start, start + 1)
@@ -691,7 +723,11 @@ pub fn onig_search_with_param(
         Anchored::Range(start, range) => (start, range),
     };
     let has_optimize = range > start && reg.optimize != OptimizeType::None;
-    if has_optimize && ((str.len() - start) as i64) < i64::from(reg.threshold_len) {
+    // also for a backward search of one place, after `end_buf`
+    if range >= start
+        && reg.optimize != OptimizeType::None
+        && ((str.len() - start) as i64) < i64::from(reg.threshold_len)
+    {
         return Ok(None);
     }
 
@@ -753,6 +789,62 @@ pub fn onig_search_with_param(
     general_search(reg, str, &area, region, option, mp, is_plain, left_at)
 }
 
+/// The anchors that narrow where a search can start.
+const PLACED: u32 =
+    ANCR_BEGIN_BUF | ANCR_BEGIN_POSITION | ANCR_END_BUF | ANCR_SEMI_END_BUF | ANCR_ANYCHAR_INF_ML;
+
+/// For `lacks_exact`: more bytes are not few.
+const FEW: u32 = 16;
+
+/// Whether what the optimization looks for is in none of the few bytes where it would have to be
+/// for a match from `start` to the end of `str`, with an anchor. Then C makes no attempt.
+///
+/// `false` says nothing: `apply_anchor` and `first_places` are what C does.
+#[inline(never)]
+fn lacks_exact(reg: &Regex, str: &[u8], start: usize) -> bool {
+    let end = str.len();
+    let (from, to) = if reg.anchor & (ANCR_BEGIN_BUF | ANCR_BEGIN_POSITION) != 0 {
+        (start, (start + 1).saturating_add(reg.dist_max as usize))
+    } else if reg.anchor & (ANCR_END_BUF | ANCR_SEMI_END_BUF) != 0 {
+        let (min, max) = (reg.anc_dist_min as usize, reg.anc_dist_max as usize);
+        // as in `apply_anchor`, where a newline has with it what is left of a character after it
+        let last = match str.last() {
+            _ if reg.anchor & ANCR_END_BUF != 0 => end,
+            Some(b'\n') => end - 1,
+            Some(c) if c & 0xc0 == 0x80 => match onigenc_step_back(reg.enc, str, 0, end, 1) {
+                Some(p) if reg.enc.is_mbc_newline(str, p, end) => p,
+                _ => end,
+            },
+            _ => end,
+        };
+        let from = last.saturating_sub(max);
+        // `end_buf` goes on to the next character, and may then have no place left but the end,
+        // where C searches backward and does make an attempt
+        if max == 0 || from > start && str[from] & 0xc0 == 0x80 {
+            return false;
+        }
+        let from = from.max(start);
+        if min > end - from {
+            return false;
+        }
+        (from, end)
+    } else {
+        return false;
+    };
+    // `dist_min` counts characters, so these are no fewer places than those of `forward_search`
+    let (from, to) = (from.saturating_add(reg.dist_min as usize), to.min(end));
+    if to > from.saturating_add(FEW as usize) {
+        return false;
+    }
+    match reg.optimize {
+        OptimizeType::StrFast => find_exact(&reg.exact, reg.exact_pair, str, from, to).is_none(),
+        OptimizeType::Map => !str
+            .get(from..to)
+            .is_some_and(|t| t.iter().any(|&c| bitset_at(&reg.map_set, u32::from(c)))),
+        _ => false,
+    }
+}
+
 /// What comes after the first attempt of `light_first`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Then {
@@ -787,7 +879,7 @@ fn light_first(
     let mut light = Light::new(reg, str, &mut mp.mem[..n], &mut mp.light, bounds);
     let run = light.attempt(way);
     let mut any = at.is_some();
-    let first = at.map(|s| run(&mut light, s));
+    let first = at.map(|s| run(&mut light, s, None));
     let (mut r, mut s) = match (first, at) {
         (Some(r), Some(s)) if r >= 0 => (r, s),
         _ if then == Then::Forget => return Err(0),
@@ -801,11 +893,14 @@ fn light_first(
         }
         _ => {
             let has_room = has_room_for_first(mp.retry_limit_in_match, first_cap);
-            light_search(&mut light, run, first, area, has_room, &mut any)
+            light_search(&mut light, way, run, first, area, has_room, &mut any)
         }
     };
     let is_longest = reg.options & ONIG_OPTION_FIND_LONGEST != 0;
     if r == one_pass::LEFT {
+        if at == Some(s) {
+            mp.guess.light_left_it(reg);
+        }
         return Err(if is_longest { 0 } else { s });
     }
     if any {
@@ -915,15 +1010,15 @@ fn general_search(
             }
             to
         };
-        let (r, s) = search_loop(reg, str, area, next, |upper, s| {
+        let (r, s) = search_loop(reg, str, area, next, |upper, s, _| {
             if s < left_at {
                 msa.stack.match_without_growing();
-                return ONIG_MISMATCH as isize;
+                return (ONIG_MISMATCH as isize, s);
             }
             if has_skipped.take() {
                 msa.stack.match_without_growing();
             }
-            match_at(&mut msa, upper, s)
+            (match_at(&mut msa, upper, s), s)
         });
         if has_skipped.get() {
             msa.stack.match_without_growing();
@@ -1224,6 +1319,7 @@ fn first_places(reg: &Regex, str: &[u8], start: usize, range: usize) -> Option<L
 #[inline(never)]
 fn light_search(
     light: &mut Light<'_>,
+    way: OnePass,
     mut run: one_pass::Attempt,
     mut first: Option<isize>,
     area: &Area,
@@ -1237,20 +1333,75 @@ fn light_search(
     } else {
         None
     };
+    /// More than this is more than it saves.
+    const MOST: u32 = 8;
+    const MANY: u32 = 4;
+    if way.mode == Mode::SOME {
+        // which none goes on in: without all that is for it below
+        let next = |s, limit| match &starts {
+            Some(first) => next_start(first, reg.enc, str, s, limit),
+            None => s,
+        };
+        return search_loop(reg, str, area, next, |_, s, _| {
+            *any = true;
+            let mut r = match first.take() {
+                Some(r) => r,
+                None => run(light, s, None),
+            };
+            if r == one_pass::OFTEN {
+                (r, run) = light.remember(s);
+            }
+            (r, s)
+        });
+    }
+    let is_by_map = reg.optimize == OptimizeType::Map
+        && reg.sub_anchor == 0
+        && reg.dist_max != INFINITE_LEN
+        && reg.dist_min <= MOST
+        && area.start < area.range;
+    let more = More {
+        at: Cell::new(0),
+        until: Cell::new(0),
+        until_by_map: if is_by_map { area.range } else { 0 },
+        starts,
+    };
     let next = |s, limit| match &starts {
         Some(first) => next_start(first, reg.enc, str, s, limit),
         None => s,
     };
-    search_loop(reg, str, area, next, |_, s| {
+    // how many attempts there have been in a row, each at the character after the one before, and
+    // where that was
+    let mut n = if is_by_map || !reg.finds_start() {
+        0
+    } else {
+        // none of them would go on
+        MANY
+    };
+    let mut before = usize::MAX;
+    search_loop(reg, str, area, next, |_, s, until| {
         *any = true;
+        more.at.set(s);
+        more.until.set(until);
         let mut r = match first.take() {
             Some(r) => r,
-            None => run(light, s),
+            None => {
+                if n < MANY {
+                    let is_next = s.wrapping_sub(before) <= reg.enc.max_enc_len();
+                    n = if is_next { n + 1 } else { 0 };
+                    before = s;
+                    if n == MANY {
+                        // there may well be more of them
+                        run = light.attempt_more(way).unwrap_or(run);
+                    }
+                }
+                run(light, s, Some(&more))
+            }
         };
         if r == one_pass::OFTEN {
-            (r, run) = light.remember(s);
+            n = MANY;
+            (r, run) = light.remember(more.at.get());
         }
-        r
+        (r, more.at.get())
     })
 }
 
@@ -1264,7 +1415,9 @@ fn search_loop(
     // The first place from one on where an attempt is of use, or none before a limit. They are the
     // starts of characters. Asked after an attempt has failed, in a forward search.
     mut next: impl FnMut(usize, usize) -> usize,
-    mut attempt: impl FnMut(usize, usize) -> isize,
+    // It may go on by itself with the places after the one it is given, up to the last argument.
+    // It returns where it was last.
+    mut attempt: impl FnMut(usize, usize, usize) -> (isize, usize),
 ) -> (isize, usize) {
     const MISMATCH: (isize, usize) = (ONIG_MISMATCH as isize, 0);
     let Area {
@@ -1279,11 +1432,15 @@ fn search_loop(
     let threshold_len = i64::from(reg.threshold_len);
     macro_rules! try_at {
         ($s:expr, $upper:expr) => {
-            let r = attempt($upper, $s);
-            if r != ONIG_MISMATCH as isize {
-                return (r, $s);
-            }
+            try_at!($s, $upper, 0)
         };
+        ($s:expr, $upper:expr, $until:expr) => {{
+            let (r, at) = attempt($upper, $s, $until);
+            if r != ONIG_MISMATCH as isize {
+                return (r, at);
+            }
+            at
+        }};
     }
 
     let mut s = start;
@@ -1298,7 +1455,7 @@ fn search_loop(
 
             if reg.finds_start() {
                 s = places.low;
-                try_at!(s, data_range);
+                s = try_at!(s, data_range);
                 loop {
                     s += enc.mbc_enc_len(str, s);
                     if s >= range {
@@ -1322,7 +1479,7 @@ fn search_loop(
                         };
                     }
                     if next(s, s + 1) == s {
-                        try_at!(s, data_range);
+                        s = try_at!(s, data_range);
                     }
                 }
             }
@@ -1337,7 +1494,7 @@ fn search_loop(
                     }
                     while s <= high {
                         if is_first || next(s, s + 1) == s {
-                            try_at!(s, data_range);
+                            s = try_at!(s, data_range, high + 1);
                         }
                         is_first = false;
                         s += enc.mbc_enc_len(str, s);
@@ -1383,7 +1540,7 @@ fn search_loop(
         }
 
         while s < range {
-            try_at!(s, data_range);
+            s = try_at!(s, data_range, range);
             s += enc.mbc_enc_len(str, s);
             if s < range {
                 s = next(s, range);
