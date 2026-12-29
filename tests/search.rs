@@ -264,3 +264,15 @@ fn a_backward_search_from_a_cut_off_character() {
         }
     }
 }
+
+#[test]
+fn a_pattern_compiled_for_a_text_that_goes_on_does_not_match_at_its_end() {
+    for option in [ONIG_OPTION_NOT_END_STRING, ONIG_OPTION_NOTEOL] {
+        for p in [r"ab\z", r"ab\Z", "ab$", r"(ab)\z"] {
+            let plain = Regex::new(p.as_bytes(), 0).unwrap();
+            assert!(plain.search(b"x ab", 0).unwrap().is_some(), "{p}");
+            let re = Regex::new(p.as_bytes(), option).unwrap();
+            assert_eq!(re.search(b"x ab", 0).unwrap(), None, "{p}");
+        }
+    }
+}

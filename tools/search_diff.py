@@ -205,7 +205,11 @@ def cases(count, seed):
             copt |= 1 << r.choice([15, 16, 16, 17, 18, 19])
         if r.random() < 0.08:
             sopt = r.choice([NOTBOL, NOTEOL, VALIDITY, NOT_BEGIN_STRING, NOT_END_STRING,
-                             NOT_BEGIN_POSITION, WHOLE_STRING])
+                             NOT_BEGIN_POSITION, WHOLE_STRING, FIND_LONGEST, FIND_NOT_EMPTY])
+        if r.random() < 0.08:
+            # The same ones hold when a pattern is compiled with them.
+            copt |= r.choice([NOTBOL, NOTEOL, VALIDITY, NOT_BEGIN_STRING, NOT_END_STRING,
+                              NOT_BEGIN_POSITION, WHOLE_STRING])
         mode = r.choice([0] * 14 + [1, 2, 3])
         for _ in range(3):
             retm, rets, stack = limits(r)

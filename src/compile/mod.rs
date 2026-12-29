@@ -267,7 +267,9 @@ impl Program {
             && self.anchor == anchor
             && (anchor == 0 || self.anc_dist_min as usize == n && self.anc_dist_max as usize == n)
             && self.sub_anchor == 0
-            && self.options & NOT_FIRST_MATCH == 0;
+            && self.options & NOT_FIRST_MATCH == 0
+            && (anchor == 0
+                || self.options & (ONIG_OPTION_NOTEOL | ONIG_OPTION_NOT_END_STRING) == 0);
         if is_all {
             kind
         } else {
