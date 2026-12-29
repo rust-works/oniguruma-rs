@@ -5,13 +5,13 @@ set -eu
 cd "$(dirname "$0")/.."
 count=${1:-20000}
 seed=${2:-1}
-for name in ways state count known many run rounds behind edge fold near wild full; do
+for name in ways state count known many run rounds behind edge fold call near wild full; do
     echo "== $name"
     python3 "tools/${name}_diff.py" --count "$count" --seed "$seed"
     python3 "tools/${name}_diff.py" --count "$((count / 4))" --seed "$seed" --shared
 done
 # a search after another, which goes other ways
-for name in fold near wild; do
+for name in fold call near wild; do
     echo "== $name, primed"
     python3 "tools/${name}_diff.py" --count "$count" --seed "$seed" --primed
 done

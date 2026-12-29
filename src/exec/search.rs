@@ -1766,4 +1766,44 @@ mod tests {
             }
         }
     }
+
+    /// `next_start` against going from character to character.
+    #[test]
+    fn next_start_finds_the_first_place_in_text_that_is_not_valid_too() {
+        let mut x = 54321u32;
+        let mut next = |n: usize| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (x >> 16) as usize % n
+        };
+        let bytes = [
+            b'.', b'.', b'0', b'a', 0x80, 0xc3, 0xe3, 0xf0, 0xf4, 0xff, 0xa9, 0xce, 0xb1,
+        ];
+        for pattern in ["[ab]0", "\\d+\\w", "[é0]a", "[^a]\\d", "(a|0)$", "あa|a."] {
+            let reg = onig_new(
+                pattern.as_bytes(),
+                0,
+                Encoding::Utf8,
+                &ONIG_SYNTAX_PERL_NG,
+                0,
+            )
+            .unwrap();
+            reg.one_pass(usize::MAX);
+            let first = reg.first_of_attempts().expect(pattern);
+            for _ in 0..if cfg!(miri) { 20 } else { 40_000 } {
+                let kinds = 1 + next(bytes.len());
+                let str: alloc::vec::Vec<u8> = (0..next(150)).map(|_| bytes[next(kinds)]).collect();
+                let start = next(str.len() + 1);
+                let range = start + next(str.len() - start + 1);
+                let mut want = start;
+                while want < range && !first.is_at(&str[want..]) {
+                    want += reg.enc.mbc_enc_len(&str, want);
+                }
+                assert_eq!(
+                    next_start(&first, reg.enc, &str, start, range),
+                    want,
+                    "{pattern} {str:?} {start} {range}"
+                );
+            }
+        }
+    }
 }

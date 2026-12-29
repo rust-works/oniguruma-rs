@@ -347,7 +347,8 @@ impl Program {
     /// * A back reference and a call are taken to be as long as the group can be, whose length may
     ///   be noted before its case variants are known. These can have fewer bytes or more, and so
     ///   can what a back reference that ignores case takes. In what is called one takes nothing
-    ///   while its group has started again and not ended, or more after a call in it.
+    ///   while its group has started again and not ended, or more after a call in it. That is seen to
+    ///   be needed for the back references only: for the calls it is the safe side.
     fn can_lack(&self) -> bool {
         // without a `_`, so that a new operation has to be put in its place
         let is_counted = |op: &Op| match op {

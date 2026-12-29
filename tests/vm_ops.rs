@@ -70,6 +70,8 @@ const PATTERNS: &[&str] = &[
     "a{0,40}b",
     "[ab]{3,5}c",
     "(?:ab){2,}?c",
+    "(?:(a)|b){2,5}?c",
+    "[ab]{3,40}c",
 ];
 
 const SUBJECTS: &[&str] = &[

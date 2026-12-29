@@ -22,6 +22,11 @@ REFER = ['(?i:\\1)', '(?i:\\1)', '(?i:\\1)', '(?i:\\1)+', '(?i:\\1)?', '(?i:\\1)
          '(?i:\\1\\1)', '\\1', '(?=(?i:\\1))', '(?>(?i:\\1))']
 
 
+# One character between two groups that C cannot look for: it has no map for it, where it has one for a
+# '-', and would then make an attempt for that.
+ANY_OTHER = '[^kK%s]' % KELVIN
+
+
 def aimed(r):
     """A match that is there, but shorter or longer than C takes it to be, before something rare."""
     fold = r.choice(FOLD[:-1])
@@ -35,13 +40,13 @@ def aimed(r):
     elif kind < 4:
         n = r.choice([1, 2, 3])
         many = r.choice({1: ['+', '{1,2}', '{1,3}'], 2: ['+', '{2}', '{1,2}'], 3: ['+', '{3}', '{2,4}']}[n])
-        between = r.choice(['', '-'])
-        pat, s = '(?i:(%s)%s)%s\\1' % (long, many, between), short * n + between + short
+        between, text = r.choice([('', ''), (ANY_OTHER, '-')])
+        pat, s = '(?i:(%s)%s)%s\\1' % (long, many, between), short * n + text + short
         if r.random() < 0.5:
             pat = '(?i:(%s))%s%s\\1' % (long, many, between)
     elif kind == 4:
         n = r.randint(1, 9)
-        pat = '(?i:(?<n>%s)%s)-%s' % (long, r.choice(['{1,2}', '+', '']), '\\g<n>' * n)
+        pat = '(?i:(?<n>%s)%s)%s%s' % (long, r.choice(['{1,2}', '+', '']), ANY_OTHER, '\\g<n>' * n)
         s = short + '-' + short * n
     elif kind == 5:
         a, b = r.choice(CUT)
