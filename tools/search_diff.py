@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compares the port's search with reference/src's on many pattern and subject pairs: the result
-and every capture span from every start offset, with a region and without. Linux; needs gcc.
+and every capture span from every start offset, with a region, without, and with one again. Linux;
+needs gcc.
 
     tools/search_diff.py [--count N] [--seed S] [--show N]
 

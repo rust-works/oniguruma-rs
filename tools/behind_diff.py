@@ -1,7 +1,10 @@
-"""behind_diff.py <count> <seed> [--shared]: look-behinds, and starts in characters, in text that is not well-formed."""
-import random, sys
+#!/usr/bin/env python3
+"""As search_diff.py, for look-behinds, and starts in characters, in text that is not well-formed.
+
+    tools/behind_diff.py [--count N] [--seed S] [--shared] [--show N]
+"""
+import random
 import search_diff as sd
-R = sys.argv; count, seed = int(R[1]), int(R[2])
 IN = ['[^,]','.','\\W','\\w','é','İ','[é,]','[[:^digit:]]','a','(?:a|é)','(?:ab|é)','[^a]','あ','\\S','x|..','(?m:.)','\\b','^','\\H','(?i:k)','..']
 REST = ['İ','é','a','ab','é1','[é,]','[,;]','\\w','\\W','.','[a-f]+1','a+b','x*,','(a)|é','(?:a|b)c','é+','(?i:ab)','[^,]*,','.*é','\\d{2}','あ|い','漢字','']
 def cases(n, s):
@@ -17,7 +20,9 @@ def cases(n, s):
         if r.random() < .15: copt |= 1 << r.choice([15,16,17,18,19])
         for _ in range(3):
             sub = b''.join(r.choice(raw) for _ in range(r.randint(1, 9)))
-            yield ('ascii' if r.random() < .08 else 'utf8'), copt, 0, r.choice([0,3,5,17]+[2000]*8), r.choice([10,100]+[20000]*8), r.choice([0]*8+[5,17,160,320]), r.choice([0]*6+[1,2,3]), pat.encode(), sub
-sd.cases = cases
-sys.argv = ['search_diff', '--count', str(count), '--seed', str(seed)] + R[3:]
-sd.main()
+            yield ('ascii' if r.random() < .08 else 'utf8'), copt, 0, r.choice([0,3,5,17]+[2000]*8), r.choice([10,100]+[20000]*2+[0]*8), r.choice([0]*8+[5,17,160,320]), r.choice([0]*6+[1,2,3]), pat.encode(), sub
+
+
+if __name__ == '__main__':
+    sd.cases = cases
+    sd.main()

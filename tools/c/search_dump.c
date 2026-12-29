@@ -34,8 +34,8 @@ name_cb(const UChar* name, const UChar* name_end, int n, int* nums, regex_t* reg
 }
 
 static void
-one(const UChar* str, const UChar* end, int start, int range, unsigned int option,
-    OnigMatchParam* mp)
+with_region(const UChar* str, const UChar* end, int start, int range, unsigned int option,
+            OnigMatchParam* mp)
 {
   int i, r;
 
@@ -53,10 +53,23 @@ one(const UChar* str, const UChar* end, int start, int range, unsigned int optio
         if (Region->beg[i] != -1 || Region->end[i] != -1) printf("?%d", i);
     }
   }
+}
+
+static void
+one(const UChar* str, const UChar* end, int start, int range, unsigned int option,
+    OnigMatchParam* mp)
+{
+  int r;
+
+  with_region(str, end, start, range, option, mp);
 
   /* jq's test mode: no region */
   r = onig_search_with_param(Reg, str, end, str + start, str + range, 0, option, mp);
   printf("/%d", r);
+
+  /* the port may go another way when it has searched before with the same parameter */
+  printf("/");
+  with_region(str, end, start, range, option, mp);
 }
 
 /* With the argument "shared", one match parameter serves every line, as one does the searches
