@@ -58,6 +58,9 @@ jobs:
           python3 tools/parse_diff.py --compile --count 200000
           python3 tools/search_diff.py --count 60000
           python3 tools/search_diff.py --count 20000 --shared
+          python3 tools/stack_diff.py
+          python3 tools/stack_diff.py --shared
+          python3 tools/scan_diff.py --count 20000
 
   aarch64:
     if: github.event_name != 'schedule'
@@ -70,6 +73,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test
       - run: cargo test --release
+      - name: Comparison with the C reference, of what NEON does
+        run: python3 tools/scan_diff.py --count 20000
 
   miri:
     if: github.event_name != 'schedule'
@@ -102,3 +107,5 @@ jobs:
           python3 tools/parse_diff.py --compile --count 1000000 --seed "$SEED"
           python3 tools/search_diff.py --count 500000 --seed "$SEED"
           python3 tools/search_diff.py --count 100000 --seed "$SEED" --shared
+          python3 tools/scan_diff.py --count 200000 --seed "$SEED"
+          python3 tools/scan_diff.py --count 50000 --seed "$SEED" --shared
