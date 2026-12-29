@@ -74,6 +74,9 @@ const MOST_WAYS: usize = 4;
 
 /// The `ALT`s that can still match: those from the place of the last one. For one from a place
 /// before it, a character has been taken since, so it would fail (`Program::one_pass`).
+///
+/// Made of whole words of 16 bytes, so that what clears it does not overlap: to read a field that
+/// was written in two parts takes as long as a short attempt.
 struct Ways {
     /// Where to go on in the program.
     to: [usize; MOST_WAYS],
@@ -81,7 +84,11 @@ struct Ways {
     n: usize,
     s: usize,
     /// How many there were at each mark.
-    at_mark: [u8; MOST_REPEATS],
+    at_mark: [u16; MOST_REPEATS],
+    /// The first so many are from before a count was raised.
+    before_count: usize,
+    /// Which one, and what it was.
+    count: [usize; 2],
 }
 
 impl Ways {
@@ -92,6 +99,7 @@ impl Ways {
             self.s = s;
             self.n = 0;
             self.at_mark = [0; MOST_REPEATS];
+            self.before_count = 0;
         }
         let Some(way) = self.to.get_mut(self.n) else {
             return false;
@@ -103,12 +111,27 @@ impl Ways {
 
     #[inline(always)]
     fn mark(&mut self, id: usize) {
-        self.at_mark[id] = self.n as u8;
+        self.at_mark[id] = self.n as u16;
     }
 
     #[inline(always)]
     fn cut(&mut self, id: usize) {
         self.n = usize::from(self.at_mark[id]);
+        self.before_count = self.before_count.min(self.n);
+    }
+
+    /// Count `id`, which is `n`, is raised at `s`. False if that could not be undone: it can be
+    /// for one at a time.
+    #[inline(always)]
+    fn count(&mut self, id: usize, n: u32, s: usize) -> bool {
+        if self.n != 0 && self.s == s {
+            if self.before_count != 0 {
+                return false;
+            }
+            self.before_count = self.n;
+            self.count = [id, n as usize];
+        }
+        true
     }
 }
 
@@ -368,7 +391,7 @@ pub(super) struct More<'a> {
     /// or before this and the optimization, which is `OptimizeType::Map`, would find it from there,
     pub(super) until_by_map: usize,
     /// and is one of these.
-    pub(super) starts: Option<First<'a>>,
+    pub(super) starts: Option<&'a First<'a>>,
 }
 
 /// The buffers of `Mode::ALL` and `Mode::KNOWN`. What they hold does not matter to a search.
@@ -544,6 +567,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
             n: 0,
             s: 0,
             at_mark: [0; MOST_REPEATS],
+            before_count: 0,
+            count: [0; 2],
         };
         let mut marks = [0; MOST_REPEATS];
         let mut counts = [0u32; MOST_REPEATS];
@@ -638,6 +663,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                 ways.n -= 1;
                 i = ways.to[ways.n];
                 s = ways.s;
+                if ways.n < ways.before_count {
+                    let [id, n] = ways.count;
+                    counts[id] = n as u32;
+                    ways.before_count = 0;
+                }
                 others += 1;
                 continue;
             }};
@@ -1290,8 +1320,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                     let id = *id as usize;
                     if MODE >= Mode::ALL {
                         back!(COUNT, id, counts[id] as usize, 0, 1);
-                    } else if ways.n != 0 && ways.s == s {
-                        // to go back to one of these would be to go back to the count before
+                    } else if !ways.count(id, counts[id], s) {
                         return LEFT;
                     }
                     let range = &reg.repeat_range[id];
@@ -1440,6 +1469,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                         height = back[n_back].height;
                     } else if MODE == Mode::SOME && !matches!(ops[i - 1], Op::Fail) {
                         ways.n = ways.n.saturating_sub(1);
+                        ways.before_count = ways.before_count.min(ways.n);
                     }
                     i += 1;
                 }

@@ -693,6 +693,7 @@ pub fn onig_search_with_param(
         }
     }
 
+    let mut near = UNKNOWN;
     if is_at_begin
         && reg.optimize == OptimizeType::StrFast
         && reg.dist_max == 0
@@ -718,9 +719,11 @@ pub fn onig_search_with_param(
         } else {
             reg.anc_dist_max
         }) <= FEW
-        && lacks_exact(reg, str, start)
     {
-        return Ok(None);
+        near = find_near(reg, str, start);
+        if near == NONE {
+            return Ok(None);
+        }
     }
 
     let from = start;
@@ -758,6 +761,19 @@ pub fn onig_search_with_param(
     };
     // Where something is needed that is not there, C makes no attempt either.
     if has_optimize {
+        // what `find_near` has found is the first from here as well
+        let first = start + reg.dist_min as usize;
+        if (first..search_range(reg, str, range)).contains(&near)
+            && reg.sub_anchor == 0
+            && str[start..first].is_ascii()
+        {
+            looked = Some(starts_of(reg, str, start, near));
+            debug_assert!(
+                looked.map(|p| (p.low, p.high))
+                    == first_places(reg, str, start, range).map(|p| (p.low, p.high)),
+                "from {start}"
+            );
+        }
         area.places = match looked {
             None => first_places(reg, str, start, range),
             looked => looked,
@@ -852,15 +868,19 @@ fn search_by_attempts(
 const PLACED: u32 =
     ANCR_BEGIN_BUF | ANCR_BEGIN_POSITION | ANCR_END_BUF | ANCR_SEMI_END_BUF | ANCR_ANYCHAR_INF_ML;
 
-/// For `lacks_exact`: more bytes are not few.
+/// For `find_near`: more bytes are not few.
 const FEW: u32 = 16;
 
-/// Whether what the optimization looks for is in none of the few bytes where it would have to be
-/// for a match from `start` to the end of `str`, with an anchor. Then C makes no attempt.
+/// Instead of a place: it has not been looked for, or there is none.
+const UNKNOWN: usize = usize::MAX - 1;
+const NONE: usize = usize::MAX;
+
+/// Where what the optimization looks for is in the few bytes where it would have to be for a match
+/// from `start` to the end of `str`, with an anchor. If there is none, C makes no attempt.
 ///
-/// `false` says nothing: `apply_anchor` and `first_places` are what C does.
+/// `UNKNOWN` says nothing: `apply_anchor` and `first_places` are what C does.
 #[inline(never)]
-fn lacks_exact(reg: &Regex, str: &[u8], start: usize) -> bool {
+fn find_near(reg: &Regex, str: &[u8], start: usize) -> usize {
     let end = str.len();
     let (from, to) = if reg.anchor & (ANCR_BEGIN_BUF | ANCR_BEGIN_POSITION) != 0 {
         (start, (start + 1).saturating_add(reg.dist_max as usize))
@@ -880,27 +900,34 @@ fn lacks_exact(reg: &Regex, str: &[u8], start: usize) -> bool {
         // `end_buf` goes on to the next character, and may then have no place left but the end,
         // where C searches backward and does make an attempt
         if max == 0 || from > start && str[from] & 0xc0 == 0x80 {
-            return false;
+            return UNKNOWN;
         }
         let from = from.max(start);
         if min > end - from {
-            return false;
+            return UNKNOWN;
         }
         (from, end)
     } else {
-        return false;
+        return UNKNOWN;
     };
     // `dist_min` counts characters, so these are no fewer places than those of `forward_search`
     let (from, to) = (from.saturating_add(reg.dist_min as usize), to.min(end));
     if to > from.saturating_add(FEW as usize) {
-        return false;
+        return UNKNOWN;
     }
     match reg.optimize {
-        OptimizeType::StrFast => find_exact(&reg.exact, reg.exact_pair, str, from, to).is_none(),
-        OptimizeType::Map => !str
-            .get(from..to)
-            .is_some_and(|t| t.iter().any(|&c| bitset_at(&reg.map_set, u32::from(c)))),
-        _ => false,
+        OptimizeType::StrFast => {
+            find_exact(&reg.exact, reg.exact_pair, str, from, to).unwrap_or(NONE)
+        }
+        OptimizeType::Map => {
+            let is_there = |t: &[u8]| t.iter().any(|&c| bitset_at(&reg.map_set, u32::from(c)));
+            if str.get(from..to).is_some_and(is_there) {
+                UNKNOWN
+            } else {
+                NONE
+            }
+        }
+        _ => UNKNOWN,
     }
 }
 
@@ -1371,13 +1398,22 @@ fn search_range(reg: &Regex, str: &[u8], range: usize) -> usize {
 }
 
 /// The first places that the optimization finds for a forward search, if any.
-#[inline]
+#[inline(always)]
 fn first_places(reg: &Regex, str: &[u8], start: usize, range: usize) -> Option<LowHigh> {
-    if reg.finds_start() {
+    let places = first_places_or_none(reg, str, start, range);
+    (places.high != NONE).then_some(places)
+}
+
+/// The same, in two registers, with `NONE` for `high`. An `Option` comes back in memory, and to read it at once in other
+/// pieces than it was written in takes about as long as a short search.
+#[inline(never)]
+fn first_places_or_none(reg: &Regex, str: &[u8], start: usize, range: usize) -> LowHigh {
+    let places = if reg.finds_start() {
         find_start(reg, str, start, range).map(|p| LowHigh { low: p, high: p })
     } else {
         forward_search(reg, str, start, search_range(reg, str, range))
-    }
+    };
+    places.unwrap_or(LowHigh { low: 0, high: NONE })
 }
 
 /// Whether the optimization lets C make an attempt at `start`, for a forward search from there: to
@@ -1438,7 +1474,7 @@ fn light_search(
         at: Cell::new(0),
         until: Cell::new(0),
         until_by_map: if is_by_map { area.range } else { 0 },
-        starts,
+        starts: starts.as_ref(),
     };
     let next = |s, limit| match &starts {
         Some(first) => next_start(first, reg.enc, str, s, limit),
