@@ -95,6 +95,7 @@ On Linux, with gcc:
 - `tools/{ways,state,count,known,many,run,rounds,behind,edge,fold,near,wild,full}_diff.py`: the same, each aimed at one thing that a faster matcher can get
   wrong; the first lines of each say what. `tools/loops_diff.sh` runs them all. A new way through the matcher wants a generator that
   is seen to fail when the way is broken.
+- `--primed` with any of those: each match parameter has the stack of a search before. A light matcher is tried in some places only then.
 - `--state` with any of those: also what a search leaves in the match parameter for the next one, the size of the stack that is kept.
   A search that answers without an attempt where C makes one, or makes one where C does not, differs in nothing else.
 - `cargo +nightly fuzz run diff`: port and C in one process, on inputs that coverage of the port guides (`fuzz/src/lib.rs` has

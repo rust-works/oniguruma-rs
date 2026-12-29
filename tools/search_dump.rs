@@ -116,6 +116,7 @@ fn main() {
     let mut region = Region::new();
     let shared = std::env::args().any(|a| a == "shared");
     let show_state = std::env::args().any(|a| a == "state");
+    let primed = std::env::args().any(|a| a == "primed");
     let mut mp = MatchParam::new();
     for (n, line) in stdin.lock().lines().enumerate() {
         let line = line.unwrap();
@@ -137,10 +138,27 @@ fn main() {
             mp.retry_limit_in_search = num(4);
             mp.match_stack_limit = num(5) as u32;
         };
-        if !shared {
-            mp = MatchParam::new();
+        // a pattern with as many groups, that makes attempts and so leaves a stack for them
+        let primer = primed.then(|| {
+            let pattern = [&b"(?:"[..], &pattern[..], &b")|(?:a|[bc]d)*"[..]].concat();
+            onig_new(&pattern, num(1) as u32, enc, &ONIG_SYNTAX_PERL_NG, 0)
+        });
+        let new_param = || {
+            let mut mp = MatchParam::new();
+            if let Some(Ok(primer)) = &primer {
+                mp.retry_limit_in_match = 100_000;
+                mp.retry_limit_in_search = 0;
+                mp.match_stack_limit = 0;
+                let _ = onig_search_with_param(primer, b"aaaaaa", 0, 6, None, 0, &mut mp);
+            }
+            set_limits(&mut mp);
+            mp
+        };
+        if shared {
+            set_limits(&mut mp);
+        } else {
+            mp = new_param();
         }
-        set_limits(&mut mp);
         let mode = num(6);
         if show_state && n % 4 != 0 {
             // the port looks closer at a pattern once it has been used, which leaves nothing in
@@ -167,8 +185,7 @@ fn main() {
                 _ => len,
             };
             if show_state && !shared {
-                mp = MatchParam::new();
-                set_limits(&mut mp);
+                mp = new_param();
             }
             one(
                 &mut out,

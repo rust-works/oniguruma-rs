@@ -26,6 +26,7 @@ unhex(const char* h, UChar* out)
 static OnigRegion* Region;
 static regex_t* Reg;
 static int ShowState;
+static regex_t* Primer;
 
 /* The first members of OnigMatchParam, which regexec.c has for itself. */
 struct match_param_head {
@@ -52,12 +53,37 @@ state(OnigMatchParam* mp)
 static OnigMatchParam*
 new_param(unsigned long retm, unsigned long rets, unsigned int stack)
 {
+  static const UChar str[64] = "aaaaaa";
   OnigMatchParam* mp = onig_new_match_param();
 
+  if (Primer != 0) {
+    onig_set_retry_limit_in_match_of_match_param(mp, 100000);
+    onig_set_retry_limit_in_search_of_match_param(mp, 0);
+    onig_set_match_stack_limit_size_of_match_param(mp, 0);
+    onig_search_with_param(Primer, str, str + 6, str, str + 6, 0, ONIG_OPTION_NONE, mp);
+  }
   onig_set_retry_limit_in_match_of_match_param(mp, retm);
   onig_set_retry_limit_in_search_of_match_param(mp, rets);
   onig_set_match_stack_limit_size_of_match_param(mp, stack);
   return mp;
+}
+
+/* A pattern with as many groups, that makes attempts. */
+static regex_t*
+new_primer(const UChar* pat, size_t len, unsigned int option, OnigEncoding enc)
+{
+  static const char head[] = "(?:", tail[] = ")|(?:a|[bc]d)*";
+  static UChar buf[(1 << 15) + 64];
+  OnigErrorInfo einfo;
+  regex_t* reg;
+  size_t n = 0;
+
+  memcpy(buf, head, strlen(head)); n += strlen(head);
+  memcpy(buf + n, pat, len); n += len;
+  memcpy(buf + n, tail, strlen(tail)); n += strlen(tail);
+  if (onig_new(&reg, buf, buf + n, option, enc, ONIG_SYNTAX_PERL_NG, &einfo) != ONIG_NORMAL)
+    return 0;
+  return reg;
 }
 
 static int
@@ -111,11 +137,13 @@ one(const UChar* str, const UChar* end, int start, int range, unsigned int optio
 
 /* With the argument "shared", one match parameter serves every line, as one does the searches
  * of different patterns in a caller that keeps it: what its kept stack allows carries over.
- * With "state", what is kept is printed as well, and without "shared" each start has a new one. */
+ * With "state", what is kept is printed as well, and without "shared" each start has a new one.
+ * With "primed" a new one has first served a search with as many groups, and so has its stack. */
 int
 main(int argc, char** argv)
 {
   OnigMatchParam* shared = 0;
+  int primed = 0;
   static char line[1 << 17];
   static char phex[1 << 16], shex[1 << 16];
   static UChar pat[1 << 15], sub[1 << 15];
@@ -126,6 +154,7 @@ main(int argc, char** argv)
   for (; argc > 1; argc--) {
     if (strcmp(argv[argc - 1], "shared") == 0) shared = onig_new_match_param();
     if (strcmp(argv[argc - 1], "state") == 0) ShowState = 1;
+    if (strcmp(argv[argc - 1], "primed") == 0) primed = 1;
   }
 
   while (fgets(line, sizeof(line), stdin) != 0) {
@@ -158,6 +187,9 @@ main(int argc, char** argv)
     memcpy(str, sub, slen);
     len = (int )slen;
 
+    if (primed != 0)
+      Primer = new_primer(pat, plen, copt,
+                          enc[0] == 'a' ? ONIG_ENCODING_ASCII : ONIG_ENCODING_UTF8);
     if (shared != 0) {
       mp = shared;
       onig_set_retry_limit_in_match_of_match_param(mp, retm);
@@ -186,6 +218,8 @@ main(int argc, char** argv)
 
     if (shared == 0) onig_free_match_param(mp);
     onig_free(Reg);
+    if (Primer != 0) onig_free(Primer);
+    Primer = 0;
     free(str);
   }
   return 0;

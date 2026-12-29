@@ -12,9 +12,22 @@ import wild_diff as wild
 BODY=['a','[ab]','.','\\w','(a)','(?:a|b)','(?:ab?)','(a|b)','(?:a(?=.))','[^,]','é','(?:é|a)','(?:a\\b|a)','(?:(a)|b)','(?>a)','(?:ab|a|b)','(?:a|é|b|c)','a?','(?:a?b?)','\\X','(?<n>a)','(?:(?<=a)a|a)','[a-é]','(?:a{1,3})','(?:a{0,2}b?)','(?:\\K?a)','(?:a|(?!c)b)']
 QS=['*','+','*?','+?','*+','{0,70}','{3,}','{40}','{20,90}','{0,90}?','{2,50}?','{30,}?','{1,40}']
 END=['','b','c','$','\\z','!','\\b,','(?=c)','c?$','\\d','(?<=b)','\\1','(?!a)','[bc]','\\w!','é','(?(1)c|d)','.!','a!']
+# the first time that the stack grows the limit is not checked; an attempt after that, which needs
+# only a few entries, can meet it
+NEST=['a(?:(?:(?:x|y)c|z)d|w)','a(?:(?:x|y)c|z)','a(?:(?:(?:(?:x|y)c|z)d|w)e|v)','(?:(?:a|b)c|d)e']
+def after_full(r):
+    c=r.choice('mn')
+    p=r.choice(['x[mnc]*[cd]','x[mn]*c','x(?:m|n)*c','x[mn]+[cd]'])+'|'+r.choice(NEST)
+    k=r.choice([318,318,318,158,638])+r.randint(-3,3)
+    return p,'x'+c*k+r.choice(['aq','aq','a','axq','azq','aqaq'])
 def cases(n,seed):
     r=random.Random(seed*31337+3)
     for _ in range(n):
+        if r.random()<.2:
+            p,t=after_full(r)
+            for st in r.sample([1,2,3,10,50,80,81,160,320],4):
+                yield 'utf8',256,0,100000,0,st,0,p.encode(),t.encode()
+            continue
         m=r.choice([1,1,1,2,2,3])
         p=''.join(r.choice(BODY)+r.choice(QS) if r.random()<.8 else r.choice(['x','a',',','(x)?','a|b']) for _ in range(m))+r.choice(END)
         x=r.random()

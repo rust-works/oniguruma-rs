@@ -3,7 +3,7 @@
 and every capture span from every start offset, with a region, without, and with one again. Linux;
 needs gcc.
 
-    tools/search_diff.py [--count N] [--seed S] [--shared] [--state] [--show N]
+    tools/search_diff.py [--count N] [--seed S] [--shared] [--state] [--primed] [--show N]
 
 Exits 1 on a difference. A case that crashes or hangs the C is counted and left out.
 """
@@ -262,6 +262,9 @@ def main():
                     help='one match parameter for all the cases, mostly with small stack limits')
     ap.add_argument('--state', action='store_true',
                     help='compare as well what a search leaves for the next one in the parameter')
+    ap.add_argument('--primed', action='store_true',
+                    help='without --shared: each parameter has the stack of a search before, for as '
+                    'many groups')
     args = ap.parse_args()
     build('search_dump')
 
@@ -281,6 +284,8 @@ def main():
     all_cases = [with_stack_limit(c) for c in all_cases]
     if args.state:
         extra.append('state')
+    if args.primed:
+        extra.append('primed')
     lines = ['%s %d %d %d %d %d %d %s %s\n' % (c[:7] + (c[7].hex() or '-', c[8].hex() or '-'))
              for c in all_cases]
     c = run(os.path.join(OUT, 'search_dump'), lines, 120, extra)

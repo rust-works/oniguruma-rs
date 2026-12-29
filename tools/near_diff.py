@@ -17,9 +17,37 @@ OK=[b'a',b'a',b'a',b'b',b'b',b'\n','é'.encode(),'あ'.encode(),b'c',b'x',b'1',b
 def one(r):
     p=''.join(r.choice(PRE) for _ in range(r.choice([1,1,1,2])))+r.choice(CORE)+''.join(r.choice(TAIL) for _ in range(r.choice([1,1,2])))+r.choice(END)
     return p
+# the optimization takes a condition without an else to be empty
+# each with a text that it takes after 'a'
+IF=[('(?(1)bcd)','bcd'),('(?(1)bcd)','bcd'),('(?(1)b|)','b'),('(?(1)bcd|a)','bcd')]
+IF_NEW=[('(?(a)bcd)','abcd'),('(?((?=a))abcd)','abcd'),('(?(a)\\n)','a\n'),('(?((?!b))a)','a'),('(?(a)b)','ab')]
+IF_TAIL=[('[\\x01\\x02]','\x01'),('[\\x01\\x02]','\x02'),('[\\x01\\x02]x','\x01x'),('needle','needle'),('x','x'),('x$','x'),('[xy]','x')]
+def condition(r):
+    if r.random()<.5: g,(c,s)=r.choice(['(a)?','(a)','(a|)','(a)?.?']),r.choice(IF); s='a'+s
+    else: g,(c,s)=r.choice(['()','(b)?','(é)?','(?:)']),r.choice(IF_NEW)
+    tail,e=r.choice(IF_TAIL) if s!='a\n' or r.random()<.5 else ('^[bd]','b')
+    if tail!='x$': e+=r.choice(['','......','\n'])
+    if r.random()<.15: s=r.choice(['','a','bcd','ab'])
+    return r.choice(['','','\\A','\\G'])+g+c+tail,(r.choice(['','','','','é','.','a'])+s+e).encode()
+# whether there is an attempt at all, for --state: what is needed is first where no match can start
+# with it, or it is before what is left of a character after a newline
+def attempt(r):
+    if r.random()<.5:
+        c=r.choice(['1','x','[12]','é','\\d']); t={'[12]':'2','\\d':'7'}.get(c,c)
+        p=r.choice(['[ab]','[ab]','(?:a|b)','[a-f]','(a|b)','a','[ab]?','[ab]{1,2}'])+c
+        s=r.choice(['あ','é','ああ','-','あ-'])+t+r.choice(['-','--','é','-a',''])+t+'.'*r.choice([0,20,60,300])
+        return p,s.encode()
+    c=r.choice(['a','ab','é','needle','a1'])
+    return c+r.choice(['\\Z','\\Z','\\z','$']),r.choice([b'',b'..',b'\n'])+c.encode()+b'\n'+r.choice([b'\x80',b'\x80',b'\x80\x80',b'\xe3',b''])
 def cases(n,seed):
     r=random.Random(seed*104729+5)
     for _ in range(n):
+        x=r.random()
+        if x<.3:
+            p,t=condition(r) if x<.2 else attempt(r)
+            for m in (0,1,40):
+                yield 'utf8',256,0,5000,0,r.choice([0,0,0,100,320]),0,p.encode(),t if p.endswith('$') else t+b'.'*m
+            continue
         p=one(r); x=r.random()
         if x<.12: p+='|'+one(r)
         elif x<.2: p=r.choice(['(%s)','(?:%s)+','(?:%s){1,2}','(?>%s)','(?=%s)','(?:%s)?','(?m)%s','(?i)%s','(?-s)%s'])%p
