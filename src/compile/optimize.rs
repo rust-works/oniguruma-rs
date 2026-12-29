@@ -32,7 +32,8 @@ impl core::ops::Deref for Exact {
 }
 
 /// The offsets of the two bytes of `s` to look for, the lower one first: those that text has the
-/// fewest of. For one byte they are the same.
+/// fewest of. Two different ones if there are, as one byte twice says nothing on a line of it
+/// (`xxname` on `xxxx`). For one byte they are the same.
 fn rarest_two(s: &[u8]) -> (u8, u8) {
     /// How common a byte is in text, roughly, and in order only.
     const fn common(c: u8) -> u8 {
@@ -73,6 +74,10 @@ fn rarest_two(s: &[u8]) -> (u8, u8) {
                 a = i;
             }
         }
+    }
+    if s[a] == s[b] {
+        let others = (0..s.len()).filter(|&i| s[i] != s[b]);
+        a = others.min_by_key(|&i| common(i)).unwrap_or(a);
     }
     (a.min(b) as u8, a.max(b) as u8)
 }
@@ -1035,5 +1040,30 @@ impl Compiler<'_, '_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rarest_two;
+
+    #[test]
+    fn rarest_two_takes_different_bytes_if_there_are_any() {
+        for (s, want) in [
+            (&b"x"[..], (0, 0)),
+            (b"xx", (0, 1)),
+            (b"xxname", (1, 4)),
+            (b"hhxx", (0, 2)),
+            (b"xxxxxxxxxxxxy", (1, 12)),
+        ] {
+            let (a, b) = rarest_two(s);
+            assert!(a <= b && usize::from(b) < s.len());
+            assert_eq!(
+                s[usize::from(a)] != s[usize::from(b)],
+                s.iter().any(|c| *c != s[0]),
+                "{s:?}"
+            );
+            assert_eq!((s[usize::from(a)], s[usize::from(b)]), (s[want.0], s[want.1]));
+        }
     }
 }
