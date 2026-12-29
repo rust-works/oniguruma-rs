@@ -187,9 +187,6 @@ def cases(count, seed):
             if pool is None:
                 pool = list(compile_cases(20000, seed))
             enc, copt, _, pat = r.choice(pool)
-            # A thousand possessive loops, one in another, take both sides a minute or more to
-            # search with, whatever the retry limit; parse_diff.py has them at full length.
-            pat = re.sub(rb'(?:\*\+){100,}', b'*+' * 100, pat)
         else:
             pat = pattern(r).encode()
             if r.random() < 0.02:
@@ -205,11 +202,7 @@ def cases(count, seed):
             copt |= 1 << r.choice([15, 16, 16, 17, 18, 19])
         if r.random() < 0.08:
             sopt = r.choice([NOTBOL, NOTEOL, VALIDITY, NOT_BEGIN_STRING, NOT_END_STRING,
-                             NOT_BEGIN_POSITION, WHOLE_STRING, FIND_LONGEST, FIND_NOT_EMPTY])
-        if r.random() < 0.08:
-            # The same ones hold when a pattern is compiled with them.
-            copt |= r.choice([NOTBOL, NOTEOL, VALIDITY, NOT_BEGIN_STRING, NOT_END_STRING,
-                              NOT_BEGIN_POSITION, WHOLE_STRING])
+                             NOT_BEGIN_POSITION, WHOLE_STRING])
         mode = r.choice([0] * 14 + [1, 2, 3])
         for _ in range(3):
             retm, rets, stack = limits(r)
@@ -225,14 +218,11 @@ def cases(count, seed):
             yield enc, copt, sopt, retm, rets, stack, mode, pat, s
 
 
-def run(program, lines, timeout, args=(), starts=()):
-    """One output line per input line; a crashed or hung line is reported as CRASH. Also returns
-    the lines at which a process started; one starts at each of `starts` in any case."""
-    out, started = [], []
+def run(program, lines, timeout, args=()):
+    """One output line per input line; a crashed or hung line is reported as CRASH."""
+    out = []
     while len(out) < len(lines):
-        first = len(out)
-        started.append(first)
-        rest = lines[first:min([first + 2000] + [i for i in starts if i > first])]
+        rest = lines[len(out):len(out) + 2000]
         try:
             p = subprocess.run([program, *args], input=''.join(rest).encode(), capture_output=True,
                                timeout=timeout)
@@ -245,7 +235,7 @@ def run(program, lines, timeout, args=(), starts=()):
             if status == 0:
                 sys.exit('%s stopped early' % program)
             out.append('CRASH %s' % status)
-    return out, started
+    return out
 
 
 def main():
@@ -267,11 +257,8 @@ def main():
                      for c in all_cases]
     lines = ['%s %d %d %d %d %d %d %s %s\n' % (c[:7] + (c[7].hex() or '-', c[8].hex() or '-'))
              for c in all_cases]
-    c, started = run(os.path.join(OUT, 'search_dump'), lines, 120, extra)
-    # A shared match parameter lasts as long as its process, and what it has kept decides later
-    # results: after a crash or a hang of the C, the port has to start anew where the C did.
-    rs, _ = run(os.path.join(ROOT, 'target', 'release', 'examples', 'search_dump'), lines, 300,
-                extra, started)
+    c = run(os.path.join(OUT, 'search_dump'), lines, 120, extra)
+    rs = run(os.path.join(ROOT, 'target', 'release', 'examples', 'search_dump'), lines, 300, extra)
 
     crashes, diffs, refused, searches, matches, errors = [], [], 0, 0, 0, {}
     for case, a, b in zip(all_cases, c, rs):

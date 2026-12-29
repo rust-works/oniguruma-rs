@@ -88,6 +88,8 @@ On Linux, with gcc:
 
 - `tools/parse_diff.py`: the parse tree or the error; with `--compile`, the byte code and the search hints.
 - `tools/search_diff.py`: the result and spans from every start; with `--shared`, one match parameter for all the cases.
+- `tools/scan_diff.py` and `tools/stack_diff.py`: the same for what looks at many bytes at a time, and for stack limits around the
+  sizes at which the stack grows. Run them after a change to `src/simd.rs`, to a loop or to what is pushed.
 - `cargo +nightly fuzz run diff`: port and C in one process, on inputs that coverage of the port guides (`fuzz/src/lib.rs` has
   how bytes become patterns). `cargo +nightly fuzz run search` is the port alone under AddressSanitizer.
 - `tools/bench.py`: the speed of both. A change to `src/exec/vm.rs` wants a run before and after.

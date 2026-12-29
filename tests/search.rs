@@ -289,3 +289,49 @@ fn a_counted_loop_that_takes_nothing_leaves_its_count_on_the_stack() {
     let r = re.search_in(&mut scratch, &subject, 0);
     assert_eq!(r.map_err(|e| e.code), Err(-15));
 }
+
+#[test]
+fn a_long_greedy_loop_gives_back_what_it_took() {
+    // more rounds than are pushed one by one: one entry of the stack stands for the rest
+    for width in ["a", "é", "あ", "aé", "あa"] {
+        for n in [1, 15, 16, 17, 18, 40, 400] {
+            let run = width.repeat(n);
+            for (pattern, tail, want) in [
+                ("^.*", "\nb", run.len()),
+                ("(?s)^.*", "\nb", run.len() + 2),
+                ("^[^,]*", ",b", run.len()),
+                ("^(?:.*)[,;]", ",b", run.len() + 1),
+                ("^\\w*\\w", ",b", run.len()),
+                ("^(?>\\w*),", ",b", run.len() + 1),
+                ("^(?=\\w*,).*b", ",b", run.len() + 2),
+                ("^(?!\\w*;)\\w*", ",b", run.len()),
+            ] {
+                let subject = format!("{run}{tail}");
+                let mut scratch = Scratch::new();
+                let r = compile(pattern).search_in(&mut scratch, subject.as_bytes(), 0);
+                assert_eq!(r.map_err(|e| e.code), Ok(true), "{pattern} {width} {n}");
+                assert_eq!(scratch.span(0), Some((0, want)), "{pattern} {width} {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_greedy_loop_meets_the_limits_of_its_rounds() {
+    // `[ab]*` leaves `n + 1` on the stack and gives them back one retry at a time; below them is
+    // the entry of the match itself
+    let run = |pattern: &str, subject: &str, retries: u64, stack: u32| {
+        let mut scratch = Scratch::new();
+        scratch.set_retry_limit_in_match(retries);
+        scratch.set_match_stack_limit(stack);
+        compile(pattern)
+            .search_in(&mut scratch, subject.as_bytes(), 0)
+            .map_err(|e| e.code)
+    };
+    let subject = "a".repeat(400);
+    assert_eq!(run("\\A[ab]*\\b\\B", &subject, 402, 0), Ok(false));
+    assert_eq!(run("\\A[ab]*\\b\\B", &subject, 401, 0), Err(-17));
+    // the stack has 160 entries, and then 320 whatever the limit; one more goes through
+    assert_eq!(run("\\A[ab]*", &subject[..319], 10_000, 200), Ok(true));
+    assert_eq!(run("\\A[ab]*", &subject[..320], 10_000, 200), Err(-15));
+}
