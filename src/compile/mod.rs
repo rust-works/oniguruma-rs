@@ -538,6 +538,38 @@ mod tests {
                 assert!(!accepts(core::slice::from_ref(&op)), "{op:?}");
             }
         }
+        // where it goes on, by which way it does, and the groups that it sets
+        let lazy = |addr, next: i32, after: i32, mem_end, mem_start| Op::PushLazy {
+            addr,
+            next: Next(next * Next::STEP),
+            lazy: Box::new(Lazy {
+                first: Follow {
+                    mem_end,
+                    ..Follow::default()
+                },
+                is_exact: false,
+                takes: [0; BITSET_REAL_SIZE],
+                stop: [0; BITSET_REAL_SIZE],
+                after: Next(after * Next::STEP),
+                mem_start,
+                if_below: None,
+            }),
+        };
+        assert!(accepts(&[lazy(1, 1, 0, 2, 2)]));
+        for op in [
+            lazy(2, 1, 0, 0, 0),
+            lazy(-1, 1, 0, 0, 0),
+            lazy(1, 2, 0, 0, 0),
+            lazy(1, -1, 0, 0, 0),
+            lazy(1, 1, 2, 0, 0),
+            lazy(1, 1, -1, 0, 0),
+            lazy(1, 1, 0, 3, 0),
+            lazy(1, 1, 0, -1, 0),
+            lazy(1, 1, 0, 0, 3),
+            lazy(1, 1, 0, 0, -1),
+        ] {
+            assert!(!accepts(core::slice::from_ref(&op)), "{op:?}");
+        }
         // a branch, the number of the last one, and whether that is right
         for (branch, last, right) in [(0, 1, true), (1, 1, false), (0, 2, false)] {
             let table = AltTable {

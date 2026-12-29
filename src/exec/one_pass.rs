@@ -14,14 +14,15 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use super::vm::{
-    ascii_of, ascii_pair, ascii_word, byte, char_before, chars, last_char, last_place, same_bytes,
-    skip_ascii, skip_byte, step, step_byte, step_cclass, step_cclass_not, step_mb, step_mix,
-    step_other, step_word, string_cmp_ic, Ascii, ASCII_ALL, ASCII_NOT_NEWLINE, MAX_NEST_LEVEL,
+    ascii_of, ascii_pair, ascii_word, byte, can_go_on, char_before, chars, last_char, last_place,
+    lazy_run, same_bytes, second, skip_ascii, skip_byte, step, step_byte, step_cclass,
+    step_cclass_not, step_mb, step_mix, step_other, step_word, string_cmp_ic, Ascii, ASCII_ALL,
+    ASCII_NOT_NEWLINE, MAX_NEST_LEVEL,
 };
 use super::{fill, stack::INVALID, Region};
 use crate::compile::{
-    First, Mode, Next, OnePass, Op, Regex, TextSegmentBoundaryType, MOST_LOOKED_AT, MOST_REPEATS,
-    MOST_TRIED, MOST_TRIED_OPS,
+    First, Follow, Lazy, Mode, Next, OnePass, Op, Regex, TextSegmentBoundaryType, MOST_LOOKED_AT,
+    MOST_REPEATS, MOST_TRIED, MOST_TRIED_OPS,
 };
 use crate::enc::{onigenc_get_prev_char_head, onigenc_step_back, Encoding};
 use crate::types::*;
@@ -47,7 +48,7 @@ pub(super) struct Bounds {
 impl Bounds {
     pub(super) fn new(one_pass: OnePass, stack: usize, backtracks: u64, from: usize) -> Bounds {
         let choices = backtracks / u64::from(MOST_LOOKED_AT);
-        match stack.checked_sub(usize::from(one_pass.room)) {
+        match stack.checked_sub(usize::from(one_pass.room())) {
             Some(stack) => Bounds {
                 stack,
                 choices,
@@ -68,6 +69,8 @@ impl Bounds {
 /// `Mode::KNOWN` or `match_at` is faster at that. They start the attempt again, so this is also
 /// what can be lost.
 const MOST_RETURNS: u32 = 50;
+/// An attempt that goes back no more often than this on the average is faster than one of `match_at`.
+const FEW_RETURNS: u32 = 4;
 
 /// How many choices can be open at one place of the text.
 const MOST_WAYS: usize = 4;
@@ -291,8 +294,14 @@ fn rounds(ops: &[Op], i: usize, c: u8, rest: &[u8]) -> usize {
     if after(i + 2, *next) != i {
         return 0;
     }
-    let takes = |&b: &u8| b < 0x80 && b != c && b != *d && bitset_at(bs, u32::from(b)) != is_not;
-    rest.iter().take_while(|b| takes(b)).count()
+    let mut n = 0;
+    while let Some(&b) = rest.get(n) {
+        if b >= 0x80 || b == c || b == *d || bitset_at(bs, u32::from(b)) == is_not {
+            break;
+        }
+        n += 1;
+    }
+    n
 }
 
 /// How many of those there is room for, or as many as C's stack has: that is 160 at first, and what a
@@ -407,6 +416,8 @@ pub(super) struct Light<'a> {
     pub(super) keep: usize,
     /// `OnePass::most`, if it is known and no attempt comes near to a limit, or -1.
     most: isize,
+    /// Whether `remember` is to do it. Else it leaves it to `match_at`.
+    remembers: bool,
 }
 
 /// The places after that of an attempt, for one that fails to go on with. Where many fail soon, that
@@ -440,6 +451,7 @@ impl<'a> Light<'a> {
         mem: &'a mut [[usize; 2]],
         work: &'a mut Work,
         bounds: Bounds,
+        remembers: bool,
     ) -> Self {
         Light {
             reg,
@@ -449,6 +461,7 @@ impl<'a> Light<'a> {
             bounds,
             best: (ONIG_MISMATCH as isize, 0),
             most: -1,
+            remembers,
             keep: INVALID,
         }
     }
@@ -460,11 +473,11 @@ impl<'a> Light<'a> {
     /// How to make the attempts of a search.
     #[inline(always)]
     pub(super) fn attempt(&mut self, way: OnePass) -> Attempt {
-        match (self.reg.enc, way.mode) {
-            (Encoding::Utf8, Mode::NONE) => run::<true, { Mode::NONE }, false>,
-            (Encoding::Utf8, Mode::SOME) => run::<true, { Mode::SOME }, false>,
-            (Encoding::Ascii, Mode::NONE) => run::<false, { Mode::NONE }, false>,
-            (Encoding::Ascii, Mode::SOME) => run::<false, { Mode::SOME }, false>,
+        match (self.reg.enc, way.mode()) {
+            (Encoding::Utf8, Mode::NONE) => run::<true, { Mode::NONE }, false, false>,
+            (Encoding::Utf8, Mode::SOME) => run::<true, { Mode::SOME }, false, false>,
+            (Encoding::Ascii, Mode::NONE) => run::<false, { Mode::NONE }, false, false>,
+            (Encoding::Ascii, Mode::SOME) => run::<false, { Mode::SOME }, false, false>,
             _ => self.attempt_with_all(way),
         }
     }
@@ -476,11 +489,12 @@ impl<'a> Light<'a> {
         if self.reg.options & ONIG_OPTION_FIND_LONGEST != 0 || self.reg.enc != Encoding::Utf8 {
             return None;
         }
-        Some(match way.mode {
-            Mode::NONE => run::<true, { Mode::NONE }, true>,
+        Some(match way.mode() {
+            Mode::NONE => run::<true, { Mode::NONE }, true, false>,
             // which gains nothing
             Mode::SOME => return None,
-            _ => run::<true, { Mode::ALL }, true>,
+            _ if way.is_nested() => run::<true, { Mode::ALL }, true, true>,
+            _ => run::<true, { Mode::ALL }, true, false>,
         })
     }
 
@@ -493,21 +507,24 @@ impl<'a> Light<'a> {
             self.work.back.resize(room, Back::default());
         }
         if self.reg.options & ONIG_OPTION_FIND_LONGEST != 0 {
-            if way.most != 0
+            if way.most() != 0
                 && self.bounds.choices > MOST_TRIED
                 && self.bounds.stack > MOST_TRIED_OPS
             {
-                self.most = isize::from(way.most);
+                self.most = isize::from(way.most());
             }
             if enc == Encoding::Utf8 {
                 longest::<true, { Mode::ALL }>
             } else {
                 longest::<false, { Mode::ALL }>
             }
-        } else if enc == Encoding::Utf8 {
-            run::<true, { Mode::ALL }, false>
         } else {
-            run::<false, { Mode::ALL }, false>
+            match (enc, way.is_nested()) {
+                (Encoding::Utf8, false) => run::<true, { Mode::ALL }, false, false>,
+                (Encoding::Utf8, true) => run::<true, { Mode::ALL }, false, true>,
+                (_, false) => run::<false, { Mode::ALL }, false, false>,
+                (_, true) => run::<false, { Mode::ALL }, false, true>,
+            }
         }
     }
 
@@ -518,13 +535,13 @@ impl<'a> Light<'a> {
     pub(super) fn remember(&mut self, start: usize) -> (isize, Attempt) {
         let is_longest = self.reg.options & ONIG_OPTION_FIND_LONGEST != 0;
         let attempt = match (self.reg.enc, is_longest) {
-            (Encoding::Utf8, false) => run::<true, { Mode::KNOWN }, false>,
-            (Encoding::Ascii, false) => run::<false, { Mode::KNOWN }, false>,
+            (Encoding::Utf8, false) => run::<true, { Mode::KNOWN }, false, false>,
+            (Encoding::Ascii, false) => run::<false, { Mode::KNOWN }, false, false>,
             (Encoding::Utf8, true) => longest::<true, { Mode::KNOWN }>,
             (Encoding::Ascii, true) => longest::<false, { Mode::KNOWN }>,
         };
         let Work { back, known } = &mut *self.work;
-        if known.start(self.reg, self.str, back) {
+        if self.remembers && known.start(self.reg, self.str, back) {
             (attempt(self, start, None), attempt)
         } else {
             (LEFT, attempt)
@@ -538,7 +555,7 @@ fn longest<const UTF8: bool, const MODE: u8>(
     start: usize,
     _: Option<&More<'_>>,
 ) -> isize {
-    let r = run::<UTF8, MODE, false>(light, start, None);
+    let r = run::<UTF8, MODE, false, true>(light, start, None);
     if r < 0 {
         return r;
     }
@@ -553,8 +570,9 @@ fn longest<const UTF8: bool, const MODE: u8>(
 }
 
 /// `MODE`: `OnePass::mode`. The less there is to come back to, the less there is to set up.
+/// `NEST`: `OnePass::is_nested`. What is only for that makes each operation of all others slower.
 #[inline(never)]
-fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
+fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
     light: &mut Light<'_>,
     mut start: usize,
     more: Option<&More<'_>>,
@@ -582,7 +600,10 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
     };
     let end = str.len();
     let ops = &reg.ops[..];
+    let mut returns = 0u32;
     'places: loop {
+        // of all attempts, less so many for each: where all of them go back it adds up as well
+        returns = returns.saturating_sub(FEW_RETURNS);
         fill(&mut mem[1..], [INVALID; 2]);
 
         let mut s = start;
@@ -604,7 +625,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
         let mut n_back = 0;
         let mut height = 0u32;
         let mut longest = ONIG_MISMATCH as isize;
-        let mut returns = 0;
         let mut keep = start;
         let mut calls = Calls {
             last: usize::MAX,
@@ -1026,7 +1046,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                 }
                 Op::Jump { addr } => i = i.wrapping_add_signed(*addr as isize),
 
-                Op::Call { addr } if MODE == Mode::ALL => {
+                Op::Call { addr } if MODE == Mode::ALL && NEST => {
                     if calls.depth == MAX_NEST_LEVEL {
                         fail!();
                     }
@@ -1044,7 +1064,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                         go_straight!();
                     }
                 }
-                Op::Return if MODE == Mode::ALL => {
+                Op::Return if MODE == Mode::ALL && NEST => {
                     let Some(&Back { a, b, .. }) = back.get(calls.last) else {
                         return LEFT;
                     };
@@ -1067,7 +1087,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                     calls.depth -= 1;
                     i = a;
                 }
-                Op::MemEndRec { num } if MODE == Mode::ALL => {
+                Op::MemEndRec { num } if MODE == Mode::ALL && NEST => {
                     let Some(start) = start_of(&back[..n_back], *num as u32) else {
                         return LEFT;
                     };
@@ -1088,7 +1108,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                         }
                     }
                 }
-                Op::MemEndPushRec { num } if MODE == Mode::ALL => {
+                Op::MemEndPushRec { num } if MODE == Mode::ALL && NEST => {
                     let Some(start) = start_of(&back[..n_back], *num as u32) else {
                         return LEFT;
                     };
@@ -1245,8 +1265,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                 }
                 Op::PushIfPeekNext { addr, c } if MODE >= Mode::ALL => {
                     if s < end && byte(str, s) == *c {
-                        if let (Mode::ALL, Some(Op::PushSet { first, other, .. })) =
-                            (MODE, ops.get(i + 1))
+                        if let (Mode::ALL, true, Some(Op::PushSet { first, other, .. })) =
+                            (MODE, NEST, ops.get(i + 1))
                         {
                             if other.is_some_and(|d| d != *c)
                                 && !bitset_at(&first.set, u32::from(*c))
@@ -1259,7 +1279,23 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                         }
                         pushed += 1;
                         other_way!(i.wrapping_add_signed(*addr as isize));
-                    } else if MODE == Mode::ALL {
+                    } else if MODE == Mode::ALL && NEST {
+                        if let Some(Op::PushSet {
+                            addr,
+                            first,
+                            other: Some(d),
+                        }) = ops.get(i + 1)
+                        {
+                            if s < end
+                                && byte(str, s) == *d
+                                && !bitset_at(&first.set, u32::from(*d))
+                            {
+                                // only the other branch of that
+                                others += 1;
+                                i = (i + 1).wrapping_add_signed(*addr as isize);
+                                continue;
+                            }
+                        }
                         let n = rounds(ops, i, *c, str.get(s..).unwrap_or_default());
                         if n != 0 {
                             s += n;
@@ -1290,6 +1326,73 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                     other_way!(i.wrapping_add_signed(*addr as isize));
                     i += 1;
                 }
+                Op::PushLazy { addr, next, lazy } if MODE != Mode::NONE => {
+                    let first = &lazy.first;
+                    let fails = u64::from(first.fails);
+                    let by_character = i.wrapping_add_signed(*addr as isize);
+                    if lazy.after.steps() == 0 {
+                        let mut e = skip_to(&lazy.stop, str, s);
+                        if first.then != 0 {
+                            e = skip_to_two(reg, lazy, str, e);
+                        }
+                        if e != s {
+                            // what these leave of the groups is as what comes next leaves it
+                            others += (e - s) as u64 * fails;
+                            s = e;
+                        }
+                    }
+                    let (goes_on, takes) = match str.get(s) {
+                        Some(&c) => (
+                            bitset_at(&first.set, u32::from(c))
+                                && (first.then == 0 || can_go_on_from(reg, first, str, s)),
+                            bitset_at(&lazy.takes, u32::from(c)),
+                        ),
+                        None => (first.at_end, false),
+                    };
+                    if goes_on {
+                        pushed += 1;
+                        if takes || MODE == Mode::KNOWN {
+                            other_way!(by_character);
+                        } else {
+                            // C comes back to it for nothing
+                            others += 1;
+                            if MODE == Mode::ALL {
+                                height += 1;
+                                if height as usize > bounds.stack {
+                                    return LEFT;
+                                }
+                            }
+                        }
+                        i = after(i, *next);
+                        continue;
+                    }
+                    others += fails;
+                    lazy_groups(lazy, mem, &counts, s);
+                    if !takes {
+                        fail!();
+                    }
+                    if byte(str, s) < 0x80 {
+                        s += 1;
+                    } else if let (0, Some(body)) = (lazy.after.steps(), ops.get(by_character)) {
+                        let (e, passed, can) = lazy_run(reg, body, first, str, s, end);
+                        others += passed as u64 * fails;
+                        s = e;
+                        if can {
+                            continue;
+                        }
+                        lazy_groups(lazy, mem, &counts, s);
+                        fail!();
+                    } else {
+                        let step = ops
+                            .get(by_character)
+                            .and_then(|body| step_one(body, enc, str, s));
+                        match step {
+                            Some(e) => s = e,
+                            None => fail!(),
+                        }
+                    }
+                    i = after(i, lazy.after);
+                }
                 Op::PushSet { addr, first, other }
                 | Op::PushMem {
                     addr, first, other, ..
@@ -1317,7 +1420,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                         }
                         pushed += 1;
                         match other {
-                            Some(c) if MODE == Mode::ALL && (s >= end || byte(str, s) != *c) => {
+                            Some(c)
+                                if MODE == Mode::ALL
+                                    && NEST
+                                    && (s >= end || byte(str, s) != *c) =>
+                            {
                                 // C pushes it, and comes back to it for nothing
                                 others += 1;
                                 height += 1;
@@ -1342,7 +1449,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                             1
                         };
                         failed_for_all!(fails);
-                        if MODE == Mode::ALL && other.is_some_and(|c| s >= end || byte(str, s) != c)
+                        if MODE == Mode::ALL
+                            && NEST
+                            && other.is_some_and(|c| s >= end || byte(str, s) != c)
                         {
                             fail!();
                         }
@@ -1660,6 +1769,95 @@ fn undo(e: &Back, mem: &mut [[usize; 2]], counts: &mut [u32; MOST_REPEATS], call
         COUNT => counts[e.a] = e.b as u32,
         _ => {}
     }
+}
+
+/// The groups that the way on of a `PushLazy` leaves behind that has failed at `s`.
+#[inline(always)]
+fn lazy_groups(lazy: &Lazy, mem: &mut [[usize; 2]], counts: &[u32; MOST_REPEATS], s: usize) {
+    if lazy.first.mem_end != 0 {
+        mem[lazy.first.mem_end as usize][1] = s;
+    }
+    if lazy.mem_start != 0 {
+        let is_set = match lazy.if_below {
+            Some((id, n)) => i64::from(counts[id as usize]) + 1 < i64::from(n),
+            None => true,
+        };
+        if is_set {
+            mem[lazy.mem_start as usize][0] = s;
+        }
+    }
+}
+
+/// The first place from `s` on with a byte of `stop`, or the end.
+#[inline(always)]
+fn skip_to(stop: &BitSet, str: &[u8], mut s: usize) -> usize {
+    /// So many are looked at one at a time.
+    const NEAR: usize = 8;
+
+    let near = str.len().min(s + NEAR);
+    while s < near {
+        if bitset_at(stop, u32::from(byte(str, s))) {
+            return s;
+        }
+        s += 1;
+    }
+    match str.get(s..) {
+        Some(rest) if !rest.is_empty() => s + crate::simd::find(stop, rest).unwrap_or(rest.len()),
+        _ => s,
+    }
+}
+
+/// `can_go_on`, which `run` has no registers for.
+#[inline(never)]
+fn can_go_on_from(reg: &Regex, first: &Follow, str: &[u8], s: usize) -> bool {
+    can_go_on(reg, first, str, s, str.len())
+}
+
+/// `skip_to` where two characters tell whether what comes after the loop can start, from where the
+/// first one can.
+#[inline(never)]
+fn skip_to_two(reg: &Regex, lazy: &Lazy, str: &[u8], mut s: usize) -> usize {
+    const NEAR: usize = 8;
+    /// The first block that is looked through at once.
+    const BLOCK: usize = 64;
+
+    let Some(then) = second(reg, &lazy.first) else {
+        return s;
+    };
+
+    let near = str.len().min(s + NEAR);
+    while s < near {
+        let c = u32::from(byte(str, s));
+        if !bitset_at(&lazy.takes, c)
+            || c >= 0x80
+            || bitset_at(&lazy.first.set, c)
+                && str
+                    .get(s + 1)
+                    .is_none_or(|&c| bitset_at(then, u32::from(c)))
+        {
+            return s;
+        }
+        s += 1;
+    }
+    let mut not_taken = lazy.takes.map(|w| !w);
+    not_taken[4..].fill(0);
+    let mut len = BLOCK;
+    while let Some(rest) = str.get(s..).filter(|rest| rest.len() > 1) {
+        let block = &rest[..rest.len().min(len)];
+        let pair = crate::simd::find_pair(&lazy.stop, then, block);
+        // the last byte only as the one that comes after another
+        let n = pair.unwrap_or(block.len() - 1);
+        // where a character is not taken it does not matter which one comes after it
+        if let Some(n) = crate::simd::find(&not_taken, &block[..n]) {
+            return s + n;
+        }
+        s += n;
+        if pair.is_some() {
+            return s;
+        }
+        len *= 2;
+    }
+    s
 }
 
 /// Goes back to the last place from which there is another way, and undoes what has been done

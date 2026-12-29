@@ -5,50 +5,92 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
-use super::fuse::{first_bytes, takes_one, target, OTHER_ROOM};
+use super::fuse::{first_bytes, next_of, takes_one, target, OTHER_ROOM};
 use super::{CheckPositionType, Literal, Next, Op, OptimizeType, Program, NOT_FIRST_MATCH};
 use crate::enc::unicode::words_below_256;
 use crate::enc::Encoding;
 use crate::parse::{SAVE_KEEP, UPDATE_VAR_KEEP_FROM_STACK_LAST};
 use crate::types::*;
 
-/// How `exec::one_pass` can make an attempt.
+/// How `exec::one_pass` can make an attempt: the bits of `Found`, of which the methods are, in one
+/// word, as it is handed on in every search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OnePass {
+pub struct OnePass(u32);
+
+impl OnePass {
+    fn of(room: u8, mode: u8, most: u8) -> OnePass {
+        OnePass(
+            Found::YES
+                | (u32::from(mode) * Found::MODE)
+                | (u32::from(room) * Found::ROOM)
+                | (u32::from(most) * Found::MOST),
+        )
+    }
+
     /// How many entries C's stack can have more, for a while, than what stays on it.
-    pub(crate) room: u8,
+    #[inline(always)]
+    pub(crate) fn room(self) -> u8 {
+        (self.0 / Found::ROOM) as u8
+    }
+
     /// One of `Mode`.
-    pub(crate) mode: u8,
+    #[inline(always)]
+    pub(crate) fn mode(self) -> u8 {
+        (self.0 / Found::MODE % 4) as u8
+    }
+
     /// For `ONIG_OPTION_FIND_LONGEST`, how long a match can be, if that is known, or 0:
     /// `Program::most_bytes`.
-    pub(crate) most: u8,
+    #[inline(always)]
+    pub(crate) fn most(self) -> u8 {
+        (self.0 / Found::MOST) as u8
+    }
+
     /// Whether a match can lack what the optimization looks for, where that looks for it: something
     /// looks at what is before the place where the attempt starts, or can take fewer bytes or more
     /// than the optimization counts with.
-    pub(crate) can_lack: bool,
-    /// Bits of `Found`, of which the methods below are.
-    routes: u32,
-}
+    #[inline(always)]
+    pub(crate) fn can_lack(self) -> bool {
+        self.0 & Found::CAN_LACK != 0
+    }
 
-impl OnePass {
     /// Whether every search forward starts with an attempt where it starts, or at the first place
     /// that the optimization finds, and the first match ends it.
     #[inline(always)]
     pub(crate) fn is_simple(self) -> bool {
-        self.routes & Found::SIMPLE != 0
+        self.0 & Found::SIMPLE != 0
     }
 
     /// Whether it is so, and the program is an operation that takes one character, and no more.
     #[inline(always)]
     pub(crate) fn is_one_char(self) -> bool {
-        self.routes & Found::ONE_CHAR != 0
+        self.0 & Found::ONE_CHAR != 0
     }
 
     /// Whether every search forward starts with what the optimization finds, a match starts no
     /// more than so far before that, and the first match ends it.
     #[inline(always)]
     pub(crate) fn is_near(self) -> bool {
-        self.routes & Found::NEAR != 0
+        self.0 & Found::NEAR != 0
+    }
+
+    /// Whether what a match ends with is the end, nothing else narrows where one can start, and the
+    /// first match ends a search: what the optimization finds, if there is one, is where one starts.
+    #[inline(always)]
+    pub(crate) fn is_to_end(self) -> bool {
+        self.0 & Found::TO_END != 0
+    }
+
+    /// Whether there are calls, or a loop over a class or something in brackets, `[^()]|\((..)\)`.
+    #[inline(always)]
+    pub(crate) fn is_nested(self) -> bool {
+        self.0 & Found::NESTED != 0
+    }
+
+    /// Whether it is one for `Mode::KNOWN`, instead of `Mode::ALL`.
+    #[inline(always)]
+    pub(crate) fn is_known(self) -> bool {
+        self.0 & Found::KNOWN != 0
     }
 }
 
@@ -138,6 +180,12 @@ impl Found {
     const ONE_CHAR: u32 = 1 << 27;
     /// `OnePass::is_near`.
     const NEAR: u32 = 1 << 28;
+    /// `OnePass::is_to_end`.
+    const TO_END: u32 = 1 << 29;
+    /// `OnePass::is_nested`.
+    const NESTED: u32 = 1 << 30;
+    /// `OnePass::is_known`.
+    const KNOWN: u32 = 1 << 31;
 }
 
 impl Clone for Found {
@@ -271,13 +319,7 @@ impl Program {
         if found < Found::NO {
             found = self.look_for_one_pass(found, len);
         }
-        (found & Found::YES != 0).then_some(OnePass {
-            room: (found / Found::ROOM) as u8,
-            mode: (found / Found::MODE % 4) as u8,
-            most: (found / Found::MOST) as u8,
-            can_lack: found & Found::CAN_LACK != 0,
-            routes: found,
-        })
+        (found & Found::YES != 0).then_some(OnePass(found))
     }
 
     /// The mode, for the tools.
@@ -285,7 +327,7 @@ impl Program {
     pub fn how(&self) -> &'static str {
         match self.only_one_pass().or_else(|| self.only_light()) {
             None => "none",
-            Some(one) => ["NONE", "SOME", "ALL"][usize::from(one.mode)],
+            Some(one) => ["NONE", "SOME", "ALL"][usize::from(one.mode())],
         }
     }
 
@@ -309,10 +351,14 @@ impl Program {
             let how = match self.only_one_pass().or_else(|| self.only_light()) {
                 None => Found::NO,
                 Some(one) => {
-                    let mode = u32::from(one.mode) * Found::MODE;
                     let lack = u32::from(self.can_lack()) * Found::CAN_LACK;
-                    let ends_at_first =
-                        self.anchor == 0 && self.options & ONIG_OPTION_FIND_LONGEST == 0;
+                    // these two do not say where, but what the others do not
+                    let anchor = self.anchor & !(ANCR_LOOK_BEHIND | ANCR_PREC_READ_NOT);
+                    let is_first = self.options & ONIG_OPTION_FIND_LONGEST == 0;
+                    let ends_at_first = anchor == 0 && is_first;
+                    let is_to_end = matches!(anchor, ANCR_END_BUF | ANCR_SEMI_END_BUF)
+                        && is_first
+                        && (self.optimize == OptimizeType::None || self.finds_start());
                     let is_simple = ends_at_first
                         && (self.optimize == OptimizeType::None || self.finds_start());
                     let is_near = ends_at_first
@@ -321,14 +367,15 @@ impl Program {
                         && matches!(self.optimize, OptimizeType::StrFast | OptimizeType::Map);
                     let is_one_char =
                         is_simple && matches!(&self.ops[..], [op, Op::End] if takes_one(op));
-                    Found::YES
+                    let is_known = one.mode() == Mode::ALL && self.known_from().is_some();
+                    one.0
                         | if is_simple { Found::SIMPLE } else { 0 }
                         | if is_one_char { Found::ONE_CHAR } else { 0 }
                         | if is_near { Found::NEAR } else { 0 }
+                        | if is_to_end { Found::TO_END } else { 0 }
+                        | if self.is_nested() { Found::NESTED } else { 0 }
+                        | if is_known { Found::KNOWN } else { 0 }
                         | lack
-                        | mode
-                        | (u32::from(one.room) * Found::ROOM)
-                        | (u32::from(one.most) * Found::MOST)
                 }
             };
             how | self.look_for_first()
@@ -396,6 +443,7 @@ impl Program {
             | Op::PushSet { .. }
             | Op::PushMem { .. }
             | Op::PushStr1 { .. }
+            | Op::PushLazy { .. }
             | Op::PushTable { .. }
             | Op::PushLoop { .. }
             | Op::PushPopLoop { .. }
@@ -594,6 +642,7 @@ impl Program {
                 || matches!(
                     self.ops[i],
                     Op::Push { .. }
+                        | Op::PushLazy { .. }
                         | Op::Repeat { .. }
                         | Op::RepeatInc { .. }
                         | Op::Mark { .. }
@@ -607,17 +656,12 @@ impl Program {
                         | Op::BackrefNIc { .. }
                 );
         }
-        Some(OnePass {
-            room: u8::try_from(room + 2).ok()?,
-            mode: if has_ways || has_table && has_loop_by_character {
-                Mode::SOME
-            } else {
-                Mode::NONE
-            },
-            most: 0,
-            can_lack: false,
-            routes: 0,
-        })
+        let mode = if has_ways || has_table && has_loop_by_character {
+            Mode::SOME
+        } else {
+            Mode::NONE
+        };
+        Some(OnePass::of(u8::try_from(room + 2).ok()?, mode, 0))
     }
 
     /// Whether all operations are ones that `exec::one_pass` can come back from: `Mode::ALL`.
@@ -658,6 +702,7 @@ impl Program {
                     // and the way out of a loop
                     room = room.max(first.room).max(OTHER_ROOM + 1);
                 }
+                Op::PushLazy { lazy, .. } => room = room.max(lazy.first.room),
                 op if is_test(op) => {}
                 Op::End
                 | Op::CheckPosition {
@@ -701,17 +746,26 @@ impl Program {
                 _ => return None,
             }
         }
-        Some(OnePass {
-            room: u8::try_from(room + 2).ok()?,
-            mode: Mode::ALL,
-            most: if self.options & ONIG_OPTION_FIND_LONGEST != 0 {
-                self.most_bytes().unwrap_or(0)
-            } else {
-                0
-            },
-            can_lack: false,
-            routes: 0,
-        })
+        let most = if self.options & ONIG_OPTION_FIND_LONGEST != 0 {
+            self.most_bytes().unwrap_or(0)
+        } else {
+            0
+        };
+        Some(OnePass::of(u8::try_from(room + 2).ok()?, Mode::ALL, most))
+    }
+
+    /// `OnePass::is_nested`.
+    fn is_nested(&self) -> bool {
+        self.ops.iter().any(|op| matches!(op, Op::Call { .. }))
+            || self.ops.windows(2).any(|w| {
+                matches!(
+                    w,
+                    [
+                        Op::PushIfPeekNext { .. },
+                        Op::PushSet { other: Some(_), .. }
+                    ]
+                )
+            })
     }
 
     /// How long a match can be, for a program of a few strings that are alternatives. C pushes no
@@ -738,6 +792,7 @@ impl Program {
                 Op::Str { ref s, next: n, .. } => next(s.len(), n)?,
                 Op::Jump { addr } => on(target(i, addr, len))?,
                 Op::Push { addr }
+                | Op::PushLazy { addr, .. }
                 | Op::PushSet { addr, .. }
                 | Op::PushOrJumpExact1 { addr, .. }
                 | Op::PushTable { addr, .. } => or(on(Some(i + 1))?, on(target(i, addr, len))?),
@@ -897,7 +952,7 @@ impl Program {
                 target(i, addr, len).is_some()
                     && self.starts(i + 1, look, &mut |b| are_apart(&first, &b))
             }
-            Op::Push { addr } => {
+            Op::Push { addr } | Op::PushLazy { addr, .. } => {
                 target(i, addr, len)
                     .is_some_and(|exit| self.is_choice_decided(i + 1, exit, look))
                     || self.is_negative_look(i)
@@ -1105,6 +1160,7 @@ impl Program {
                 target(at, addr, len).is_some_and(|to| self.cannot_fail(to, left))
             }
             Op::Push { addr }
+            | Op::PushLazy { addr, .. }
             | Op::PushStr1 { addr, .. }
             | Op::PushSet { addr, .. }
             | Op::PushTable { addr, .. } => {
@@ -1272,6 +1328,7 @@ impl Program {
                     f(first)
                 }
                 Op::Push { addr }
+                | Op::PushLazy { addr, .. }
                 | Op::PushSet { addr, .. }
                 | Op::PushMem { addr, .. }
                 | Op::PushStr1 { addr, .. }
@@ -1402,19 +1459,6 @@ fn by_lead_byte<'a>(x: &Start<'a>) -> Start<'a> {
         }
     }
     Start { set, ..*x }
-}
-
-fn next_of(op: &Op) -> Next {
-    match op {
-        Op::Str1 { next, .. }
-        | Op::Str2 { next, .. }
-        | Op::Str { next, .. }
-        | Op::CClass { next, .. }
-        | Op::CClassNot { next, .. }
-        | Op::CClassMix { next, .. }
-        | Op::Word { next } => *next,
-        _ => Next::default(),
-    }
 }
 
 fn only(c: u8) -> BitSet {

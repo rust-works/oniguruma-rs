@@ -1452,6 +1452,37 @@ fn run<const UTF8: bool>(
                     continue 'vm;
                 }
 
+                Op::PushLazy { addr, lazy, .. } => {
+                    let to = rel(pc, *addr);
+                    let first = &lazy.first;
+                    if !lazy.is_exact
+                        || can_start!(first) && can_go_on(reg, first, str, s, right_range)
+                        || lacks_room!(usize::from(first.room))
+                    {
+                        push_alt!(to.addr(), s);
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+                    let mut n = 1;
+                    let body = ops.get((to.addr() - ops.as_ptr().addr()) / size_of::<Op>());
+                    let (is_loop, by_character) = (lazy.after.steps() == 0, to);
+                    if let (true, Some(body)) = (is_loop, body) {
+                        let (e, passed, can) = lazy_run(reg, body, first, str, s, right_range);
+                        s = e;
+                        n += passed as u64;
+                        if !can {
+                            pc = by_character;
+                        }
+                    } else {
+                        pc = by_character;
+                    }
+                    if first.mem_end != 0 {
+                        set_end!(first.mem_end as usize, s);
+                    }
+                    backtracks!(n * u64::from(first.fails));
+                    continue 'vm;
+                }
+
                 Op::PushMem {
                     addr, num, first, ..
                 } => {
@@ -2579,15 +2610,7 @@ pub(super) fn last_char(
     let then = second(reg, follow);
     // it is one character long at least, so before the end
     let can = |p: usize| {
-        can_follow(follow, str, p, right_range)
-            && then.is_none_or(|then| {
-                let e = p + if byte(str, p) < 0x80 {
-                    1
-                } else {
-                    reg.enc.mbc_enc_len(str, p)
-                };
-                can_then(then, str, e, right_range)
-            })
+        can_follow(follow, str, p, right_range) && can_go_on(reg, follow, str, p, right_range)
     };
     let (mut p, mut n) = (hi, 0);
     for _ in 0..BY_ONE {
@@ -2789,7 +2812,8 @@ fn end_of_run(
 }
 
 /// The last place from `lo` to `hi`, characters of one byte, where what follows the loop can succeed.
-#[inline]
+// `run` in `one_pass` has no registers for it
+#[inline(never)]
 pub(super) fn last_place(
     reg: &Regex,
     follow: &Follow,
@@ -2841,9 +2865,71 @@ fn can_then(then: &BitSet, str: &[u8], p: usize, right_range: usize) -> bool {
     p >= right_range || str.get(p).is_none_or(|&c| bitset_at(then, u32::from(c)))
 }
 
+/// Goes on in a lazy loop from `s`, where what follows it, `follow`, has failed: to the next place
+/// where that can succeed, or the last one that `body`, which takes one character, comes to. How
+/// often it has failed on the way, that last place included, and whether it can succeed there.
+#[inline(never)]
+pub(super) fn lazy_run(
+    reg: &Regex,
+    body: &Op,
+    follow: &Follow,
+    str: &[u8],
+    mut s: usize,
+    right_range: usize,
+) -> (usize, usize, bool) {
+    let ascii = ascii_of(body);
+    let then = second(reg, follow);
+    let mut n = 0;
+    while s < right_range {
+        let Some(&c) = str.get(s) else {
+            break;
+        };
+        let next = match (ascii, body) {
+            (Some((set, invert)), _) if c < 0x80 => {
+                ((set[usize::from(c >> 5)] ^ invert) & 1 << (c & 0x1f) != 0).then_some(s + 1)
+            }
+            (_, Op::Str1 { c: d, .. }) => (c == *d).then_some(s + 1),
+            _ => step_other(body, reg.enc, str, s, right_range),
+        };
+        let Some(next) = next else {
+            break;
+        };
+        s = next;
+        if can_follow(follow, str, s, right_range)
+            && then.is_none_or(|_| can_go_on(reg, follow, str, s, right_range))
+        {
+            return (s, n, true);
+        }
+        n += 1;
+    }
+    (s, n, false)
+}
+
+/// Whether what `follow` is of can go on after the character at `s`, as far as that is known.
+#[inline(always)]
+pub(super) fn can_go_on(
+    reg: &Regex,
+    follow: &Follow,
+    str: &[u8],
+    s: usize,
+    right_range: usize,
+) -> bool {
+    follow.then == 0
+        || second(reg, follow).is_none_or(|then| {
+            str.get(s).is_none_or(|&c| {
+                let n = if c < 0x80 {
+                    1
+                } else {
+                    reg.enc.mbc_enc_len(str, s)
+                };
+                can_then(then, str, s + n, right_range)
+            })
+        })
+}
+
 /// The bytes that `Follow::then` stands for.
 #[inline(always)]
-fn second<'a>(reg: &'a Regex, follow: &Follow) -> Option<&'a BitSet> {
+pub(super) fn second<'a>(reg: &'a Regex, follow: &Follow) -> Option<&'a BitSet> {
     reg.seconds.get(usize::from(follow.then).wrapping_sub(1))
 }
 

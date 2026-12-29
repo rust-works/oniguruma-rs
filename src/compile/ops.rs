@@ -74,7 +74,8 @@ impl Next {
     /// By how many operations.
     #[inline]
     pub(crate) fn steps(self) -> isize {
-        (self.0 / Self::STEP) as isize
+        // always a multiple, so that no more than a shift is needed
+        (self.0 >> Self::STEP.trailing_zeros()) as isize
     }
 }
 
@@ -124,6 +125,44 @@ pub struct AltTable {
     pub(crate) by_byte: [u8; CHAR_MAP_SIZE],
     /// The branches: each but the last one is the `Push` before it.
     pub(crate) branches: Vec<Next>,
+}
+
+/// A repeat, and how many times it has come at the most.
+pub(crate) type Repeated = (i32, i32);
+
+/// What is known of the two ways of an `Op::PushLazy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lazy {
+    /// Of the way that goes on. `fails` and `room` are the most there can be.
+    pub(crate) first: Follow,
+    /// Whether `first` is just what C does, so that the general matcher can go by it.
+    pub(crate) is_exact: bool,
+    /// The bytes that the character can start with.
+    pub(crate) takes: BitSet,
+    /// Those of the first characters after which it is not just the same again: what is not ASCII,
+    /// what `first` can start with, and what is not taken.
+    pub(crate) stop: BitSet,
+    /// Where it goes on after the character, from the `PushLazy`: 0 for a loop.
+    pub(crate) after: Next,
+    /// A group whose start is set by the way that goes on, or 0,
+    pub(crate) mem_start: i32,
+    /// but only if this repeat has come fewer times than this, less one.
+    pub(crate) if_below: Option<Repeated>,
+}
+
+impl Lazy {
+    /// `first`, but without this push, is known of the way that goes on.
+    pub(super) fn set_first(&mut self, first: Follow) {
+        self.first = Follow {
+            room: first.room + 1,
+            ..first
+        };
+        self.stop = first.set;
+        for (stop, takes) in self.stop.iter_mut().zip(self.takes) {
+            *stop |= !takes;
+        }
+        self.stop[4..].fill(!0);
+    }
 }
 
 /// `Operation`. The names are those of `enum OpCode` without `OP_`.
@@ -206,6 +245,13 @@ pub enum Op {
         addr: i32,
         c: u8,
         next: Next,
+    },
+    /// A `Push` whose `ALT` is an operation that takes one character, for `x*?`, `x+?` and `x??`.
+    /// `next` is where the way before it goes on.
+    PushLazy {
+        addr: i32,
+        next: Next,
+        lazy: Box<Lazy>,
     },
     /// The first `Push` of an alternation.
     PushTable {

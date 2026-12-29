@@ -522,7 +522,7 @@ pub fn onig_search_with_param(
     // whether what it needs is there, unless it could go back and try more. Not if what is needed
     // may not be where C looks for it: C does not find such a match, and an attempt does.
     if let (Some(way), true) = (one_pass, is_at_begin && mp.stack.has_kept()) {
-        let way = if way.can_lack { None } else { Some(way) };
+        let way = if way.can_lack() { None } else { Some(way) };
         if reg.optimize != OptimizeType::None
             && ((str.len() - start) as i64) < i64::from(reg.threshold_len)
         {
@@ -531,7 +531,7 @@ pub fn onig_search_with_param(
         if can_start_at(reg, mp, &str[start..]) == Some(false) {
             return Ok(None);
         }
-        if let Some(way) = way.filter(|way| way.mode < Mode::ALL) {
+        if let Some(way) = way.filter(|way| way.mode() < Mode::ALL) {
             let area = Area {
                 from: start,
                 start,
@@ -621,7 +621,7 @@ pub fn onig_search_with_param(
         if reg.anchor == 0
             && start < range
             // see above
-            && !way.can_lack
+            && !way.can_lack()
             && reg.dist_max != INFINITE_LEN
             && reg.options & ONIG_OPTION_FIND_LONGEST == 0
             && (str.len() - start) as i64 >= i64::from(reg.threshold_len)
@@ -794,7 +794,7 @@ pub fn onig_search_with_param(
             && (str.is_empty()
                 || reg.optimize == OptimizeType::None
                     && (from == start
-                        || !way.can_lack && from + reg.enc.mbc_enc_len(str, from) <= start));
+                        || !way.can_lack() && from + reg.enc.mbc_enc_len(str, from) <= start));
         if start < range || only_end {
             // Where the first attempt is, which mostly is the only one. Only if there is none
             // where the optimization has found something, there may not be any.
@@ -962,7 +962,7 @@ fn light_first(
     let bounds = Bounds::new(way, first_cap, mp.retry_limit_in_match, area.from);
     let n = reg.num_mem as usize + 1;
     make_room(&mut mp.mem, n);
-    let mut light = Light::new(reg, str, &mut mp.mem[..n], &mut mp.light, bounds);
+    let mut light = Light::new(reg, str, &mut mp.mem[..n], &mut mp.light, bounds, true);
     let run = light.attempt(way);
     let mut any = at.is_some();
     let first = at.map(|s| run(&mut light, s, None));
@@ -1447,7 +1447,7 @@ fn light_search(
     /// More than this is more than it saves.
     const MOST: u32 = 8;
     const MANY: u32 = 4;
-    if way.mode == Mode::SOME {
+    if way.mode() == Mode::SOME {
         // which none goes on in: without all that is for it below
         let next = |s, limit| match &starts {
             Some(first) => next_start(first, reg.enc, str, s, limit),

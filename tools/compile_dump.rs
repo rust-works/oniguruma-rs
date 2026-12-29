@@ -58,6 +58,7 @@ fn op(out: &mut String, op: &Op) {
         | Op::PushSet { addr, .. }
         | Op::PushMem { addr, .. }
         | Op::PushStr1 { addr, .. }
+        | Op::PushLazy { addr, .. }
         | Op::PushTable { addr, .. } => p!("push {addr}"),
         Op::Str1 { c, .. } => {
             p!("str 1 1 ");

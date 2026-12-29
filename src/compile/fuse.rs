@@ -4,7 +4,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::{AltTable, Follow, Next, Op, Program};
+use super::{AltTable, Follow, Lazy, Next, Op, Program, Repeated};
 use crate::enc::Encoding;
 use crate::types::*;
 
@@ -69,6 +69,20 @@ pub(super) fn takes_one(op: &Op) -> bool {
             | Op::AnyChar
             | Op::AnyCharMl
     )
+}
+
+/// Where `op` goes on, if it is one that does so by a `Next`, and else at the operation after it.
+pub(super) fn next_of(op: &Op) -> Next {
+    match op {
+        Op::Str1 { next, .. }
+        | Op::Str2 { next, .. }
+        | Op::Str { next, .. }
+        | Op::CClass { next, .. }
+        | Op::CClassNot { next, .. }
+        | Op::CClassMix { next, .. }
+        | Op::Word { next } => *next,
+        _ => Next::default(),
+    }
 }
 
 /// What two ways can go on with, of which the second is tried when the first has failed. With the
@@ -152,6 +166,10 @@ impl Program {
                     }
                 }
                 Op::Push { addr } => {
+                    if let Some(op) = self.push_lazy(i, addr, has_pop) {
+                        self.ops[i] = op;
+                        continue;
+                    }
                     let Some(op) = self.push_and_more(i, addr, has_pop) else {
                         continue;
                     };
@@ -204,6 +222,7 @@ impl Program {
                 | Op::PushOrJumpLoop { addr, .. }
                 | Op::RepeatOne { addr, .. } => addr,
                 Op::AnyCharStar { .. } | Op::AnyCharMlStar { .. } => 1,
+                Op::PushLazy { next, .. } => next.steps() as i32,
                 _ => continue,
             };
             let Some((mut first, set)) =
@@ -227,6 +246,14 @@ impl Program {
             | Op::AnyCharMlStar { follow } = &mut self.ops[i]
             {
                 *follow = first;
+            } else if let Op::PushLazy { lazy, .. } = &mut self.ops[i] {
+                // one is enough where the loop does not take what comes after it
+                if (0..4).all(|w| lazy.takes[w] & first.set[w] == 0) {
+                    first.then = 0;
+                }
+                lazy.is_exact = true;
+                lazy.set_first(first);
+                (lazy.mem_start, lazy.if_below) = (0, None);
             }
         }
     }
@@ -394,6 +421,7 @@ impl Program {
             | Op::PushMem { addr, .. }
             | Op::PushStr1 { addr, .. }
             | Op::PushTable { addr, .. }
+            | Op::PushLazy { addr, .. }
             | Op::PushLoop { addr, .. }
             | Op::PushPopLoop { addr } => {
                 let first = self.first_of(at + 1, left, any)?;
@@ -404,10 +432,13 @@ impl Program {
                     ..either(first, then)?
                 }
             }
-            Op::AnyChar | Op::AnyCharMl if any => Follow {
-                set: [!0; BITSET_REAL_SIZE],
-                ..NOTHING
-            },
+            Op::AnyChar | Op::AnyCharMl if any => {
+                let mut set = [!0; BITSET_REAL_SIZE];
+                if self.ops[at] == Op::AnyChar {
+                    bitset_clear_bit(&mut set, 0x0a);
+                }
+                Follow { set, ..NOTHING }
+            }
             ref op => Follow {
                 set: first_bytes(op)?,
                 ..NOTHING
@@ -514,6 +545,100 @@ impl Program {
         Some(Op::PushSet { addr, first, other })
     }
 
+    /// The `Push` at `i` of a lazy loop over one character, or of one that is lazily left out.
+    fn push_lazy(&self, i: usize, addr: i32, has_pop: bool) -> Option<Op> {
+        let len = self.ops.len();
+        let at = target(i, addr, len)?;
+        let body = self.ops.get(at)?;
+        // `Pop` takes the last entry off, and that has to be there
+        if has_pop || !takes_one(body) {
+            return None;
+        }
+        let after = next_of(body).target(at, len)?;
+        let is_loop = at < i && after == i;
+        let is_optional = addr == 2 && matches!(self.ops.get(i + 1), Some(Op::Jump { .. }));
+        if !is_loop && !is_optional {
+            return None;
+        }
+        let ascii = match body {
+            Op::AnyChar => [!(1 << 0x0a), !0, !0, !0],
+            Op::AnyCharMl | Op::CClassMbNot { .. } => [!0; 4],
+            _ => *first_bytes(body)?.first_chunk()?,
+        };
+        let mut takes = [!0; BITSET_REAL_SIZE];
+        takes[..4].copy_from_slice(&ascii);
+
+        let mut main = i + 1;
+        while let Some(&Op::Jump { addr }) = self.ops.get(main) {
+            let to = target(main, addr, len)?;
+            // no circle
+            if to <= main {
+                return None;
+            }
+            main = to;
+        }
+        let exact = self.first(main, &mut 12);
+        let is_exact = exact.is_some();
+        let (first, mem_start, if_below) = match exact {
+            Some(first) => (first, 0, None),
+            None => self.first_after_lazy(main).unwrap_or_default(),
+        };
+        let by = |to: usize| Next::by(i32::try_from(to as isize - i as isize).ok()?);
+        let mut lazy = Lazy {
+            first,
+            is_exact,
+            takes,
+            stop: [!0; BITSET_REAL_SIZE],
+            after: by(after)?,
+            mem_start,
+            if_below,
+        };
+        lazy.set_first(first);
+        Some(Op::PushLazy {
+            addr,
+            next: by(main)?,
+            lazy: Box::new(lazy),
+        })
+    }
+
+    /// `first` at `at`, also where that is the end of a repeat of more than one operation: with the
+    /// most failures there can be, and the group whose start is set, for `Lazy`.
+    fn first_after_lazy(&self, mut at: usize) -> Option<(Follow, i32, Option<Repeated>)> {
+        let len = self.ops.len();
+        let mut mem_end = 0;
+        if let Op::MemEnd { num, next } = *self.ops.get(at)? {
+            (mem_end, at) = (num, next.target(at, len)?);
+        }
+        let start = |at: usize| match self.ops.get(at) {
+            Some(&Op::MemStart { num }) => (num, at + 1),
+            _ => (0, at),
+        };
+        let (mut first, mem_start, if_below) = if let Op::RepeatInc { id } = *self.ops.get(at)? {
+            let range = self.repeat_range.get(usize::try_from(id).ok()?)?;
+            let (num, body) = start(range.pcode);
+            let again = self.first(body, &mut 12)?;
+            let then = self.first(at + 1, &mut 12)?;
+            // which of them has been tried it does not tell
+            if again.mem_end != 0 || then.mem_end != 0 {
+                return None;
+            }
+            let mut first = either(again, then)?;
+            first.room += 2;
+            (first, num, Some((id, range.upper)))
+        } else {
+            let (num, body) = start(at);
+            (self.first(body, &mut 12)?, num, None)
+        };
+        if mem_end != 0 {
+            if first.mem_end != 0 && first.mem_end != mem_end {
+                return None;
+            }
+            first.mem_end = mem_end;
+        }
+        // the same group, ended and started again: both are set
+        Some((first, mem_start, if_below))
+    }
+
     /// The byte without which what comes at `at` fails, once, after no more than `OTHER_ROOM`
     /// entries, if there is one.
     fn only_byte(&self, mut at: usize) -> Option<u8> {
@@ -618,6 +743,17 @@ impl Program {
                     group(follow.mem_end)
                 }
                 Op::PushStr1 { addr, next, .. } => inside(i, addr) && next_in(i, next),
+                Op::PushLazy {
+                    addr,
+                    next,
+                    ref lazy,
+                } => {
+                    inside(i, addr)
+                        && next_in(i, next)
+                        && next_in(i, lazy.after)
+                        && group(lazy.first.mem_end)
+                        && group(lazy.mem_start)
+                }
                 Op::PushOrJumpMem {
                     addr, num, next, ..
                 } => inside(i, addr) && group(num) && next_in(i, next),
