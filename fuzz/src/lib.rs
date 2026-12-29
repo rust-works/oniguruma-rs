@@ -119,21 +119,25 @@ pub fn cases(data: &[u8]) -> Vec<Case> {
             2 => u32::from(b.u8()) | u32::from(b.u8()) << 15,
             _ => b.u32(),
         };
+        // Here and in the searches a zero is the plain case, as one is read for all that an input does
+        // not have. Only a plain search comes to the light matcher.
         let limits = b.u8();
         let match_stack_limit = match limits & 7 {
-            0 => u32::from(b.u8()),
-            1 => u32::from(b.u8()) * 8,
+            7 => u32::from(b.u8()),
+            6 => u32::from(b.u8()) * 8,
             _ => 0,
         };
-        // never without a limit, which is not a finding
+        // Never without a limit, which is not a finding. With a low one the light matcher leaves an
+        // attempt early, and does not look for the longest match at all.
         let retry_limit_in_match = match limits >> 3 & 3 {
-            0 => u64::from(b.u8()),
+            3 => u64::from(b.u8()),
+            2 if limits & 0x80 != 0 => 100_000,
             _ => 5_000,
         };
         // Mostly none, which the limit for a match makes up for: with one, whatever it is, the light
         // matcher and all that skips attempts are left out.
         let retry_limit_in_search = match limits >> 5 & 3 {
-            0 => u64::from(b.u8()) + 1,
+            3 => u64::from(b.u8()) + 1,
             _ => 0,
         };
         let depth_limit = if mode & 0x80 != 0 && mode & 0x40 != 0 {
@@ -160,12 +164,12 @@ pub fn cases(data: &[u8]) -> Vec<Case> {
                 }
             };
             let range = match how & 7 {
-                0 => usize::from(b.u8()) % (len + 1),
-                1 => 0,
-                2 => start,
+                5 => usize::from(b.u8()) % (len + 1),
+                6 => 0,
+                7 => start,
                 _ => len,
             };
-            let options = if how & 0x30 == 0 { b.u32() } else { 0 };
+            let options = if how & 0x30 == 0x30 { b.u32() } else { 0 };
             searches.push(Search {
                 start,
                 range,
