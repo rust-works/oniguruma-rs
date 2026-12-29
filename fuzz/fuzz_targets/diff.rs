@@ -176,7 +176,7 @@ fuzz_target!(|data: &[u8]| {
         unsafe { c::onig_foreach_name(c_reg, collect_name, (&raw mut c_names).cast()) };
         let names: Names = re
             .names()
-            .map(|e| (e.name.clone(), e.back_refs.clone()))
+            .map(|e| (e.name.to_vec(), e.back_refs.to_vec()))
             .collect();
         assert_eq!(names, c_names, "names: port, C\n{case:?}");
 
