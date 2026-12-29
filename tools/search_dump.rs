@@ -18,8 +18,16 @@ fn unhex(h: &str) -> Vec<u8> {
         .collect()
 }
 
+fn code(r: Result<Option<usize>, i32>) -> i64 {
+    match r {
+        Ok(Some(at)) => at as i64,
+        Ok(None) => -1,
+        Err(e) => i64::from(e),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn one(
+fn with_region(
     out: &mut String,
     reg: &Regex,
     region: &mut Region,
@@ -29,11 +37,6 @@ fn one(
     option: u32,
     mp: &mut MatchParam,
 ) {
-    let code = |r: Result<Option<usize>, i32>| match r {
-        Ok(Some(at)) => at as i64,
-        Ok(None) => -1,
-        Err(e) => i64::from(e),
-    };
     let r = code(onig_search_with_param(
         reg,
         s,
@@ -62,12 +65,30 @@ fn one(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn one(
+    out: &mut String,
+    reg: &Regex,
+    region: &mut Region,
+    s: &[u8],
+    start: usize,
+    range: usize,
+    option: u32,
+    mp: &mut MatchParam,
+) {
+    with_region(out, reg, region, s, start, range, option, mp);
 
     // jq's test mode: no region
     let r = code(onig_search_with_param(
         reg, s, start, range, None, option, mp,
     ));
     write!(out, "/{r}").unwrap();
+
+    // the port may go another way when it has searched before with the same parameter
+    out.push('/');
+    with_region(out, reg, region, s, start, range, option, mp);
 }
 
 fn main() {
