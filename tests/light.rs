@@ -378,3 +378,31 @@ fn a_search_leaves_the_stack_that_it_leaves_in_c() {
         );
     }
 }
+
+/// `K` as the sign for Kelvin has three bytes, and `k` one: C looks for the `x` behind as many as
+/// the group has at least, and makes no attempt where it is nearer. From the second search on that
+/// must not be left out.
+#[test]
+fn a_back_reference_shorter_than_its_group_is_not_found() {
+    for anchor in [r"\A", r"\G", ""] {
+        for (p, start) in [
+            (r"(ſ|é)(?i:\1)x", "ſsx"),
+            (r"(\u{212a}|あ)(?i:\1)x", "\u{212a}kx"),
+            (r"(\u{212a}|あ)(?i:\1)[xy]", "\u{212a}ky"),
+        ] {
+            let p = format!("{anchor}{}", p.replace(r"\u{212a}", "\u{212a}"));
+            for end in ["....", "........"] {
+                let re = Regex::new(p.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
+                let subject = format!("{start}{end}");
+                if !anchor.is_empty() {
+                    let mut scratch = Scratch::new();
+                    for _ in 0..4 {
+                        let found = search(&re, &mut scratch, subject.as_bytes(), 0);
+                        assert_eq!(found, Ok(None), "{p} on {subject}");
+                    }
+                }
+                agree(&re, &p, subject.as_bytes(), 100_000, 0);
+            }
+        }
+    }
+}

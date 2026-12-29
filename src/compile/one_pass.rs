@@ -22,8 +22,10 @@ pub struct OnePass {
     /// For `ONIG_OPTION_FIND_LONGEST`, how long a match can be, if that is known, or 0:
     /// `Program::most_bytes`.
     pub(crate) most: u8,
-    /// Whether something looks at what is before the place where the attempt starts.
-    pub(crate) goes_back: bool,
+    /// Whether a match can lack what the optimization looks for, where that looks for it: something
+    /// looks at what is before the place where the attempt starts, or can take fewer bytes than the
+    /// optimization counts with.
+    pub(crate) can_lack: bool,
     /// Bits of `Found`, of which the methods below are.
     routes: u32,
 }
@@ -127,7 +129,7 @@ impl Found {
     const AT_END: [u32; 2] = [64, 128];
     const ROOM: u32 = 1 << 8;
     const MOST: u32 = 1 << 16;
-    const GOES_BACK: u32 = 1 << 24;
+    const CAN_LACK: u32 = 1 << 24;
     /// `First::of_line`.
     const LINE: u32 = 1 << 25;
     /// `OnePass::is_simple`.
@@ -273,7 +275,7 @@ impl Program {
             room: (found / Found::ROOM) as u8,
             mode: (found / Found::MODE % 4) as u8,
             most: (found / Found::MOST) as u8,
-            goes_back: found & Found::GOES_BACK != 0,
+            can_lack: found & Found::CAN_LACK != 0,
             routes: found,
         })
     }
@@ -308,8 +310,7 @@ impl Program {
                 None => Found::NO,
                 Some(one) => {
                     let mode = u32::from(one.mode) * Found::MODE;
-                    let steps_back = |op: &Op| matches!(op, Op::StepBackStart { .. });
-                    let back = u32::from(self.ops.iter().any(steps_back)) * Found::GOES_BACK;
+                    let lack = u32::from(self.can_lack()) * Found::CAN_LACK;
                     let ends_at_first =
                         self.anchor == 0 && self.options & ONIG_OPTION_FIND_LONGEST == 0;
                     let is_simple = ends_at_first
@@ -324,7 +325,7 @@ impl Program {
                         | if is_simple { Found::SIMPLE } else { 0 }
                         | if is_one_char { Found::ONE_CHAR } else { 0 }
                         | if is_near { Found::NEAR } else { 0 }
-                        | back
+                        | lack
                         | mode
                         | (u32::from(one.room) * Found::ROOM)
                         | (u32::from(one.most) * Found::MOST)
@@ -334,6 +335,21 @@ impl Program {
         };
         self.one_pass.how.store(found, Release);
         found
+    }
+
+    /// `OnePass::can_lack`.
+    ///
+    /// The optimization takes a back reference to be as long as its group is at least. It can be
+    /// shorter where it ignores case, as the case variants of a character can have fewer bytes. (Those
+    /// to several groups, and those with a level, are not for the light matcher.) And in what is
+    /// called it can come while its group has started again and not ended: then it takes nothing.
+    fn can_lack(&self) -> bool {
+        let has_calls = self.ops.iter().any(|op| matches!(op, Op::Call { .. }));
+        self.ops.iter().any(|op| match op {
+            Op::StepBackStart { .. } | Op::BackrefNIc { .. } => true,
+            Op::Backref1 | Op::Backref2 | Op::BackrefN { .. } => has_calls,
+            _ => false,
+        })
     }
 
     /// Finds what `first_of_attempts` has, and what is to be noted for it.
@@ -506,7 +522,7 @@ impl Program {
                 Mode::NONE
             },
             most: 0,
-            goes_back: false,
+            can_lack: false,
             routes: 0,
         })
     }
@@ -588,7 +604,7 @@ impl Program {
             } else {
                 0
             },
-            goes_back: false,
+            can_lack: false,
             routes: 0,
         })
     }

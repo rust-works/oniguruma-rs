@@ -516,9 +516,10 @@ pub fn onig_search_with_param(
     // before, a search that fails leaves nothing. The attempt can then as well be made as looking
     // whether what it needs is there, unless it could go back and try more. Not with a look-behind:
     // in a character, or after one that is cut off, that can end after the start, and then what is
-    // needed is not where C looks for it.
+    // needed is not where C looks for it. Nor with what can be shorter than C takes it to be, such as
+    // a back reference that ignores case: C does not find such a match, and an attempt does.
     if let (Some(way), true) = (one_pass, is_at_begin && mp.stack.has_kept()) {
-        let way = if way.goes_back { None } else { Some(way) };
+        let way = if way.can_lack { None } else { Some(way) };
         if reg.optimize != OptimizeType::None
             && ((str.len() - start) as i64) < i64::from(reg.threshold_len)
         {
@@ -613,7 +614,7 @@ pub fn onig_search_with_param(
         if reg.anchor == 0
             && start < range
             // see above
-            && !way.goes_back
+            && !way.can_lack
             && reg.dist_max != INFINITE_LEN
             && reg.options & ONIG_OPTION_FIND_LONGEST == 0
             && (str.len() - start) as i64 >= i64::from(reg.threshold_len)
@@ -764,7 +765,7 @@ pub fn onig_search_with_param(
             && (str.is_empty()
                 || reg.optimize == OptimizeType::None
                     && (from == start
-                        || !way.goes_back && from + reg.enc.mbc_enc_len(str, from) <= start));
+                        || !way.can_lack && from + reg.enc.mbc_enc_len(str, from) <= start));
         if start < range || only_end {
             // Where the first attempt is, which mostly is the only one. Only if there is none
             // where the optimization has found something, there may not be any.
