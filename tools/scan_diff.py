@@ -70,8 +70,6 @@ def cases(count, seed):
         for _ in range(3):
             retm = r.choice([0, 1, 2, 15, 16, 17, 33, 100] + [2000] * 16)
             rets = r.choice([1, 10, 40, 100, 1000] + [20000] * 4 + [0] * 16)
-            if not retm and not rets:
-                retm = 2000  # with no limit at all, C can go on for ever
             stack = r.choice([0] * 10 + [1, 2, 5, 16, 17, 18, 33, 34, 50, 160, 161, 320])
             mode = r.choice([0] * 6 + [1, 2, 3])
             yield enc, copt, sopt, retm, rets, stack, mode, pat, subject(r)

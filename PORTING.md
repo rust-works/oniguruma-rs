@@ -92,9 +92,11 @@ On Linux, with gcc:
   sizes at which the stack grows. Run them after a change to `src/simd.rs`, to a loop or to what is pushed.
 - `tools/option_diff.py`: the same with every option, given to the compilation, to the search and to both.
 - `tools/nested_diff.py`: the same for all small patterns of a loop in a group in a loop; `--count` takes some of them.
-- `tools/{ways,state,count,known,many,run,rounds,behind,edge}_diff.py`: the same, each aimed at one thing that a faster matcher can get
+- `tools/{ways,state,count,known,many,run,rounds,behind,edge,fold,near,wild,full}_diff.py`: the same, each aimed at one thing that a faster matcher can get
   wrong; the first lines of each say what. `tools/loops_diff.sh` runs them all. A new way through the matcher wants a generator that
   is seen to fail when the way is broken.
+- `--state` with any of those: also what a search leaves in the match parameter for the next one, the size of the stack that is kept.
+  A search that answers without an attempt where C makes one, or makes one where C does not, differs in nothing else.
 - `cargo +nightly fuzz run diff`: port and C in one process, on inputs that coverage of the port guides (`fuzz/src/lib.rs` has
   how bytes become patterns). `cargo +nightly fuzz run search` is the port alone under AddressSanitizer.
 - `tools/bench.py`: the speed of both. A change to `src/exec/vm.rs` wants a run before and after.

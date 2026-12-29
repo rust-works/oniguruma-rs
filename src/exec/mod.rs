@@ -206,6 +206,13 @@ impl MatchParam {
         Self::default()
     }
 
+    /// `kept_stack_n` and `kept_ptr_num`, if there is a kept stack. For the tools: the limit for
+    /// the stack counts from there in the next search.
+    #[doc(hidden)]
+    pub fn kept(&self) -> Option<(usize, usize)> {
+        self.stack.kept()
+    }
+
     /// `adjust_match_param`: the callout data starts each search empty.
     pub(crate) fn adjust(&mut self, reg: &Regex) {
         if !self.callout_data.is_empty() || !reg.callouts.is_empty() {

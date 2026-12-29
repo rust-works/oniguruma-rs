@@ -141,6 +141,11 @@ impl Stack {
         }
     }
 
+    /// What is kept for the next search: the size of the stack, and for which `ptr_num`.
+    pub(super) fn kept(&self) -> Option<(usize, usize)> {
+        self.kept
+    }
+
     /// Whether there is the stack of a search before, which none after that takes the place of.
     pub(super) fn has_kept(&self) -> bool {
         self.kept.is_some()

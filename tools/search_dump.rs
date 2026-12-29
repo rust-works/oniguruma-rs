@@ -67,6 +67,14 @@ fn with_region(
     }
 }
 
+/// What the search has left for the next one with the same parameter.
+fn state(out: &mut String, mp: &MatchParam) {
+    match mp.kept() {
+        Some((n, ptr_num)) => write!(out, "#{n},{ptr_num}").unwrap(),
+        None => out.push_str("#-"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn one(
     out: &mut String,
@@ -77,18 +85,28 @@ fn one(
     range: usize,
     option: u32,
     mp: &mut MatchParam,
+    show_state: bool,
 ) {
     with_region(out, reg, region, s, start, range, option, mp);
+    if show_state {
+        state(out, mp);
+    }
 
     // jq's test mode: no region
     let r = code(onig_search_with_param(
         reg, s, start, range, None, option, mp,
     ));
     write!(out, "/{r}").unwrap();
+    if show_state {
+        state(out, mp);
+    }
 
     // the port may go another way when it has searched before with the same parameter
     out.push('/');
     with_region(out, reg, region, s, start, range, option, mp);
+    if show_state {
+        state(out, mp);
+    }
 }
 
 fn main() {
@@ -96,9 +114,10 @@ fn main() {
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
     let mut region = Region::new();
-    let shared = std::env::args().nth(1).is_some();
+    let shared = std::env::args().any(|a| a == "shared");
+    let show_state = std::env::args().any(|a| a == "state");
     let mut mp = MatchParam::new();
-    for line in stdin.lock().lines() {
+    for (n, line) in stdin.lock().lines().enumerate() {
         let line = line.unwrap();
         let f: Vec<&str> = line.split(' ').collect();
         let enc = if f[0] == "ascii" {
@@ -113,13 +132,27 @@ fn main() {
             writeln!(stdout, "E").unwrap();
             continue;
         };
+        let set_limits = |mp: &mut MatchParam| {
+            mp.retry_limit_in_match = num(3);
+            mp.retry_limit_in_search = num(4);
+            mp.match_stack_limit = num(5) as u32;
+        };
         if !shared {
             mp = MatchParam::new();
         }
-        mp.retry_limit_in_match = num(3);
-        mp.retry_limit_in_search = num(4);
-        mp.match_stack_limit = num(5) as u32;
+        set_limits(&mut mp);
         let mode = num(6);
+        if show_state && n % 4 != 0 {
+            // the port looks closer at a pattern once it has been used, which leaves nothing in
+            // another parameter
+            let mut other = MatchParam::new();
+            other.retry_limit_in_match = num(3);
+            other.match_stack_limit = num(5) as u32;
+            for _ in 0..2 {
+                let len = subject.len();
+                let _ = onig_search_with_param(&reg, &subject, 0, len, None, 0, &mut other);
+            }
+        }
 
         let len = subject.len();
         let step = if len <= 48 { 1 } else { len / 16 };
@@ -133,6 +166,10 @@ fn main() {
                 3 => (start + len) / 2,
                 _ => len,
             };
+            if show_state && !shared {
+                mp = MatchParam::new();
+                set_limits(&mut mp);
+            }
             one(
                 &mut out,
                 &reg,
@@ -142,6 +179,7 @@ fn main() {
                 range,
                 num(2) as u32,
                 &mut mp,
+                show_state,
             );
             start += if start >= len { 1 } else { step };
         }

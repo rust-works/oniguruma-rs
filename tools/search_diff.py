@@ -3,7 +3,7 @@
 and every capture span from every start offset, with a region, without, and with one again. Linux;
 needs gcc.
 
-    tools/search_diff.py [--count N] [--seed S] [--show N]
+    tools/search_diff.py [--count N] [--seed S] [--shared] [--state] [--show N]
 
 Exits 1 on a difference. A case that crashes or hangs the C is counted and left out.
 """
@@ -260,6 +260,8 @@ def main():
     ap.add_argument('--show', type=int, default=12)
     ap.add_argument('--shared', action='store_true',
                     help='one match parameter for all the cases, mostly with small stack limits')
+    ap.add_argument('--state', action='store_true',
+                    help='compare as well what a search leaves for the next one in the parameter')
     args = ap.parse_args()
     build('search_dump')
 
@@ -271,6 +273,8 @@ def main():
         all_cases = [c[:5] + (r.choice([0, 0, 50, 200, 320, 321, 400, 640, 1000, 2000]),) + c[6:]
                      for c in all_cases]
     all_cases = [with_stack_limit(c) for c in all_cases]
+    if args.state:
+        extra.append('state')
     lines = ['%s %d %d %d %d %d %d %s %s\n' % (c[:7] + (c[7].hex() or '-', c[8].hex() or '-'))
              for c in all_cases]
     c = run(os.path.join(OUT, 'search_dump'), lines, 120, extra)
@@ -286,7 +290,7 @@ def main():
         else:
             for t in a.split()[1:]:
                 searches += 1
-                head = re.split('[=?/!]', t)[0]
+                head = re.split('[=?/!#]', t)[0]
                 if '=' in t:
                     matches += 1
                 elif head != '-1':

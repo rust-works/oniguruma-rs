@@ -25,6 +25,40 @@ unhex(const char* h, UChar* out)
 
 static OnigRegion* Region;
 static regex_t* Reg;
+static int ShowState;
+
+/* The first members of OnigMatchParam, which regexec.c has for itself. */
+struct match_param_head {
+  unsigned int  match_stack_limit;
+  unsigned long retry_limit_in_match;
+  unsigned long retry_limit_in_search;
+  void*         callout_user_data;
+  void*         kept_stack_p;
+  int           kept_stack_n;
+  int           kept_ptr_num;
+};
+
+/* What the search has left for the next one with the same parameter. */
+static void
+state(OnigMatchParam* mp)
+{
+  struct match_param_head* h = (struct match_param_head* )mp;
+
+  if (ShowState == 0) return;
+  if (h->kept_stack_p != 0) printf("#%d,%d", h->kept_stack_n, h->kept_ptr_num);
+  else printf("#-");
+}
+
+static OnigMatchParam*
+new_param(unsigned long retm, unsigned long rets, unsigned int stack)
+{
+  OnigMatchParam* mp = onig_new_match_param();
+
+  onig_set_retry_limit_in_match_of_match_param(mp, retm);
+  onig_set_retry_limit_in_search_of_match_param(mp, rets);
+  onig_set_match_stack_limit_size_of_match_param(mp, stack);
+  return mp;
+}
 
 static int
 name_cb(const UChar* name, const UChar* name_end, int n, int* nums, regex_t* reg, void* arg)
@@ -62,18 +96,22 @@ one(const UChar* str, const UChar* end, int start, int range, unsigned int optio
   int r;
 
   with_region(str, end, start, range, option, mp);
+  state(mp);
 
   /* jq's test mode: no region */
   r = onig_search_with_param(Reg, str, end, str + start, str + range, 0, option, mp);
   printf("/%d", r);
+  state(mp);
 
   /* the port may go another way when it has searched before with the same parameter */
   printf("/");
   with_region(str, end, start, range, option, mp);
+  state(mp);
 }
 
 /* With the argument "shared", one match parameter serves every line, as one does the searches
- * of different patterns in a caller that keeps it: what its kept stack allows carries over. */
+ * of different patterns in a caller that keeps it: what its kept stack allows carries over.
+ * With "state", what is kept is printed as well, and without "shared" each start has a new one. */
 int
 main(int argc, char** argv)
 {
@@ -85,7 +123,10 @@ main(int argc, char** argv)
 
   onig_initialize(encs, 2);
   Region = onig_region_new();
-  if (argc > 1) shared = onig_new_match_param();
+  for (; argc > 1; argc--) {
+    if (strcmp(argv[argc - 1], "shared") == 0) shared = onig_new_match_param();
+    if (strcmp(argv[argc - 1], "state") == 0) ShowState = 1;
+  }
 
   while (fgets(line, sizeof(line), stdin) != 0) {
     char enc[8];
@@ -117,10 +158,13 @@ main(int argc, char** argv)
     memcpy(str, sub, slen);
     len = (int )slen;
 
-    mp = shared != 0 ? shared : onig_new_match_param();
-    onig_set_retry_limit_in_match_of_match_param(mp, retm);
-    onig_set_retry_limit_in_search_of_match_param(mp, rets);
-    onig_set_match_stack_limit_size_of_match_param(mp, stack);
+    if (shared != 0) {
+      mp = shared;
+      onig_set_retry_limit_in_match_of_match_param(mp, retm);
+      onig_set_retry_limit_in_search_of_match_param(mp, rets);
+      onig_set_match_stack_limit_size_of_match_param(mp, stack);
+    }
+    else mp = new_param(retm, rets, stack);
 
     printf("R");
     step = len <= 48 ? 1 : len / 16;
@@ -130,6 +174,10 @@ main(int argc, char** argv)
       else if (mode == 1) range = start;
       else if (mode == 2) range = 0;
       else if (mode == 3) range = (start + len) / 2;
+      if (ShowState != 0 && shared == 0) {
+        onig_free_match_param(mp);
+        mp = new_param(retm, rets, stack);
+      }
       one(str, str + len, start, range, sopt, mp);
       fflush(stdout);
     }
