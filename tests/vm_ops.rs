@@ -117,3 +117,36 @@ fn a_stack_that_moves() {
     let n = if cfg!(miri) { 3_000 } else { 100_000 };
     assert!(re.search(&b"ab".repeat(n), 0).unwrap().is_some());
 }
+
+/// Greedy loops of so many rounds that one entry of the stack stands for many: popped one by one
+/// and many at a time, cut, popped to a mark, and in a loop.
+#[test]
+fn loops_of_many_rounds() {
+    let mut scratch = Scratch::new();
+    let mut matched = 0;
+    for p in [
+        ".*",
+        "(?s).*b",
+        "[a-z]*b",
+        "[^,]*[bé]",
+        "\\w*\\w,",
+        "a*ab",
+        "(a*)b\\1?",
+        "(?>[ab]*),",
+        "(?=.*b).*,",
+        "(?!.*;)[^;]*;",
+        "(?:[ab]*,)*x",
+        "(?<=a|.*b)x",
+        ".*\\b\\B",
+    ] {
+        let re = Regex::new(p.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for s in [
+            "a".repeat(40) + "b,",
+            "あ".repeat(20) + "b,\n",
+            "aé".repeat(12) + "ab,x",
+        ] {
+            matched += usize::from(re.search_in(&mut scratch, s.as_bytes(), 0) == Ok(true));
+        }
+    }
+    assert!(matched > 20, "{matched}");
+}

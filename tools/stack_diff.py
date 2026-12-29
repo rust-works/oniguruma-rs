@@ -7,7 +7,11 @@ text that is not valid UTF-8 where a character reaches over the next one. All ca
 import search_diff
 
 LOOPS = [('b*+', 'b', ''), ('b++', 'b', ''), ('[bc]*+', 'b', ''), ('[^a]*+', 'b', ''),
-         ('\\w*+', 'b', ''), ('[bé]*+', 'b', ''), ('c*b', 'c', 'b')]
+         ('\\w*+', 'b', ''), ('[bé]*+', 'b', ''), ('c*b', 'c', 'b'),
+         # greedy, where one entry stands for many of C: kept, popped, cut and popped to a mark
+         ('b*', 'b', ''), ('[bc]*b', 'b', ''), ('.*', 'b', ''), ('.*[bc]c', 'b', 'c'),
+         ('(?s:.)*b?', 'b', ''), ('.*', 'あ', ''), ('[^a]*b?', 'é', 'b'), ('(?>b*b)b*c', 'b', 'c'),
+         ('(?=.*b).*c', 'b', 'c'), ('(?!.*c)b*b?', 'b', ''), ('(?:[bc]*c)*.', 'bbbbbbbbbbbbbbbbbbbbc', '')]
 PATTERNS = ['[ab]', 'é|0', '[@#%.]', '.[ab]', '..[ab]', '^[ab]', '[ab]$', '(?=[ab]).', '[^,]*+',
             '\\w*+', '[a-zé]*+', '(?~[^,]*+b)', '(?<n>[a-z]*+)\\g<n>', '(?:x*+|y)*z', '[a-z]*+1',
             '[\\x80-\\xff]*+', '[^a]*+', '(?<=a|[a-z]{2}).']
@@ -21,7 +25,7 @@ def cases(_count, _seed):
     # groups the C does not begin with a stack of its own frame.
     for n in [*range(155, 164), *range(315, 324), 639]:
         for loop, char, tail in LOOPS:
-            for rounds in (0, 1, 2, 40):
+            for rounds in (0, 1, 2, 40, 200):
                 for limit in (0, 1, 100, 159, 160, 161, 200, 319, 320, 321, 640):
                     for groups in ('', '()' * 25):
                         pat = groups + 'a?' * n + loop

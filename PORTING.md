@@ -26,7 +26,8 @@ Translate; do not redesign. Keep quirks and upstream bugs, and keep function nam
 - Unicode tables are generated from `reference/src` by a script in `tools/`, and the output is committed.
 - Where C's algorithm is only a slower way to the same answer, it may be another one, if nothing that can be observed changes: not
   the answer, and not the backtracks counted or the stack used, which the limits make visible. The function says so. So far:
-  `find_exact` and the `is_literal` shortcut in `src/exec/search.rs`, and the ASCII case of `WordBoundary`.
+  `find_exact` and the `is_literal` shortcut in `src/exec/search.rs`, the ASCII case of `WordBoundary`, and the runs of
+  `src/exec/rounds.rs`, where one entry of the stack stands for many of C.
 - C that can read past a buffer or relies on undefined behaviour: keep the observable result, and say so in a comment.
 
 ## Modules

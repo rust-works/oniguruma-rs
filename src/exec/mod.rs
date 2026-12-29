@@ -10,6 +10,7 @@
 //! do nothing) and the global setters of the default limits, which are fields of [`MatchParam`].
 
 mod callout;
+mod rounds;
 mod search;
 mod stack;
 mod vm;

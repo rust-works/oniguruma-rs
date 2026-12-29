@@ -1,6 +1,7 @@
 //! `match_at`.
 
 use super::callout::{CalloutData, Callouts, ONIG_CALLOUT_FAIL, ONIG_CALLOUT_SUCCESS};
+use super::rounds;
 use super::stack::*;
 use super::Region;
 use crate::compile::{CheckPositionType, Op, Regex, StackPopLevel, TextSegmentBoundaryType};
@@ -17,7 +18,10 @@ use crate::simd;
 use crate::types::*;
 
 /// The byte code position of the entry at the bottom of the stack (`FinishCode`).
-const FINISH: usize = usize::MAX;
+pub(super) const FINISH: usize = usize::MAX;
+
+/// Where the match goes on when more is to be popped.
+static FAIL: Op = Op::Fail;
 
 /// `DEFAULT_SUBEXP_CALL_MAX_NEST_LEVEL`.
 const MAX_NEST_LEVEL: u32 = DEFAULT_SUBEXP_CALL_MAX_NEST_LEVEL as u32;
@@ -53,7 +57,7 @@ pub(super) fn ptr_num(reg: &Regex) -> usize {
 
 /// The byte at `p`; zero past the end, which only a truncated character reaches.
 #[inline(always)]
-fn byte(s: &[u8], p: usize) -> u8 {
+pub(super) fn byte(s: &[u8], p: usize) -> u8 {
     match s.get(p) {
         Some(&c) => c,
         None => 0,
@@ -420,6 +424,8 @@ pub(super) fn match_at(msa: &mut MatchArg<'_>, in_right_range: usize, sstart: us
 ///   asserts what it reads.
 /// * `top < lim <= buf.len()` at every write: `push!` calls `Stack::grow` when `top >= lim`,
 ///   which leaves `buf[top]` writable, and `buf` never shrinks.
+///   The functions of `rounds` push through `Stack`, which does the same, and `base` and `lim` are
+///   read again after them.
 /// * `1 <= top <= buf.len()` otherwise: the bottom entry is the `ALT` of `FINISH`, which no
 ///   operation can void or pop (`Pop`, `PopToMark` and `CutToMark` stop above it), so the
 ///   popping after a failure ends at it at the latest.
@@ -462,6 +468,10 @@ fn run(
     // `first.with_addr` makes pointers into `ops` again.
     let first = ops.as_ptr();
     let at = |i: usize| first.wrapping_add(i);
+    let exit_at = |addr: usize| rounds::Exit {
+        addr,
+        index: (addr - first.addr()) / size_of::<Op>(),
+    };
     let mut pc = first;
     let mut nest: u32 = 0;
     let mut retries = 0u64;
@@ -492,6 +502,26 @@ fn run(
             // SAFETY: `top < lim <= buf.len()`, or `grow` has just made `buf[top]` writable.
             unsafe { base.add(top).write(e) };
             top += 1;
+        }};
+    }
+    // A function of `rounds` that pushes.
+    macro_rules! rounds {
+        ($f:ident($($arg:expr),*)) => {{
+            stk.top = top;
+            let text = rounds::Text {
+                enc,
+                str,
+                right_range,
+                match_stack_limit,
+            };
+            let r = match rounds::$f(stk, text, $($arg),*) {
+                Ok(r) => r,
+                Err(err) => ret!(err),
+            };
+            base = stk.buf.as_mut_ptr();
+            lim = stk.lim;
+            top = stk.top;
+            r
         }};
     }
     // The entry at `$k`, which is below the top.
@@ -602,8 +632,8 @@ fn run(
 
     'vm: loop {
         'fail: {
-            debug_assert!(ops.as_ptr_range().contains(&pc));
-            // SAFETY: `pc` points into `ops`, see above.
+            debug_assert!(ops.as_ptr_range().contains(&pc) || core::ptr::eq(pc, &FAIL));
+            // SAFETY: `pc` points into `ops`, see above, or at `FAIL`.
             match unsafe { &*pc } {
                 Op::End => {
                     if has(ONIG_OPTION_MATCH_WHOLE_STRING) && s != end {
@@ -812,7 +842,15 @@ fn run(
 
                 Op::AnyCharStar => {
                     pc = pc.wrapping_add(1);
+                    let far = s + rounds::FAR;
                     while s < right_range {
+                        if s >= far {
+                            s = rounds!(any_char_star(exit_at(pc.addr()), false, s));
+                            if s == INVALID {
+                                break 'fail;
+                            }
+                            break;
+                        }
                         push_alt!(pc.addr(), s);
                         let n = enc.mbc_enc_len(str, s);
                         if s + n > right_range || enc.is_mbc_newline(str, s, end) {
@@ -825,7 +863,15 @@ fn run(
 
                 Op::AnyCharMlStar => {
                     pc = pc.wrapping_add(1);
+                    let far = s + rounds::FAR;
                     while s < right_range {
+                        if s >= far {
+                            s = rounds!(any_char_star(exit_at(pc.addr()), true, s));
+                            if s == INVALID {
+                                break 'fail;
+                            }
+                            break;
+                        }
                         push_alt!(pc.addr(), s);
                         let n = enc.mbc_enc_len(str, s);
                         if n > 1 && s + n > right_range {
@@ -1277,19 +1323,21 @@ fn run(
                 Op::PushLoop { addr } => {
                     let exit = rel(pc, *addr).addr();
                     macro_rules! go_round {
-                        ($step:expr) => {
-                            loop {
+                        ($step:expr) => {{
+                            let far = s + rounds::FAR;
+                            while s < far {
                                 push_alt!(exit, s);
                                 match $step {
                                     Some(next) => s = next,
-                                    None => break,
+                                    None => break 'fail,
                                 }
                             }
-                        };
+                        }};
                     }
                     debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
                     // SAFETY: `verify` checked that there is an operation after this one.
-                    match unsafe { &*pc.wrapping_add(1) } {
+                    let body = unsafe { &*pc.wrapping_add(1) };
+                    match body {
                         Op::Str1 { c } => go_round!(step_byte(str, s, right_range, *c)),
                         Op::CClass { bs } => go_round!(step_cclass(enc, str, s, right_range, bs)),
                         Op::CClassMix { bs, mb } => {
@@ -1306,6 +1354,7 @@ fn run(
                             continue 'vm;
                         }
                     }
+                    rounds!(push_loop(exit_at(exit), body, s));
                     break 'fail;
                 }
 
@@ -1351,6 +1400,8 @@ fn run(
                     // never the bottom entry
                     assert!(top > 1);
                     top -= 1;
+                    // C would pop one round; the compiler only puts a `Pop` where there is none
+                    debug_assert!(entry!(top).kind & STK_RUN_FLAG == 0);
                     pc = pc.wrapping_add(1);
                     continue 'vm;
                 }
@@ -1373,6 +1424,8 @@ fn run(
                                 nest = nest.wrapping_sub(1);
                             }
                             // No callout: this is the success of a negative assertion.
+                        } else if e.kind & STK_RUN_FLAG != 0 {
+                            stk.hidden -= e.rounds() - 1;
                         }
                     }
                     pc = pc.wrapping_add(1);
@@ -1572,7 +1625,9 @@ fn run(
                         // SAFETY: `k < top <= buf.len()`.
                         let e = unsafe { &mut *base.add(k) };
                         if e.kind & STK_MASK_TO_VOID_TARGET != 0 {
-                            if e.kind != STK_MARK {
+                            if e.kind == STK_RUN {
+                                e.kind = STK_VOID_RUN;
+                            } else if e.kind != STK_MARK {
                                 e.kind = STK_VOID;
                             } else if e.zid == id {
                                 e.kind = STK_VOID;
@@ -1727,14 +1782,34 @@ fn run(
         let next = e.a;
         s = e.b;
         retries += 1;
-        if retries > retry_limit_in_match {
+        if retries > retry_limit_in_match && e.kind & STK_RUN_FLAG == 0 {
             ret!(if retries > msa.retry_limit_in_match {
                 ONIGERR_RETRY_LIMIT_IN_MATCH_OVER
             } else {
                 ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER
             });
         }
+        // the bottom, or a run, which has the same mark so that no other entry pays for a test
         if next == FINISH {
+            if e.kind & STK_RUN_FLAG != 0 {
+                stk.top = top;
+                let popped = rounds::pop(stk, ops, str, right_range);
+                top = stk.top;
+                // the one just counted is among them
+                retries = retries - 1 + popped.retries;
+                if retries > retry_limit_in_match {
+                    // where C stops
+                    retries = retry_limit_in_match + 1;
+                    ret!(if retries > msa.retry_limit_in_match {
+                        ONIGERR_RETRY_LIMIT_IN_MATCH_OVER
+                    } else {
+                        ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER
+                    });
+                }
+                s = popped.s;
+                pc = if s == INVALID { &FAIL } else { at(popped.exit) };
+                continue 'vm;
+            }
             if has(ONIG_OPTION_FIND_LONGEST) {
                 best_len = ONIG_MISMATCH as isize;
             }
@@ -1753,12 +1828,12 @@ fn callouts<'a>(reg: &'a Regex, data: &'a mut [CalloutData], counter: u64) -> Ca
 // The operations that take one character: where they leave off, or `None` for failure.
 
 #[inline(always)]
-fn step_byte(str: &[u8], s: usize, right_range: usize, c: u8) -> Option<usize> {
+pub(super) fn step_byte(str: &[u8], s: usize, right_range: usize, c: u8) -> Option<usize> {
     (s < right_range && byte(str, s) == c).then(|| s + 1)
 }
 
 #[inline(always)]
-fn step_cclass(
+pub(super) fn step_cclass(
     enc: Encoding,
     str: &[u8],
     s: usize,
@@ -1770,7 +1845,7 @@ fn step_cclass(
 }
 
 #[inline(always)]
-fn step_cclass_not(
+pub(super) fn step_cclass_not(
     enc: Encoding,
     str: &[u8],
     s: usize,
@@ -1782,7 +1857,7 @@ fn step_cclass_not(
 }
 
 #[inline]
-fn step_mix(
+pub(super) fn step_mix(
     enc: Encoding,
     str: &[u8],
     s: usize,
@@ -1802,7 +1877,7 @@ fn step_mix(
 }
 
 #[inline]
-fn step_word(enc: Encoding, str: &[u8], s: usize, right_range: usize) -> Option<usize> {
+pub(super) fn step_word(enc: Encoding, str: &[u8], s: usize, right_range: usize) -> Option<usize> {
     (s < right_range && enc.is_mbc_word(str, s, str.len())).then(|| s + enc.mbc_enc_len(str, s))
 }
 
@@ -1856,7 +1931,7 @@ const ASCII_WORD: [u32; ASCII_WORDS] = [0, 0x03ff_0000, 0x87ff_fffe, 0x07ff_fffe
 /// `right_range`. `body` is as for `end_of_run`.
 #[cold]
 #[inline(never)]
-fn skip_ascii(body: &Op, str: &[u8], s: usize, right_range: usize) -> usize {
+pub(super) fn skip_ascii(body: &Op, str: &[u8], s: usize, right_range: usize) -> usize {
     // what it does not take, and all that is not ASCII
     let mut stop: BitSet = [!0; BITSET_REAL_SIZE];
     match body {
