@@ -33,7 +33,12 @@ def subject(r):
     if r.random() < 0.5:
         s = ''.join(r.choice(['x', 'x', 'xx', 'a', 'ab', 'é']) for _ in range(r.randint(0, 5))) + r.choice(['x', 'xx', ''])
         s += ''.join(r.choice('ab') for _ in range(r.randint(3, 9))) + r.choice(['', '', '', '', '\n'])
-        return s.encode()
+        b = s.encode()
+        if r.random() < 0.25:
+            # a character of more bytes, or a part of one, about where the range ends
+            i = max(0, len(b) - r.randint(0, 9))
+            b = b[:i] + r.choice(['é'.encode(), 'あ'.encode(), b'\xe3', b'\x80', b'\xc3', b'\xf0\x9f']) + b[i:]
+        return b
     unit = r.choice(['ab', 'aab', 'abx', 'aabbx', 'abé', 'ab1', 'abc'])
     s = ''.join(r.choice(unit) for _ in range(r.choice([2, 5, 8, 10, 12, 16, 24])))
     s = r.choice(['', '', 'x', 'xx', 'xxaxx', 'é']) + s + r.choice(['', '', '', '\n', 'c', 'x', '1', 'c\n'])

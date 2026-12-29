@@ -27,7 +27,7 @@ def cases(n, s):
             sub = b''.join(r.choice(RAW) if r.random() < p else r.choice(few) for _ in range(r.choice([0,1,3,6,10,16,30])))[:300]
             sopt = 0
             if r.random() < .08: sopt = r.choice([sd.NOTBOL,sd.NOTEOL,sd.VALIDITY,sd.NOT_BEGIN_STRING,sd.NOT_END_STRING,sd.NOT_BEGIN_POSITION,sd.WHOLE_STRING,sd.FIND_LONGEST,sd.FIND_NOT_EMPTY])
-            yield ('ascii' if r.random() < .05 else 'utf8'), copt, sopt, r.choice([0,3,5,17,33,40,60,100]+[5000]*10), r.choice([10,100,500]+[20000]*2+[0]*8), r.choice([0]*8+[5,17,160,161,320,400]), r.choice([0]*6+[1,2,3]), pat.encode(), sub
+            yield ('ascii' if r.random() < .05 else 'utf8'), copt, sopt, r.choice([3,5,17,33,40,60,100]+[5000]*10), r.choice([10,100,500]+[20000]*2+[0]*8), r.choice([0]*8+[5,17,160,161,320,400]), r.choice([0]*6+[1,2,3]), pat.encode(), sub
 
 
 if __name__ == '__main__':
