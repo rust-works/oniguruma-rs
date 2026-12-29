@@ -1515,14 +1515,24 @@ fn next_start(first: &First<'_>, enc: Encoding, str: &[u8], mut s: usize, range:
     if first.of_line {
         return next_start_of_line(first, enc, str, s, range);
     }
-    while s < range && !first.is_at(&str[s..]) {
-        s = if str[s] < 0x80 {
-            next_start_after(first, str, s + 1, range)
-        } else {
-            s + enc.mbc_enc_len(str, s)
-        };
+    if s >= range || first.is_at(&str[s..]) {
+        return s;
+    }
+    s = after(enc, str, s);
+    if s < range {
+        s = next_start_after(first, enc, str, s, range);
     }
     s
+}
+
+/// Where the character at `s` ends, without a call for an ASCII one.
+#[inline(always)]
+fn after(enc: Encoding, str: &[u8], s: usize) -> usize {
+    if str[s] < 0x80 {
+        s + 1
+    } else {
+        s + enc.mbc_enc_len(str, s)
+    }
 }
 
 /// `next_start` for `First::of_line`.
@@ -1560,25 +1570,40 @@ fn next_start_of_line(
     s
 }
 
-/// A place from `s` on, or `range`, before which there are only ASCII characters where no attempt
-/// can come to anything.
-fn next_start_after(first: &First<'_>, str: &[u8], s: usize, range: usize) -> usize {
+/// `next_start` for more than one character: a few of them one after another, and then the next
+/// place with the bytes for it wherever it is, if going from character to character gets there, as
+/// in `map_search`.
+fn next_start_after(
+    first: &First<'_>,
+    enc: Encoding,
+    str: &[u8],
+    mut s: usize,
+    range: usize,
+) -> usize {
+    /// As many as it takes for `simd::find_pair` to be worth the call.
     const NEAR: usize = 8;
 
-    let near = range.min(s + NEAR);
-    for p in s..near {
-        if str[p] >= 0x80 || first.is_at(&str[p..]) {
+    let mut sets = None;
+    loop {
+        for _ in 0..NEAR {
+            if s >= range || first.is_at(&str[s..]) {
+                return s;
+            }
+            s = after(enc, str, s);
+        }
+        if s >= range {
+            return s;
+        }
+        let (a, b) = sets.get_or_insert_with(|| (first.set(0), first.set(1)));
+        // with the byte after the last place, if there is one
+        let hay = &str[s..str.len().min(range + 1)];
+        let found = simd::find_pair(a, b, hay);
+        let p = s + found.unwrap_or(hay.len() - 1);
+        s = char_head_from(enc, str, s, p);
+        if s == p && found.is_some() {
             return p;
         }
     }
-    if near == range {
-        return range;
-    }
-    let mut set = first.set(0);
-    set[4..].fill(!0);
-    // with the byte after the last place, if there is one
-    let hay = &str[near..str.len().min(range + 1)];
-    near + simd::find_pair(&set, &first.set(1), hay).unwrap_or(hay.len() - 1)
 }
 
 /// Where `search_loop` looks.
