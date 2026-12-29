@@ -2025,7 +2025,7 @@ fn run<const UTF8: bool>(
             let (lo, hi) = (e.c, e.b);
             msa.now.extra = e.zid as usize;
             if e.kind == STK_ALT_RUN_CHARS {
-                let mut last = last_char(follow, str, lo, hi, right_range);
+                let mut last = last_char(reg, follow, str, lo, hi, right_range);
                 if follow.room != 0 && !has_room(msa, index!(top), follow.room) {
                     last = (Some(hi), 0);
                 }
@@ -2052,7 +2052,7 @@ fn run<const UTF8: bool>(
                 }
                 continue;
             }
-            let mut place = last_place(follow, str, lo, hi, right_range);
+            let mut place = last_place(reg, follow, str, lo, hi, right_range);
             if follow.room != 0 && !has_room(msa, index!(top) + (hi - lo) * each, follow.room) {
                 place = Some(hi);
             }
@@ -2569,16 +2569,29 @@ pub(super) fn char_before(str: &[u8], p: usize) -> usize {
 /// `last_place` for characters, and how many there are after it.
 #[inline(never)]
 pub(super) fn last_char(
+    reg: &Regex,
     follow: &Follow,
     str: &[u8],
     lo: usize,
     hi: usize,
     right_range: usize,
 ) -> (Option<usize>, usize) {
+    let then = second(reg, follow);
+    // it is one character long at least, so before the end
+    let can = |p: usize| {
+        can_follow(follow, str, p, right_range)
+            && then.is_none_or(|then| {
+                let e = p + if byte(str, p) < 0x80 {
+                    1
+                } else {
+                    reg.enc.mbc_enc_len(str, p)
+                };
+                can_then(then, str, e, right_range)
+            })
+    };
     let (mut p, mut n) = (hi, 0);
-    loop {
-        // it is one character long at least, so before the end
-        if last_place(follow, str, p, p, right_range).is_some() {
+    for _ in 0..BY_ONE {
+        if can(p) {
             return (Some(p), n);
         }
         n += 1;
@@ -2587,7 +2600,54 @@ pub(super) fn last_char(
         }
         p = char_before(str, p);
     }
+
+    // Further away, for the bytes that start a character and that there are fewer of: those that
+    // come after the one that follows the loop, or those that it starts with.
+    let starts = |set: &BitSet| {
+        let mut set = *set;
+        set[4..6].fill(0);
+        (set[6..] == [0; 2]).then_some(set)
+    };
+    let after = then.and_then(starts);
+    let Some(set) = after.or_else(|| starts(&follow.set)) else {
+        loop {
+            if can(p) {
+                return (Some(p), n);
+            }
+            n += 1;
+            if p <= lo {
+                return (None, n);
+            }
+            p = char_before(str, p);
+        }
+    };
+    let starts_in = |t: &[u8]| t.iter().filter(|&&c| c & 0xc0 != 0x80).count();
+    // the places from `p` on have been passed, except `p` itself
+    if can(p) {
+        return (Some(p), n);
+    }
+    n += 1;
+    while p > lo {
+        let found = if after.is_some() {
+            crate::simd::rfind(&set, &str[lo + 1..=p]).map(|q| char_before(str, lo + 1 + q))
+        } else {
+            crate::simd::rfind(&set, &str[lo..p]).map(|q| lo + q)
+        };
+        let Some(q) = found else {
+            return (None, n + starts_in(&str[lo..p]));
+        };
+        n += starts_in(&str[q + 1..p]);
+        if can(q) {
+            return (Some(q), n);
+        }
+        n += 1;
+        p = q;
+    }
+    (None, n)
 }
+
+/// So many places are looked at one after another before a call for the rest is worth it.
+const BY_ONE: usize = 8;
 
 /// The words of a `BitSet` that have the ASCII characters.
 pub(super) type Ascii = [u32; 4];
@@ -2728,24 +2788,63 @@ fn end_of_run(
     }
 }
 
-/// The last place from `lo` to `hi` where what follows the loop can succeed.
+/// The last place from `lo` to `hi`, characters of one byte, where what follows the loop can succeed.
 #[inline]
 pub(super) fn last_place(
+    reg: &Regex,
     follow: &Follow,
     str: &[u8],
     lo: usize,
     hi: usize,
     right_range: usize,
 ) -> Option<usize> {
-    (lo..=hi).rev().find(|&p| {
-        if p < right_range {
-            // past the end anything can be
-            str.get(p)
-                .is_none_or(|&c| bitset_at(&follow.set, u32::from(c)))
-        } else {
-            follow.at_end
-        }
-    })
+    let then = second(reg, follow);
+    let can = |p: usize| {
+        can_follow(follow, str, p, right_range)
+            // a byte that is not ASCII can be a character for the loop, and only a part of one for
+            // what comes after it
+            && then.is_none_or(|then| {
+                str.get(p).is_none_or(|&c| c >= 0x80) || can_then(then, str, p + 1, right_range)
+            })
+    };
+    let near = lo.max((hi + 1).saturating_sub(BY_ONE));
+    if let Some(p) = (near..=hi).rev().find(|&p| can(p)) {
+        return Some(p);
+    }
+    if near == lo {
+        return None;
+    }
+    // from here on there is a byte in the range after each place
+    match (then, str.get(lo..=near)) {
+        (_, None) => (lo..near).rev().find(|&p| can(p)),
+        _ if near >= right_range => (lo..near).rev().find(|&p| can(p)),
+        (None, Some(t)) => crate::simd::rfind(&follow.set, &t[..near - lo]).map(|p| lo + p),
+        (Some(then), Some(t)) => crate::simd::rfind_pair(&follow.set, then, t).map(|p| lo + p),
+    }
+}
+
+/// Whether what `follow` is of can succeed at `p`, by the byte there.
+#[inline(always)]
+fn can_follow(follow: &Follow, str: &[u8], p: usize, right_range: usize) -> bool {
+    if p < right_range {
+        // past the end anything can be
+        str.get(p)
+            .is_none_or(|&c| bitset_at(&follow.set, u32::from(c)))
+    } else {
+        follow.at_end
+    }
+}
+
+/// Whether it can go on at `p`, after its first character.
+#[inline(always)]
+fn can_then(then: &BitSet, str: &[u8], p: usize, right_range: usize) -> bool {
+    p >= right_range || str.get(p).is_none_or(|&c| bitset_at(then, u32::from(c)))
+}
+
+/// The bytes that `Follow::then` stands for.
+#[inline(always)]
+fn second<'a>(reg: &'a Regex, follow: &Follow) -> Option<&'a BitSet> {
+    reg.seconds.get(usize::from(follow.then).wrapping_sub(1))
 }
 
 #[inline]

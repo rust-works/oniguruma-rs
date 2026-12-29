@@ -88,6 +88,8 @@ pub struct Program {
     pub push_mem_end: MemStatusType,
     pub stack_pop_level: StackPopLevel,
     pub repeat_range: Vec<RepeatRange>,
+    /// The sets for `Follow::then`.
+    pub(crate) seconds: Vec<BitSet>,
     /// Whether the program is only the string `exact`, so that where that is, is the match.
     pub literal: Literal,
     /// Whether an attempt never has to go back, so that `exec::one_pass` can make it, once it is
@@ -298,6 +300,7 @@ impl Program {
             push_mem_end: 0,
             stack_pop_level: StackPopLevel::Free,
             repeat_range: Vec::new(),
+            seconds: Vec::new(),
             enc: reg.enc,
             options: reg.options,
             syntax: reg.syntax,

@@ -5,6 +5,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::{AltTable, Follow, Next, Op, Program};
+use crate::enc::Encoding;
 use crate::types::*;
 
 /// The bytes below 0x80 of `Op::Word`.
@@ -83,6 +84,7 @@ fn either(first: Follow, then: Follow) -> Option<Follow> {
     Some(Follow {
         set,
         at_end: first.at_end || then.at_end,
+        then: 0,
         mem_end: first.mem_end | then.mem_end,
         fails: first.fails + then.fails,
         room: first.room.max(then.room),
@@ -188,6 +190,93 @@ impl Program {
                 _ => {}
             }
         }
+        self.find_seconds();
+    }
+
+    /// Finds `Follow::then` for the loops.
+    fn find_seconds(&mut self) {
+        /// So many sets, for a pattern with thousands of loops not to take long.
+        const MOST: usize = 50;
+
+        for i in 0..self.ops.len() {
+            let addr = match self.ops[i] {
+                Op::PushLoop { addr, .. }
+                | Op::PushOrJumpLoop { addr, .. }
+                | Op::RepeatOne { addr, .. } => addr,
+                Op::AnyCharStar { .. } | Op::AnyCharMlStar { .. } => 1,
+                _ => continue,
+            };
+            let Some((mut first, set)) =
+                target(i, addr, self.ops.len()).and_then(|at| self.two(at))
+            else {
+                continue;
+            };
+            let n = self.seconds.iter().position(|s| *s == set);
+            let n = n.unwrap_or(self.seconds.len());
+            if n == MOST {
+                return;
+            }
+            if n == self.seconds.len() {
+                self.seconds.push(set);
+            }
+            first.then = n as u16 + 1;
+            if let Op::PushLoop { follow, .. }
+            | Op::PushOrJumpLoop { follow, .. }
+            | Op::RepeatOne { follow, .. }
+            | Op::AnyCharStar { follow }
+            | Op::AnyCharMlStar { follow } = &mut self.ops[i]
+            {
+                *follow = first;
+            }
+        }
+    }
+
+    /// `first`, and the bytes after the first character without which it fails, if whatever takes
+    /// that character takes it whole, and C notices no difference between the two failures.
+    fn two(&self, mut at: usize) -> Option<(Follow, BitSet)> {
+        let len = self.ops.len();
+        let mut first = self.first_of(at, &mut 12, true)?;
+        // `first_of` has gone the same way, which is not longer than that
+        for _ in 0..12 {
+            at = match *self.ops.get(at)? {
+                Op::MemEnd { next, .. } | Op::MemEndPush { next, .. } => next.target(at, len)?,
+                Op::MemStartPush { .. } | Op::EmptyCheckStart { .. } | Op::Mark { .. } => at + 1,
+                Op::Jump { addr } => target(at, addr, len)?,
+                _ => break,
+            };
+        }
+        let op = &self.ops[at];
+        let str = match op {
+            Op::Str2 { c, d, .. } => &[*c, *d][..],
+            Op::Str { s, .. } => s,
+            // these can take a part of a character
+            Op::Str1 { c: 0x80.., .. } => return None,
+            Op::CClass { bs, .. } if bs[4..] != [0; 4] => return None,
+            op if takes_one(op) => &[],
+            _ => return None,
+        };
+        // where the first character of the string ends
+        let n = match str.first() {
+            None => 0,
+            Some(0..=0x7f) => 1,
+            Some(_) if self.enc == Encoding::Utf8 => {
+                core::str::from_utf8(str).ok()?.chars().next()?.len_utf8()
+            }
+            Some(_) => return None,
+        };
+        let mut set = BitSet::default();
+        if let Some(&c) = str.get(n) {
+            bitset_set_bit(&mut set, u32::from(c));
+        } else {
+            let then = self.first(at + 1, &mut 12)?;
+            if then.fails != 1 || then.mem_end != 0 {
+                return None;
+            }
+            // what the first one pushes is still there
+            first.room = (first.room + then.room).min(100);
+            set = then.set;
+        }
+        (set != [!0; BITSET_REAL_SIZE]).then_some((first, set))
     }
 
     /// What is known of what comes at `i + addr`.
@@ -198,10 +287,16 @@ impl Program {
     }
 
     /// What is known of the place `at`, from no more than `left` operations.
-    pub(super) fn first(&self, at: usize, left: &mut u32) -> Option<Follow> {
+    fn first(&self, at: usize, left: &mut u32) -> Option<Follow> {
+        self.first_of(at, left, false)
+    }
+
+    /// `first`, and with `any` also of a place where any character will do.
+    fn first_of(&self, at: usize, left: &mut u32, any: bool) -> Option<Follow> {
         const NOTHING: Follow = Follow {
             set: [0; BITSET_REAL_SIZE],
             at_end: false,
+            then: 0,
             mem_end: 0,
             fails: 1,
             room: 0,
@@ -222,7 +317,7 @@ impl Program {
                 ..NOTHING
             },
             Op::MemEnd { num, next } => {
-                let mut first = self.first(next.target(at, len)?, left)?;
+                let mut first = self.first_of(next.target(at, len)?, left, any)?;
                 if first.mem_end != 0 && first.mem_end != num {
                     return None;
                 }
@@ -230,13 +325,13 @@ impl Program {
                 first
             }
             Op::MemEndPush { next, .. } => {
-                let mut first = self.first(next.target(at, len)?, left)?;
+                let mut first = self.first_of(next.target(at, len)?, left, any)?;
                 first.room += 1;
                 first
             }
             // what comes off the stack again restores the group
             Op::MemStartPush { .. } => {
-                let mut first = self.first(at + 1, left)?;
+                let mut first = self.first_of(at + 1, left, any)?;
                 first.room += 1;
                 if first.mem_end != 0 {
                     return None;
@@ -244,19 +339,19 @@ impl Program {
                 first
             }
             Op::EmptyCheckStart { .. } => {
-                let mut first = self.first(at + 1, left)?;
+                let mut first = self.first_of(at + 1, left, any)?;
                 first.room += 1;
                 first
             }
             // what they push is no way back, and tells nothing once it is off again
             Op::Mark { .. } => {
-                let mut first = self.first(at + 1, left)?;
+                let mut first = self.first_of(at + 1, left, any)?;
                 first.room += 1;
                 first
             }
             // It fails here or at the next operation, which has to come to the same.
             Op::WordBoundary { .. } | Op::NoWordBoundary { .. } | Op::BeginBuf | Op::BeginLine => {
-                let first = self.first(at + 1, left)?;
+                let first = self.first_of(at + 1, left, any)?;
                 if first.fails != 1 || first.mem_end != 0 {
                     return None;
                 }
@@ -267,19 +362,19 @@ impl Program {
             | Op::RepeatNg { id, addr }
             | Op::RepeatOne { id, addr, .. } => {
                 let range = self.repeat_range.get(usize::try_from(id).ok()?)?;
-                let body = self.first(at + 1, left)?;
+                let body = self.first_of(at + 1, left, any)?;
                 let mut first = if range.lower == 0 {
-                    either(body, self.first(target(at, addr, len)?, left)?)?
+                    either(body, self.first_of(target(at, addr, len)?, left, any)?)?
                 } else {
                     body
                 };
                 first.room += 2;
                 first
             }
-            Op::Jump { addr } => self.first(target(at, addr, len)?, left)?,
+            Op::Jump { addr } => self.first_of(target(at, addr, len)?, left, any)?,
             // It fails here if there are too many calls already, which has to come to the same.
             Op::Call { addr } => {
-                let mut first = self.first(addr, left)?;
+                let mut first = self.first_of(addr, left, any)?;
                 if first.fails != 1 || first.mem_end != 0 {
                     return None;
                 }
@@ -289,7 +384,7 @@ impl Program {
             Op::PushOrJumpExact1 { addr, c }
             | Op::PushOrJumpLoop { addr, c, .. }
             | Op::PushOrJumpMem { addr, c, .. } => {
-                let mut first = self.first(target(at, addr, len)?, left)?;
+                let mut first = self.first_of(target(at, addr, len)?, left, any)?;
                 bitset_set_bit(&mut first.set, u32::from(c));
                 first
             }
@@ -301,14 +396,18 @@ impl Program {
             | Op::PushTable { addr, .. }
             | Op::PushLoop { addr, .. }
             | Op::PushPopLoop { addr } => {
-                let first = self.first(at + 1, left)?;
-                let then = self.first(target(at, addr, len)?, left)?;
+                let first = self.first_of(at + 1, left, any)?;
+                let then = self.first_of(target(at, addr, len)?, left, any)?;
                 let room = (first.room + 1).max(then.room);
                 Follow {
                     room,
                     ..either(first, then)?
                 }
             }
+            Op::AnyChar | Op::AnyCharMl if any => Follow {
+                set: [!0; BITSET_REAL_SIZE],
+                ..NOTHING
+            },
             ref op => Follow {
                 set: first_bytes(op)?,
                 ..NOTHING

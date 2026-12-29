@@ -630,7 +630,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                 if MODE >= Mode::ALL {
                     let found = loop {
                         let found = go_back::<MODE>(
-                            ops,
+                            reg,
                             str,
                             mem,
                             &mut counts,
@@ -1669,7 +1669,7 @@ fn undo(e: &Back, mem: &mut [[usize; 2]], counts: &mut [u32; MOST_REPEATS], call
 // it has many callers, whose frame would be too much for a small stack without optimization
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn go_back<const MODE: u8>(
-    ops: &[Op],
+    reg: &Regex,
     str: &[u8],
     mem: &mut [[usize; 2]],
     counts: &mut [u32; MOST_REPEATS],
@@ -1697,7 +1697,7 @@ fn go_back<const MODE: u8>(
             // `run` sees to it
             FAILED => return None,
             RUN | RUN_CHARS => {
-                let (addr, follow, each) = match ops.get(e.a)? {
+                let (addr, follow, each) = match reg.ops.get(e.a)? {
                     Op::PushLoop { addr, follow } | Op::PushOrJumpLoop { addr, follow, .. } => {
                         (*addr, follow, 1)
                     }
@@ -1707,10 +1707,10 @@ fn go_back<const MODE: u8>(
                 };
                 let (lo, hi) = (e.b, e.c);
                 let (place, passed) = if e.kind == RUN {
-                    let place = last_place(follow, str, lo, hi, str.len());
+                    let place = last_place(reg, follow, str, lo, hi, str.len());
                     (place, place.map_or(hi - lo + 1, |p| hi - p))
                 } else {
-                    last_char(follow, str, lo, hi, str.len())
+                    last_char(reg, follow, str, lo, hi, str.len())
                 };
                 *others += passed as u64 * u64::from(follow.fails);
                 if MODE == Mode::KNOWN {

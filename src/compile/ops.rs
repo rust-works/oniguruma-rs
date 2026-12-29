@@ -93,6 +93,9 @@ pub struct Follow {
     pub(crate) set: BitSet,
     /// Whether it can at the end.
     pub(crate) at_end: bool,
+    /// The number from 1 on in `Program::seconds` of the bytes with which it can go on after the
+    /// first character, or 0 if that is not known. It fails there as it does before it.
+    pub(crate) then: u16,
     /// A group whose end is set before it fails, or 0.
     pub(crate) mem_end: i32,
     /// How many failures it takes.
@@ -106,6 +109,7 @@ impl Default for Follow {
         Follow {
             set: [!0; BITSET_REAL_SIZE],
             at_end: true,
+            then: 0,
             mem_end: 0,
             fails: 1,
             room: 0,

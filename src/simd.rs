@@ -81,6 +81,78 @@ fn find_pair_bytewise(a: &BitSet, b: &BitSet, hay: &[u8]) -> Option<usize> {
     })
 }
 
+/// `find` for the last such byte.
+#[inline(never)]
+pub(crate) fn rfind(set: &BitSet, hay: &[u8]) -> Option<usize> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(miri)
+    ))]
+    if hay.len() >= neon::BLOCK {
+        #[allow(unsafe_code)]
+        // SAFETY: the target has NEON.
+        return unsafe { neon::rfind(set, hay) };
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+    if hay.len() >= ssse3::BLOCK {
+        let level = x86::level();
+        if level >= x86::AVX2 && hay.len() >= avx2::BLOCK {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has AVX2 and the system saves its registers.
+            return unsafe { avx2::rfind(set, hay) };
+        }
+        if level >= x86::SSSE3 {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has SSSE3.
+            return unsafe { ssse3::rfind(set, hay) };
+        }
+    }
+    rfind_bytewise(set, hay)
+}
+
+fn rfind_bytewise(set: &BitSet, hay: &[u8]) -> Option<usize> {
+    hay.iter().rposition(|&c| bitset_at(set, u32::from(c)))
+}
+
+/// `find_pair` for the last such byte.
+#[inline(never)]
+pub(crate) fn rfind_pair(a: &BitSet, b: &BitSet, hay: &[u8]) -> Option<usize> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(miri)
+    ))]
+    if hay.len() > neon::BLOCK {
+        #[allow(unsafe_code)]
+        // SAFETY: the target has NEON.
+        return unsafe { neon::rfind_pair(a, b, hay) };
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+    if hay.len() > ssse3::BLOCK {
+        let level = x86::level();
+        if level >= x86::AVX2 && hay.len() > avx2::BLOCK {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has AVX2 and the system saves its registers.
+            return unsafe { avx2::rfind_pair(a, b, hay) };
+        }
+        if level >= x86::SSSE3 {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has SSSE3.
+            return unsafe { ssse3::rfind_pair(a, b, hay) };
+        }
+    }
+    rfind_pair_bytewise(a, b, hay)
+}
+
+fn rfind_pair_bytewise(a: &BitSet, b: &BitSet, hay: &[u8]) -> Option<usize> {
+    hay.windows(2).rposition(|w| {
+        bitset_at(a, u32::from(w[0])) && (w[0] >= 0x80 || bitset_at(b, u32::from(w[1])))
+    })
+}
+
 /// The first place of `target` in `hay`, which has room for it at 9 places or more. `pair` is
 /// the offsets of two bytes of `target`, in order, that are looked for first.
 #[inline(never)]
@@ -253,6 +325,45 @@ macro_rules! finders {
             }
             let m = both(at_a.last_chunk()?, at_b.last_chunk()?);
             (m != 0).then(|| at_a.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
+        }
+
+        /// `hay` is not shorter than a block.
+        #[target_feature(enable = $feature)]
+        pub(super) fn rfind(set: &BitSet, hay: &[u8]) -> Option<usize> {
+            let set = Set::new(set);
+            let members = |b: &[u8; BLOCK]| mask(set.members(load(b)));
+
+            let (rest, blocks) = hay.as_rchunks::<BLOCK>();
+            for (i, b) in blocks.iter().enumerate().rev() {
+                let m = members(b);
+                if m != 0 {
+                    return Some(rest.len() + i * BLOCK + m.ilog2() as usize / PER_BYTE);
+                }
+            }
+            let m = members(hay.first_chunk()?);
+            (m != 0).then(|| m.ilog2() as usize / PER_BYTE)
+        }
+
+        /// `hay` is longer than a block.
+        #[target_feature(enable = $feature)]
+        pub(super) fn rfind_pair(a: &BitSet, b: &BitSet, hay: &[u8]) -> Option<usize> {
+            let (a, b) = (Set::new(a), Set::new(b));
+            let both = |x: &[u8; BLOCK], y: &[u8; BLOCK]| {
+                let x = load(x);
+                mask(pair(a.members(x), b.members(load(y)), x))
+            };
+
+            let (at_a, at_b) = (&hay[..hay.len() - 1], &hay[1..]);
+            let (rest, blocks_a) = at_a.as_rchunks::<BLOCK>();
+            let (_, blocks_b) = at_b.as_rchunks::<BLOCK>();
+            for (i, (x, y)) in blocks_a.iter().zip(blocks_b).enumerate().rev() {
+                let m = both(x, y);
+                if m != 0 {
+                    return Some(rest.len() + i * BLOCK + m.ilog2() as usize / PER_BYTE);
+                }
+            }
+            let m = both(at_a.first_chunk()?, at_b.first_chunk()?);
+            (m != 0).then(|| m.ilog2() as usize / PER_BYTE)
         }
     };
 }
@@ -704,6 +815,28 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_last_place() {
+        let lens = if cfg!(miri) { 40 } else { 140 };
+        for len in 0..lens {
+            for start in 0..if cfg!(miri) { 1 } else { 33 } {
+                for at in 0..=len {
+                    // from `at` down, and in the bytes around the slice as well
+                    let mut buf = alloc::vec![b'.'; start + len + 40];
+                    buf[..start + at].fill(0x43);
+                    buf[start + len..].fill(0x43);
+                    let mut set = BitSet::default();
+                    bitset_set_bit(&mut set, 0x43);
+                    let hay = &buf[start..start + len];
+                    assert_eq!(rfind(&set, hay), at.checked_sub(1), "{len} {start} {at}");
+                    // the last byte only counts as one that comes after
+                    let pair = at.min(len.saturating_sub(1)).checked_sub(1);
+                    assert_eq!(rfind_pair(&set, &[!0; 8], hay), pair, "{len} {start} {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn agrees_with_a_byte_at_a_time() {
         let mut x = 7u32;
         let mut next = || {
@@ -723,6 +856,20 @@ mod tests {
             }
             let want = find_pair_bytewise(&set, &other, &hay);
             assert_eq!(find_pair(&set, &other, &hay), want);
+            let last = rfind_bytewise(&set, &hay);
+            assert_eq!(rfind(&set, &hay), last);
+            let last_pair = rfind_pair_bytewise(&set, &other, &hay);
+            assert_eq!(rfind_pair(&set, &other, &hay), last_pair);
+            // which get only what is too short for AVX2 where there is AVX2
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+            if x86::level() >= x86::SSSE3 && hay.len() > ssse3::BLOCK {
+                #[allow(unsafe_code)]
+                // SAFETY: the processor has SSSE3.
+                unsafe {
+                    assert_eq!(ssse3::rfind(&set, &hay), last);
+                    assert_eq!(ssse3::rfind_pair(&set, &other, &hay), last_pair);
+                }
+            }
         }
     }
 
