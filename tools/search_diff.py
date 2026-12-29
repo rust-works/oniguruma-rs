@@ -219,6 +219,20 @@ def cases(count, seed):
             yield enc, copt, sopt, retm, rets, stack, mode, pat, s
 
 
+def with_stack_limit(case):
+    """Gives a case a stack limit if the C may never end without one: in malformed text a look-behind
+    can end before the place that it is at, so a loop with one can go back to where its last round
+    began. No attempt fails there, so no retry limit stops it, and the stack grows for ever."""
+    enc, stack, pat, s = case[0], case[5], case[7], case[8]
+    if stack or enc == 'ascii' or not (b'(?<=' in pat or b'(?<!' in pat):
+        return case
+    try:
+        s.decode()
+    except UnicodeDecodeError:
+        return case[:5] + (1000000,) + case[6:]
+    return case
+
+
 def run(program, lines, timeout, args=()):
     """One output line per input line; a crashed or hung line is reported as CRASH."""
     out = []
@@ -256,6 +270,7 @@ def main():
         r = random.Random(args.seed)
         all_cases = [c[:5] + (r.choice([0, 0, 50, 200, 320, 321, 400, 640, 1000, 2000]),) + c[6:]
                      for c in all_cases]
+    all_cases = [with_stack_limit(c) for c in all_cases]
     lines = ['%s %d %d %d %d %d %d %s %s\n' % (c[:7] + (c[7].hex() or '-', c[8].hex() or '-'))
              for c in all_cases]
     c = run(os.path.join(OUT, 'search_dump'), lines, 120, extra)

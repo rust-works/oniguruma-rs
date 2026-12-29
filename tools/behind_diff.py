@@ -20,7 +20,7 @@ def cases(n, s):
         if r.random() < .15: copt |= 1 << r.choice([15,16,17,18,19])
         for _ in range(3):
             sub = b''.join(r.choice(raw) for _ in range(r.randint(1, 9)))
-            yield ('ascii' if r.random() < .08 else 'utf8'), copt, 0, r.choice([0,3,5,17]+[2000]*8), r.choice([10,100]+[20000]*2+[0]*8), r.choice([0]*8+[5,17,160,320]), r.choice([0]*6+[1,2,3]), pat.encode(), sub
+            yield ('ascii' if r.random() < .08 else 'utf8'), copt, 0, r.choice([3,5,17]+[2000]*8), r.choice([10,100]+[20000]*2+[0]*8), r.choice([0]*8+[5,17,160,320]), r.choice([0]*6+[1,2,3]), pat.encode(), sub
 
 
 if __name__ == '__main__':

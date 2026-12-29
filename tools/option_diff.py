@@ -104,6 +104,8 @@ def cases(count, seed):
             retm = r.choice([0, 1, 2, 3, 5, 17, 100] + [2000] * 20)
             # none in most: with one, the port leaves all to the matcher that works as C's does
             rets = r.choice([1, 2, 10, 100] + [20000] * 4 + [0] * 20)
+            if not retm and not rets:
+                retm = 2000  # with no limit at all, C can go on for ever
             stack = r.choice([0] * 14 + [1, 2, 17, 50, 159, 160, 161, 200, 320])
             mode = r.choice([0] * 5 + [1, 2, 3])
             yield enc, copt, sopt, retm, rets, stack, mode, pat, subject(r, pat)
