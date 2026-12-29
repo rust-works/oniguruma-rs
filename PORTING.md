@@ -92,9 +92,11 @@ On Linux, with gcc:
   sizes at which the stack grows. Run them after a change to `src/simd.rs`, to a loop or to what is pushed.
 - `tools/option_diff.py`: the same with every option, given to the compilation, to the search and to both.
 - `tools/nested_diff.py`: the same for all small patterns of a loop in a group in a loop; `--count` takes some of them.
-- `tools/{ways,state,count,known,many,run,rounds,behind,edge,fold,call,near,wild,full}_diff.py`: the same, each aimed at one thing that a faster matcher can get
+- `tools/{ways,state,count,known,many,run,rounds,behind,edge,fold,call,near,wild,full,often,never}_diff.py`: the same, each aimed at one thing that a faster matcher can get
   wrong; the first lines of each say what. `tools/loops_diff.sh` runs them all. A new way through the matcher wants a generator that
   is seen to fail when the way is broken.
+- `tools/cases_diff.py`: the cases of `tools/cases/`, which no generator makes or too seldom. Each is there for a guard whose loss
+  nothing else noticed, or for a place that nothing else reached. A case that is found by hand goes there.
 - `--primed` with any of those: each match parameter has the stack of a search before. A light matcher is tried in some places only then.
 - `--state` with any of those: also what a search leaves in the match parameter for the next one, the size of the stack that is kept.
   A search that answers without an attempt where C makes one, or makes one where C does not, differs in nothing else.

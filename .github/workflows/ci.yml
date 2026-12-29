@@ -65,6 +65,7 @@ jobs:
           python3 tools/option_diff.py --count 10000 --shared
           python3 tools/nested_diff.py --count 60000
           tools/loops_diff.sh 3000
+          python3 tools/cases_diff.py
 
   aarch64:
     if: github.event_name != 'schedule'
