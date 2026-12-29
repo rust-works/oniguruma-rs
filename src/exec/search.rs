@@ -968,7 +968,13 @@ fn general_search(
     left_at: usize,
 ) -> Result<Option<usize>, i32> {
     let first_cap = mp.stack.first_cap(ptr_num(reg));
-    let can_skip = is_plain && has_room_for_first(mp.retry_limit_in_match, first_cap);
+    // Without a limit an attempt leaves no less room on C's stack than it was given. With one it
+    // can: the first time that the stack grows is not checked, and the next time makes it as small
+    // as the limit. Then a later attempt can meet the limit that needs less than those before it.
+    let stack_limit = mp.match_stack_limit;
+    let can_skip = is_plain
+        && has_room_for_first(mp.retry_limit_in_match, first_cap)
+        && (stack_limit == 0 || stack_limit > MOST_BEFORE);
     make_room(&mut mp.mem, reg.num_mem as usize + 1);
     let mut msa = MatchArg {
         reg,
