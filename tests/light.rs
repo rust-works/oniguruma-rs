@@ -364,7 +364,11 @@ fn attempts_past_the_range_meet_the_limits() {
 #[test]
 fn a_search_leaves_the_stack_that_it_leaves_in_c() {
     let dots = "あ1-1".to_string() + &".".repeat(300);
-    for (p, subject) in [("[ab]1", dots.as_bytes()), (r"a\Z", b"a\n\x80")] {
+    for (p, subject) in [
+        ("[ab]1", dots.as_bytes()),
+        (r"a\Z", b"a\n\x80"),
+        (r"\x80\z", b"a\x80\x81"),
+    ] {
         let before = Regex::new(p.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
         let after = Regex::new(b"(?:a|[bc]d)*", ONIG_OPTION_CAPTURE_GROUP).unwrap();
         let mut scratch = Scratch::new();
@@ -402,6 +406,35 @@ fn a_back_reference_shorter_than_its_group_is_not_found() {
                     }
                 }
                 agree(&re, &p, subject.as_bytes(), 100_000, 0);
+            }
+        }
+    }
+}
+
+/// C starts where a character does, which can be before the last place for the string.
+#[test]
+fn the_rest_of_a_character_at_the_end() {
+    for (p, subject, found) in [
+        (r"\x80\z", &b"a\x80\x80"[..], Some((2, 3))),
+        (r"\x80\z", b"a\n\x80\x80", Some((3, 4))),
+        (r"\x80\z", b"a\x80\x80\n", None),
+        (r"\x80\z", b"a\x80", Some((1, 2))),
+        (r"\x80\Z", b"a\x80\x80", Some((2, 3))),
+        (r"\x80\Z", b"a\n\x80\x80", Some((3, 4))),
+        (r"\x80\Z", b"a\x80\x80\n", Some((2, 3))),
+        (r"\x80\Z", b"a\x80", Some((1, 2))),
+        (r"\x80", b"a\x80\x80", Some((1, 2))),
+    ] {
+        let re = Regex::new(p.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let mut scratch = Scratch::new();
+        for _ in 0..4 {
+            assert_eq!(
+                re.search_in(&mut scratch, subject, 0),
+                Ok(found.is_some()),
+                "{p} on {subject:?}"
+            );
+            if found.is_some() {
+                assert_eq!(scratch.span(0), found, "{p} on {subject:?}");
             }
         }
     }
