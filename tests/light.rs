@@ -522,6 +522,31 @@ fn groups_in_loops_in_recursion() {
     }
 }
 
+/// C takes a back reference to a group that cannot match to be endless, so that the string after it
+/// is nowhere and there is no attempt. One would come to the limit.
+#[test]
+fn a_string_after_what_cannot_match() {
+    let subject = format!("c{}", "a".repeat(26));
+    for pattern in [
+        r"\A(?=(?:.|.)*b)((?<!))\1c",
+        r"\A(?=(?:.|.)*b)((?!))\1c",
+        r"\G(?=(?:.|.)*b)((?!))\1c",
+        r"(?=(?:.|.)*b)((?!))\1c",
+        r"\A(?=(?:.|.)*b)((?!))\1[cd]",
+        r"\A(?=(?:.|.)*b)((?!))\g<1>\1c",
+    ] {
+        let re = compile(pattern, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for retries in [10, 1000, 100_000] {
+            let mut scratch = Scratch::new();
+            scratch.set_retry_limit_in_match(retries);
+            for _ in 0..3 {
+                let found = search(&re, &mut scratch, subject.as_bytes(), 0);
+                assert_eq!(found, Ok(None), "{pattern}, {retries} retries");
+            }
+        }
+    }
+}
+
 /// The same for random ones: groups in loops, with calls of the pattern and of groups in them, and
 /// back references after them.
 #[test]

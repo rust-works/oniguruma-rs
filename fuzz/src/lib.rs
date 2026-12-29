@@ -43,10 +43,10 @@ const PIECES: &[&[u8]] = &[
 #[rustfmt::skip]
 const LEAVES: &[&str] = &["a", "b", "c", "a", "b", "ab", "[ab]", "[^a]", ".", "\\w", "é", "[aé]", "(?i:b)", "\\s", "\\R"];
 /// Without a repeat, which is refused after most of them.
-const PLACES: &[&str] = &["", "^", "$", "\\b", "\\B", "\\A", "\\z", "\\Z", "\\G", "\\K"];
+const PLACES: &[&str] = &["", "^", "$", "\\b", "\\B", "\\A", "\\z", "\\Z", "\\G", "\\K", "(?!)"];
 #[rustfmt::skip]
 const OPENS: &[&str] = &[
-    "(", "(", "(", "(", "(", "(", "(?:", "(?:", "(?>", "(?=", "(?!", "(?<=", "(?i:", "(?(1)", "(?(2)", "(?~",
+    "(", "(", "(", "(", "(", "(", "(?:", "(?:", "(?>", "(?=", "(?!", "(?<=", "(?<!", "(?i:", "(?(1)", "(?(2)", "(?~",
 ];
 #[rustfmt::skip]
 const REFERENCES: &[&str] = &[
@@ -156,7 +156,7 @@ impl<'a> Bytes<'a> {
                         to.add(open);
                         self.ways(to, depth - 1);
                         to.pattern.push(b')');
-                        if matches!(open, "(?=" | "(?!" | "(?<=") {
+                        if matches!(open, "(?=" | "(?!" | "(?<=" | "(?<!") {
                             continue;
                         }
                         TIMES

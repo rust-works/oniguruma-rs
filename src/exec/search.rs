@@ -492,7 +492,7 @@ pub fn onig_search_with_param(
         && range > start
     {
         // `dist_min` counts characters, so this looks at no fewer places than `forward_search`
-        let from = start + reg.dist_min as usize;
+        let from = start.saturating_add(reg.dist_min as usize);
         let p = match find_exact(&reg.exact, reg.exact_pair, str, from, range) {
             Some(p) => p,
             None => return Ok(None),
@@ -696,6 +696,8 @@ pub fn onig_search_with_param(
     if is_at_begin
         && reg.optimize == OptimizeType::StrFast
         && reg.dist_max == 0
+        // it is more after a back reference to a group that cannot match, and C finds nothing
+        && reg.dist_min == 0
         && reg.sub_anchor == 0
         && range == str.len()
     {
