@@ -226,16 +226,12 @@ struct Calls {
     depth: u32,
 }
 
-/// Where group `num` started that ends now, called or not: `get_mem_start`. `call` is the entry of
-/// the last call, if there is one.
+/// Where group `num` started that ends now, called or not: `get_mem_start`.
+///
+/// It need not be the first that starts after the last call: with `\g<0>` it is the pattern that is
+/// called, and a group of it can have come more than once since.
 #[inline]
-fn start_of(back: &[Back], call: usize, num: u32) -> Option<usize> {
-    // Mostly it is the group that is called. What has come in it has ended, if it was this group.
-    if let Some([call, first]) = back.get(call..).and_then(|b| b.first_chunk()) {
-        if call.kind == CALL && first.kind == START | num << KIND_BITS {
-            return Some(first.a);
-        }
-    }
+fn start_of(back: &[Back], num: u32) -> Option<usize> {
     let mut level = 0;
     for e in back.iter().rev().filter(|e| e.kind >> KIND_BITS == num) {
         match e.kind & KIND {
@@ -984,13 +980,13 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                     i = a;
                 }
                 Op::MemEndRec { num } if MODE == Mode::ALL => {
-                    let Some(start) = start_of(&back[..n_back], calls.last, *num as u32) else {
+                    let Some(start) = start_of(&back[..n_back], *num as u32) else {
                         return LEFT;
                     };
                     mem[*num as usize] = [start, s];
                     back!(END_MARK | (*num as u32) << KIND_BITS, 0, 0, 0, 1);
                     i += 1;
-                    // mostly the end of what has been called
+                    // the end of what has been called, whichever group or pattern that is
                     if let (Some(Op::Return), true) = (ops.get(i), reg.repeat_range.is_empty()) {
                         let Some(&Back { a, b, .. }) = back.get(calls.last) else {
                             return LEFT;
@@ -1005,7 +1001,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                     }
                 }
                 Op::MemEndPushRec { num } if MODE == Mode::ALL => {
-                    let Some(start) = start_of(&back[..n_back], calls.last, *num as u32) else {
+                    let Some(start) = start_of(&back[..n_back], *num as u32) else {
                         return LEFT;
                     };
                     let [b, c] = mem[*num as usize];

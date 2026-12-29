@@ -480,3 +480,100 @@ fn attempts_after_one_that_has_filled_the_stack() {
         }
     }
 }
+
+/// A group that comes more than once in a call of the whole pattern, or of another group, starts
+/// where the last one did, not the first after the call. The spans of the match and of group 1 are
+/// those of C.
+#[test]
+fn groups_in_loops_in_recursion() {
+    let cases: &[(&str, &[u8], [Span; 2])] = &[
+        (r"(a\g<0>?c|b)+", b"bb", [Some((0, 2)), Some((1, 2))]),
+        (r"(a\g<0>?c|b)+\1", b"bbb", [Some((0, 3)), Some((1, 2))]),
+        (r"(a\g<0>?|b)+?c", b"abc", [Some((0, 3)), Some((1, 2))]),
+        (r"(a|b\g<0>?c)+d", b"aad", [Some((0, 3)), Some((1, 2))]),
+        (r"(?:(a|b\g<0>c)+)\1", b"aaa", [Some((0, 3)), Some((1, 2))]),
+        (r"([^a]|]\g<0>)+", b"\x82\xa2", [Some((0, 2)), Some((1, 2))]),
+        (r"\B((1| )\g<0>?)+", b"x1 ", [Some((1, 3)), Some((2, 3))]),
+    ];
+    for &(pattern, subject, spans) in cases {
+        let re = compile(pattern, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        agree(&re, pattern, subject, 10_000, 0);
+        let found = search(&re, &mut Scratch::new(), subject, 0).unwrap();
+        assert_eq!(found.unwrap()[..2], spans, "{pattern}");
+    }
+    // the first two that were found
+    let cases: &[(&str, &[u8], u64, u32)] = &[
+        (
+            r"\.abcab|(?<n>[^a-zé]|[aé\x{100}-\x{200}]\g<0>?bb++)+?0",
+            b"ba\xc3\xa9\xef\xbc\x91xa0x\xe3\x82\xa20x-\xc3\xa900b(bn00b10\"\xe2\x80\x8dab\xc3\xa9\xef\xbc\x91",
+            100_000,
+            200,
+        ),
+        (
+            r"\B((?>xaxa111a?+|(?s:.){3,5}? )\g<0>?)+",
+            b"xaxa111axaxa111a0xxaxa111a1 1  00  xxaxa111asxb \nxxaxa111ax1  1xs  axaxa111aas x",
+            3000,
+            0,
+        ),
+    ];
+    for &(pattern, subject, retries, stack) in cases {
+        let re = compile(pattern, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        agree(&re, pattern, subject, retries, stack);
+    }
+}
+
+/// The same for random ones: groups in loops, with calls of the pattern and of groups in them, and
+/// back references after them.
+#[test]
+fn random_recursion() {
+    const ROUNDS: &[&str] = &["+", "+", "*", "+?", "{2}", "{1,3}", "{2,}?", "?", ""];
+    const CALLS: &[&str] = &[
+        r"\g<0>?",
+        r"\g<0>?",
+        r"\g<0>??",
+        r"\g<0>*",
+        r"\g<0>",
+        r"\g<1>?",
+        r"\g<1>",
+        r"\g<2>?",
+        r"(?=\g<0>)?",
+        r"(?>\g<0>?)",
+        r"(\g<0>)?",
+        r"(?:\g<0>c){0,2}",
+    ];
+    const TAKES: &[&str] = &["a", "b", "c", "[ab]", ".", "a+", "(b)", "(a|b)+", ""];
+    const AFTER: &[&str] = &["", "", r"\1", r"\1", r"\2", "c", "$", r"\1c", r"(?(1)b|c)"];
+
+    // enough retries for the light matcher: it leaves an attempt that may come near to a limit
+    let mut random = Random(11);
+    let mut compiled = 0;
+    for _ in 0..2000 {
+        let mut pattern = random.of(&["", "", "", "a?", "(?=.)", r"\B"]).to_string();
+        for _ in 0..1 + random.below(2) {
+            let ways: Vec<String> = (0..1 + random.below(3))
+                .map(|i| {
+                    let call = if i == 0 || random.below(3) == 0 {
+                        random.of(CALLS)
+                    } else {
+                        ""
+                    };
+                    [random.of(TAKES), call, random.of(TAKES)].concat()
+                })
+                .collect();
+            pattern += &format!("({}){}", ways.join("|"), random.of(ROUNDS));
+        }
+        pattern += random.of(AFTER);
+        let Some(re) = compile(&pattern, ONIG_OPTION_CAPTURE_GROUP) else {
+            continue;
+        };
+        compiled += 1;
+        for _ in 0..3 {
+            let n = random.below(8);
+            let subject: String = (0..n)
+                .map(|_| random.of(&["a", "a", "b", "b", "c"]))
+                .collect();
+            agree(&re, &pattern, subject.as_bytes(), 5000, 0);
+        }
+    }
+    assert!(compiled > 500, "{compiled}");
+}
