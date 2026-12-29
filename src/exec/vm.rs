@@ -492,7 +492,7 @@ fn run<const UTF8: bool>(
     let pop_level = reg.stack_pop_level;
     let n_mem = reg.num_mem as usize + 1;
     assert!(msa.mem.len() >= n_mem);
-    let mem = msa.mem.as_mut_ptr();
+    let mut mem = msa.mem.as_mut_ptr();
     // Read where it is used: the compiler would take the tests out of the loop, to where every
     // attempt makes them.
     macro_rules! has {
@@ -808,6 +808,9 @@ fn run<const UTF8: bool>(
                         region.end[0] = s as isize;
                         if reg.num_mem != 0 {
                             put_groups(msa);
+                            // it has read them through the reference, so what comes after a match
+                            // that is not the last needs a pointer made after that
+                            mem = msa.mem.as_mut_ptr();
                         }
                     }
 

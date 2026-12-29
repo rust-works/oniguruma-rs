@@ -152,3 +152,23 @@ fn loops_of_many_rounds() {
     }
     assert!(matched > 20, "{matched}");
 }
+
+/// The matcher goes on after a match, and with what it had of the groups. A limit for the retries
+/// of a search, even one that is never met, leaves all to it.
+#[test]
+fn the_longest_match_with_groups() {
+    let mut scratch = Scratch::new();
+    scratch.set_retry_limit_in_search(100_000);
+    for (p, subject, groups) in [
+        ("(a|ab)(c|bcd)(d*)", "abcd", 4),
+        ("(?:(a)|(b)|(ab))+", "ababab", 4),
+        ("(a+)(b*)(?:c|(d))*", "aabbcdcd", 4),
+        ("((a*)b?)*", "aabbab", 3),
+    ] {
+        let options = ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_FIND_LONGEST;
+        let re = Regex::new(p.as_bytes(), options).unwrap();
+        assert_eq!(re.search_in(&mut scratch, subject.as_bytes(), 0), Ok(true));
+        assert_eq!(scratch.len(), groups, "{p}");
+        assert_eq!(scratch.span(0), Some((0, subject.len())), "{p}");
+    }
+}
