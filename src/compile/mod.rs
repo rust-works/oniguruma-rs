@@ -271,6 +271,10 @@ impl Program {
             && (anchor == 0
                 || self.options & (ONIG_OPTION_NOTEOL | ONIG_OPTION_NOT_END_STRING) == 0);
         if is_all {
+            // the parser refuses it; C could find it before the last place for it
+            debug_assert!(
+                !matches!(self.exact.first(), Some(0x80..=0xbf)) || self.enc != Encoding::Utf8
+            );
             kind
         } else {
             Literal::No
