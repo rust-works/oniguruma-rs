@@ -11,7 +11,7 @@ const TOKENS: &[&str] = &[
     "(?=", "(?!", "(?<=", "(?<!", "(?>", "(?~", "(?~|", "(?~|)", "(?i)", "(?i:", "(?-i:", "(?m:", "(?s)", "(?x:", "(?m)",
     "(?W:", "(?D)", "(?S:", "(?P)", "(?y{g})", "(?y{w})", "(?I)", "(?L)", "(?C)", "(?a:", "(?-a)", "(?#", "#",
     "(?<n>", "(?<n>", "(?<m>", "(?'o'", "(?P<n>", "\\k<n>", "\\k<m>", "\\k<n+0>", "\\k<n-1>", "\\k<m+1>", "\\k<1>", "\\k<-1>",
-    "\\k<2+0>", "\\k<1-1>", "\\g<n>", "\\g<m>", "\\g<0>", "\\g<1>", "\\g<-1>", "\\g<+1>", "(?R)", "(?&n)", "(?1)",
+    "\\k<2+0>", "\\k<1-1>", "\\g<n>", "\\g<m>", "\\g<0>?", "\\g<1>", "\\g<-1>", "\\g<+1>", "(?R)", "(?&n)", "(?1)",
     "\\1", "\\2", "\\3", "\\10", "\\0", "\\01", "(?(1)", "(?(2)", "(?(<n>)", "(?(<m+0>)", "(?(-1)", "(?(?=", "(?(",
     ".", "^", "$", "\\A", "\\z", "\\Z", "\\b", "\\B", "\\G", "\\K", "\\R", "\\N", "\\O", "\\X", "\\y", "\\Y",
     "\\w", "\\W", "\\d", "\\D", "\\s", "\\S", "\\h", "\\H", "\\p{Hiragana}", "\\P{Alpha}", "\\p{^Lu}", "\\p{", "}",
@@ -130,9 +130,11 @@ pub fn cases(data: &[u8]) -> Vec<Case> {
             0 => u64::from(b.u8()),
             _ => 5_000,
         };
+        // Mostly none, which the limit for a match makes up for: with one, whatever it is, the light
+        // matcher and all that skips attempts are left out.
         let retry_limit_in_search = match limits >> 5 & 3 {
             0 => u64::from(b.u8()) + 1,
-            _ => 50_000,
+            _ => 0,
         };
         let depth_limit = if mode & 0x80 != 0 && mode & 0x40 != 0 {
             u32::from(b.u8() % 32)
@@ -148,7 +150,14 @@ pub fn cases(data: &[u8]) -> Vec<Case> {
             let start = if i == 0 {
                 0
             } else {
-                usize::from(b.u8()) % (len + 1)
+                let start = usize::from(b.u8()) % (len + 1);
+                // The first search of a short text only notes that the pattern is in use. So that
+                // the light matcher also comes to where that one starts:
+                if how & 0x80 != 0 {
+                    0
+                } else {
+                    start
+                }
             };
             let range = match how & 7 {
                 0 => usize::from(b.u8()) % (len + 1),
