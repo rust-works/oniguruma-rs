@@ -26,7 +26,7 @@ AFTER = ['$', '\\z', '\\Z', '\\b', '\\B', '(?=$)', '(?=\\z)', '(?!\\z)', '(?!\\Z
          '\\G', '\\y', '']
 MIDDLE = ['a', 'ab', 'abc', 'needle', 'é', 'あ', 'aé', '漢字', '\\n', 'a\\n', '[ab]', '[^a]', '[a-zé]', '.',
           '\\w', '\\d+', '[a-z]+', '[^,]*', 'a|b', 'ab|cd|ef', '(a)', '(a)|b', '(ab)+', '(a|b)*', 'a?',
-          'a{2}', '(?i:ab)', '(?i:ss)', '(?i:k)', '(?>a+)', '(a)\\1', '\\x80', '\\xe3', '']
+          'a{2}', '(?i:ab)', '(?i:ss)', '(?i:k)', '(?>a+)', '(a)\\1', '(a)\\1*', '(a+)\\1*', '(ab?)\\1+', '(a)(b)?\\1*', '(a|ab)\\1*?', '(é)\\1*', '(a*)\\1*b', '(?i:(a)\\1*)', '\\x80', '\\xe3', '']
 
 
 def pattern(r):
@@ -100,9 +100,12 @@ def cases(count, seed):
         if r.random() < 0.3:
             copt |= some(r, COMPILE)
         for _ in range(3):
-            sopt = some(r, HOLD_IN_BOTH) if r.random() < 0.5 else 0
+            sopt = some(r, HOLD_IN_BOTH) if r.random() < 0.4 else 0
             retm = r.choice([0, 1, 2, 3, 5, 17, 100] + [2000] * 20)
-            rets = r.choice([1, 2, 10, 100] + [20000] * 20)
+            # none in most: with one, the port leaves all to the matcher that works as C's does
+            rets = r.choice([1, 2, 10, 100] + [20000] * 4 + [0] * 20)
+            if not retm and not rets:
+                retm = 2000  # with no limit at all, C can go on for ever
             stack = r.choice([0] * 14 + [1, 2, 17, 50, 159, 160, 161, 200, 320])
             mode = r.choice([0] * 5 + [1, 2, 3])
             yield enc, copt, sopt, retm, rets, stack, mode, pat, subject(r, pat)
