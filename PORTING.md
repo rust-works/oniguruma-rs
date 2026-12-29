@@ -60,7 +60,7 @@ On Linux, with gcc:
   sizes at which the stack grows. Run them after a change to `src/simd.rs`, to a loop or to what is pushed.
 - `tools/option_diff.py`: the same with every option, given to the compilation, to the search and to both.
 - `tools/nested_diff.py`: the same for all small patterns of a loop in a group in a loop; `--count` takes some of them.
-- `tools/{ways,state,count,known,many,run,rounds,behind}_diff.py`: the same, each aimed at one thing that a faster matcher can get
+- `tools/{ways,state,count,known,many,run,rounds,behind,edge}_diff.py`: the same, each aimed at one thing that a faster matcher can get
   wrong; the first lines of each say what. `tools/loops_diff.sh` runs them all. A new way through the matcher wants a generator that
   is seen to fail when the way is broken.
 - `cargo +nightly fuzz run diff`: port and C in one process, on inputs that coverage of the port guides (`fuzz/src/lib.rs` has
