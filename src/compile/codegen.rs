@@ -188,19 +188,6 @@ impl Compiler<'_, '_> {
                 }
                 Ok(len)
             }
-            NodeKind::Alt(_) => {
-                let mut len = 0i32;
-                let mut n_alts = 0i32;
-                let mut next = Some(node);
-                while let Some(n) = next {
-                    let c = self.env.tree[n].cons();
-                    // C adds an error code to the sum unchecked
-                    len = len.wrapping_add(self.compile_length_tree(c.car).unwrap_or_else(|e| e));
-                    n_alts += 1;
-                    next = c.cdr;
-                }
-                Ok(len.wrapping_add(2 * (n_alts - 1)))
-            }
             NodeKind::String(s) => Ok(if s.s.is_empty() {
                 0
             } else if s.flag & ND_STRING_CRUDE != 0 {
@@ -213,10 +200,47 @@ impl Compiler<'_, '_> {
             | NodeKind::BackRef(_)
             | NodeKind::Call(_)
             | NodeKind::Gimmick(_) => Ok(1),
-            NodeKind::Quant(_) => self.compile_length_quantifier(node),
-            NodeKind::Bag(_) => self.compile_length_bag(node),
-            NodeKind::Anchor(_) => self.compile_length_anchor(node),
+            NodeKind::Quant(QuantNode { code_len, .. })
+            | NodeKind::Bag(BagNode { code_len, .. })
+            | NodeKind::Anchor(AnchorNode { code_len, .. })
+            | NodeKind::Alt(ConsAltNode { code_len, .. }) => match *code_len {
+                Some(len) => Ok(len),
+                None => self.compile_length_below(node),
+            },
         }
+    }
+
+    /// `compile_length_tree` for a node with others below it, which notes what it finds: nothing
+    /// that it depends on changes any more once operations are made.
+    fn compile_length_below(&mut self, node: NodeId) -> Result<i32, i32> {
+        let len = match &self.env.tree[node].kind {
+            NodeKind::Quant(_) => self.compile_length_quantifier(node)?,
+            NodeKind::Bag(_) => self.compile_length_bag(node)?,
+            NodeKind::Alt(_) => self.compile_length_alt(node),
+            _ => self.compile_length_anchor(node)?,
+        };
+        if let NodeKind::Quant(QuantNode { code_len, .. })
+        | NodeKind::Bag(BagNode { code_len, .. })
+        | NodeKind::Anchor(AnchorNode { code_len, .. })
+        | NodeKind::Alt(ConsAltNode { code_len, .. }) = &mut self.env.tree[node].kind
+        {
+            *code_len = Some(len);
+        }
+        Ok(len)
+    }
+
+    fn compile_length_alt(&mut self, node: NodeId) -> i32 {
+        let mut len = 0i32;
+        let mut n_alts = 0i32;
+        let mut next = Some(node);
+        while let Some(n) = next {
+            let c = self.env.tree[n].cons();
+            // C adds an error code to the sum unchecked
+            len = len.wrapping_add(self.compile_length_tree(c.car).unwrap_or_else(|e| e));
+            n_alts += 1;
+            next = c.cdr;
+        }
+        len.wrapping_add(2 * (n_alts - 1))
     }
 
     /// Chooses the form of a quantifier whose body is `tlen` long.

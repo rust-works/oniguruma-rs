@@ -316,6 +316,7 @@ impl Parser<'_, '_> {
                 NodeKind::Alt(ConsAltNode {
                     car,
                     cdr: Some(cdr),
+                    ..
                 }) => {
                     absent = car;
                     let rest = self.env.tree[cdr].cons();
@@ -394,7 +395,7 @@ impl Parser<'_, '_> {
         let (then, els) = if then_is_empty {
             (None, Some(target))
         } else if self.env.tree[target].is_alt() {
-            let ConsAltNode { car, cdr } = self.env.tree[target].cons();
+            let ConsAltNode { car, cdr, .. } = self.env.tree[target].cons();
             let els = cdr.map(|cdr| {
                 let rest = self.env.tree[cdr].cons();
                 if rest.cdr.is_none() {

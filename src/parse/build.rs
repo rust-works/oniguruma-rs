@@ -45,6 +45,7 @@ impl Tree {
         self.add(NodeKind::List(ConsAltNode {
             car: left,
             cdr: right,
+            code_len: None,
         }))
     }
 
@@ -52,6 +53,7 @@ impl Tree {
         self.add(NodeKind::Alt(ConsAltNode {
             car: left,
             cdr: right,
+            code_len: None,
         }))
     }
 
@@ -81,6 +83,7 @@ impl Tree {
             char_max_len: INFINITE_LEN,
             ascii_mode: false,
             lead_node: None,
+            code_len: None,
         }))
     }
 
@@ -118,6 +121,7 @@ impl Tree {
             next_head_exact: None,
             include_referred: 0,
             empty_status_mem: 0,
+            code_len: None,
         }));
         if by_number {
             self[node].status |= ND_ST_BY_NUMBER;
@@ -134,6 +138,7 @@ impl Tree {
             min_char_len: 0,
             max_char_len: 0,
             opt_count: 0,
+            code_len: None,
         }))
     }
 

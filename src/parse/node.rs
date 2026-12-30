@@ -126,6 +126,9 @@ pub struct QuantNode {
     /// Includes a called node: don't eliminate even if `{0}`.
     pub include_referred: i32,
     pub empty_status_mem: MemStatusType,
+    /// What `compile_length_tree` found, so that it does not go through all that is below once
+    /// for each level above.
+    pub code_len: Option<i32>,
 }
 
 /// `BagNode`'s `type` and union.
@@ -159,6 +162,8 @@ pub struct BagNode {
     pub max_char_len: OnigLen,
     /// Referenced count in `optimize_nodes()`.
     pub opt_count: i32,
+    /// As in `QuantNode`.
+    pub code_len: Option<i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +193,8 @@ pub struct AnchorNode {
     pub char_max_len: OnigLen,
     pub ascii_mode: bool,
     pub lead_node: Option<NodeId>,
+    /// As in `QuantNode`.
+    pub code_len: Option<i32>,
 }
 
 /// `ConsAltNode`. A null `car` only exists while a list is being taken apart.
@@ -195,6 +202,8 @@ pub struct AnchorNode {
 pub struct ConsAltNode {
     pub car: NodeId,
     pub cdr: Option<NodeId>,
+    /// For the first of an alternation, as in `QuantNode`.
+    pub code_len: Option<i32>,
 }
 
 #[derive(Debug, Clone)]
