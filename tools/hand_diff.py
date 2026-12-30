@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""As search_diff.py, for searches that change the matcher on the way: the light one gives an attempt up after 50 returns, the
-general one goes on, and after some hundred backtracks the light one again, with what has failed remembered."""
+"""As search_diff.py, for searches that change the matcher on the way: the light one gives an attempt up after 50 returns, and
+goes on with what has failed remembered, or leaves it to the general one."""
 import random
 
 import search_diff as sd

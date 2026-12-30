@@ -86,12 +86,6 @@ impl OnePass {
     pub(crate) fn is_nested(self) -> bool {
         self.0 & Found::NESTED != 0
     }
-
-    /// Whether it is one for `Mode::KNOWN`, instead of `Mode::ALL`.
-    #[inline(always)]
-    pub(crate) fn is_known(self) -> bool {
-        self.0 & Found::KNOWN != 0
-    }
 }
 
 /// What `exec::one_pass` has to know of what it has passed.
@@ -184,8 +178,6 @@ impl Found {
     const TO_END: u32 = 1 << 29;
     /// `OnePass::is_nested`.
     const NESTED: u32 = 1 << 30;
-    /// `OnePass::is_known`.
-    const KNOWN: u32 = 1 << 31;
 }
 
 impl Clone for Found {
@@ -367,14 +359,12 @@ impl Program {
                         && matches!(self.optimize, OptimizeType::StrFast | OptimizeType::Map);
                     let is_one_char =
                         is_simple && matches!(&self.ops[..], [op, Op::End] if takes_one(op));
-                    let is_known = one.mode() == Mode::ALL && self.known_from().is_some();
                     one.0
                         | if is_simple { Found::SIMPLE } else { 0 }
                         | if is_one_char { Found::ONE_CHAR } else { 0 }
                         | if is_near { Found::NEAR } else { 0 }
                         | if is_to_end { Found::TO_END } else { 0 }
                         | if self.is_nested() { Found::NESTED } else { 0 }
-                        | if is_known { Found::KNOWN } else { 0 }
                         | lack
                 }
             };

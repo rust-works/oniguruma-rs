@@ -1057,8 +1057,7 @@ fn light_first(
     let bounds = Bounds::new(way, first_cap, mp.retry_limit_in_match, area.from);
     let n = reg.num_mem as usize + 1;
     make_room(&mut mp.mem, n);
-    let limit = mp.match_stack_limit;
-    let mut light = Light::new(reg, str, &mut mp.mem[..n], &mut mp.light, bounds, limit);
+    let mut light = Light::new(reg, str, &mut mp.mem[..n], &mut mp.light, bounds);
     let run = light.attempt(way);
     let mut any = at.is_some();
     let first = at.map(|s| run(&mut light, s, None));
@@ -1067,7 +1066,7 @@ fn light_first(
         _ if then == Then::Forget => return Err(0),
         (Some(mut r), Some(s)) if then == Then::Stop => {
             if r == one_pass::OFTEN {
-                (r, _) = light.remember(s, false);
+                (r, _) = light.remember(s);
             }
             // an error can be told
             let is_known = r >= 0 || r == ONIG_MISMATCH as isize;
@@ -1126,79 +1125,6 @@ fn put_match(region: &mut Region, mem: &[[usize; 2]], keep: usize, s: usize, r: 
     }
 }
 
-/// Whether `general_search` goes on for a while before what has failed is remembered, which mostly
-/// is quicker, where the light matcher goes back often. Not where an attempt that is broken off
-/// leaves something else than C: the limit of the stack can make it smaller, and the region.
-#[inline(always)]
-pub(super) fn remembers_later(reg: &Regex, match_stack_limit: u32) -> bool {
-    match_stack_limit == 0
-        && reg.options & (ONIG_OPTION_FIND_LONGEST | ONIG_OPTION_FIND_NOT_EMPTY) == 0
-}
-
-/// How many backtracks the attempts of `general_search` may make before what fails is remembered:
-/// no more than a short search is worth,
-const FEW_BACKTRACKS: u64 = 64;
-/// and how many more for each byte that they have got on by.
-const BACKTRACKS_BY_PLACE: u64 = 16;
-
-/// The rest of a search from the attempt at `at` on, by the light matcher and with what has failed
-/// remembered. Or before which place all attempts are known to fail.
-#[cold]
-#[inline(never)]
-fn search_and_remember(
-    reg: &Regex,
-    str: &[u8],
-    area: &Area,
-    region: Option<&mut Region>,
-    mp: &mut MatchParam,
-    way: OnePass,
-    at: usize,
-) -> Result<Result<Option<usize>, i32>, usize> {
-    let ptr_num = ptr_num(reg);
-    let first_cap = mp.stack.first_cap(ptr_num);
-    let bounds = Bounds::new(way, first_cap, mp.retry_limit_in_match, area.from);
-    let n = reg.num_mem as usize + 1;
-    let limit = mp.match_stack_limit;
-    let mut light = Light::new(reg, str, &mut mp.mem[..n], &mut mp.light, bounds, limit);
-    // which makes room
-    light.attempt(way);
-    let (mut r, run) = light.remember(at, true);
-    let mut s = at;
-    if r == ONIG_MISMATCH as isize {
-        let starts = if has_room_for_first(mp.retry_limit_in_match, first_cap) {
-            reg.first_of_attempts()
-        } else {
-            None
-        };
-        let next = |s, limit| match &starts {
-            Some(first) => next_start(first, reg.enc, str, s, limit),
-            None => s,
-        };
-        (r, s) = search_loop(reg, str, area, next, |_, s, _| {
-            if s <= at {
-                return (ONIG_MISMATCH as isize, s);
-            }
-            (run(&mut light, s, None), s)
-        });
-    }
-    if r == one_pass::LEFT {
-        return Err(s);
-    }
-    mp.stack.search_without_growing(ptr_num);
-    if r < 0 {
-        return Ok(if r == ONIG_MISMATCH as isize {
-            Ok(None)
-        } else {
-            Err(r as i32)
-        });
-    }
-    if let Some(region) = region {
-        let keep = light.keep;
-        put_match(region, &mp.mem[..n], keep, s, r);
-    }
-    Ok(Ok(Some(s)))
-}
-
 /// `match_at` initializes these; they only have to be long enough.
 #[inline(always)]
 fn make_room(mem: &mut Vec<[usize; 2]>, n: usize) {
@@ -1240,60 +1166,6 @@ fn general_search(
     // where the attempts start that are not known to fail
     left_at: usize,
 ) -> Result<Option<usize>, i32> {
-    if is_plain && area.start < area.range && remembers_later(reg, mp.match_stack_limit) {
-        let way = reg.one_pass(str.len()).filter(|way| way.is_known());
-        if let Some(way) = way {
-            return search_by_turns(reg, str, area, region, mp, way, left_at);
-        }
-    }
-    let found = attempts::<false>(reg, str, area, region, option, mp, is_plain, left_at);
-    found.unwrap_or(Ok(None))
-}
-
-/// `general_search` for a program for `Mode::KNOWN`, which does the rest if there is too much of it.
-#[inline(never)]
-fn search_by_turns(
-    reg: &Regex,
-    str: &[u8],
-    area: &Area,
-    mut region: Option<&mut Region>,
-    mp: &mut MatchParam,
-    way: OnePass,
-    left_at: usize,
-) -> Result<Option<usize>, i32> {
-    const NO: OnigOptionType = ONIG_OPTION_NONE;
-
-    let region_too = region.as_deref_mut();
-    let found = attempts::<true>(reg, str, area, region_too, NO, mp, true, left_at);
-    let Err(TooMany(at)) = found else {
-        return found.unwrap_or(Ok(None));
-    };
-    let region_too = region.as_deref_mut();
-    match search_and_remember(reg, str, area, region_too, mp, way, at) {
-        Ok(found) => found,
-        Err(at) => attempts::<false>(reg, str, area, region, NO, mp, true, at).unwrap_or(Ok(None)),
-    }
-}
-
-/// The attempts of `general_search` have made more backtracks than it lets them, in the one here.
-struct TooMany(usize);
-
-/// All of `general_search`, or if it `IS_LIMITED` what does not need too many backtracks.
-#[allow(clippy::too_many_arguments)]
-// a frame for each of its callers is too much without optimization
-#[cfg_attr(not(debug_assertions), inline(always))]
-fn attempts<const IS_LIMITED: bool>(
-    reg: &Regex,
-    str: &[u8],
-    area: &Area,
-    region: Option<&mut Region>,
-    option: OnigOptionType,
-    mp: &mut MatchParam,
-    is_plain: bool,
-    left_at: usize,
-) -> Result<Result<Option<usize>, i32>, TooMany> {
-    const OVER: isize = ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER as isize;
-
     let first_cap = mp.stack.first_cap(ptr_num(reg));
     // Without a limit an attempt leaves no less room on C's stack than it was given. With one it
     // can: the first time that the stack grows is not checked, and the next time makes it as small
@@ -1351,17 +1223,8 @@ fn attempts<const IS_LIMITED: bool>(
             if has_skipped.take() {
                 msa.stack.match_without_growing();
             }
-            if IS_LIMITED {
-                // that there is none is known: it is not C's, and tells the two limits apart
-                let got_on = s.saturating_sub(left_at.max(area.start)) as u64;
-                msa.retry_limit_in_search = FEW_BACKTRACKS + BACKTRACKS_BY_PLACE * got_on;
-            }
             (match_at(&mut msa, upper, s), s)
         });
-        if IS_LIMITED && r == OVER {
-            msa.stack.search_end(ptr_num(reg));
-            return Err(TooMany(s));
-        }
         if has_skipped.get() {
             msa.stack.match_without_growing();
         }
@@ -1369,7 +1232,7 @@ fn attempts<const IS_LIMITED: bool>(
     };
 
     msa.stack.search_end(ptr_num(reg));
-    Ok(match found {
+    match found {
         Ok(Some(s)) => Ok(Some(s)),
         other => {
             // Without FIND_NOT_EMPTY a failed search leaves the region as `match_at` did.
@@ -1380,7 +1243,7 @@ fn attempts<const IS_LIMITED: bool>(
             }
             other
         }
-    })
+    }
 }
 
 /// The end of a search: `r` is what the last `match_at` returned and `s` where it was tried.
@@ -1803,7 +1666,7 @@ fn light_search(
                 None => run(light, s, None),
             };
             if r == one_pass::OFTEN {
-                (r, run) = light.remember(s, false);
+                (r, run) = light.remember(s);
             }
             (r, s)
         });
@@ -1853,7 +1716,7 @@ fn light_search(
         };
         if r == one_pass::OFTEN {
             n = MANY;
-            (r, run) = light.remember(more.at.get(), false);
+            (r, run) = light.remember(more.at.get());
         }
         (r, more.at.get())
     })

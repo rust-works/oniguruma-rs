@@ -44,9 +44,8 @@ What is done in another way than in C, and where it is argued that nobody can te
   keeps no `StackType` entries but counts how high C's stack gets and how many backtracks it makes. It gives an attempt up, and
   `match_at` makes it again, if a count could come near a limit or it meets something that it does not know. Its modes, `Mode`, are
   `NONE` (no failure can lead to a match, so there is nothing to go back to), `SOME`, `ALL` (goes back as C does, over fewer entries) and
-  `KNOWN` (what has failed at a place is remembered with what it cost, so that `(a+)+b` is linear; it still ends with the error of the
-  retry limit where C does). A search that goes back much in `ALL` is left to `match_at`, which is quicker at that, and only if that
-  makes too many backtracks for the progress it makes does `KNOWN` take over (`search_by_turns`). An attempt that fails goes on with the next place
+  `KNOWN` (`ALL` after 50 returns in an attempt: what has failed at a place is remembered with what it cost, so that `(a+)+b`
+  is linear; it still ends with the error of the retry limit where C does). An attempt that fails goes on with the next place
   itself (`More`) if one is likely to be near.
 - **What the searches before were like** (`Guess` in `src/exec/mod.rs`): whether to try first where a search starts, and whether the light
   matcher is of use, is taken from what became of it in the last searches with the same `Scratch`. Only the time depends on it.
