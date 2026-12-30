@@ -382,13 +382,16 @@ impl IndexMut<NodeId> for Tree {
 
 impl Tree {
     /// `node_new`, with the type already set.
-    pub fn add(&mut self, kind: NodeKind) -> NodeId {
+    ///
+    /// `kind` makes it where it stays: copied from somewhere else, it would still be being written.
+    #[inline(always)]
+    pub fn add(&mut self, kind: impl FnOnce() -> NodeKind) -> NodeId {
         let id = NodeId::new(self.nodes.len());
-        self.nodes.push(Node {
+        self.nodes.extend(core::iter::once_with(|| Node {
             status: 0,
             parent: None,
-            kind,
-        });
+            kind: kind(),
+        }));
         id
     }
 

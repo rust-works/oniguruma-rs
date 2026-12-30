@@ -474,7 +474,7 @@ impl Parser<'_, '_> {
                     if tok.prop.not {
                         cc.set_not();
                     }
-                    np = self.env.tree.add(NodeKind::CClass(cc));
+                    np = self.env.tree.add(|| NodeKind::CClass(cc));
                 }
                 _ => return Err(ONIGERR_PARSER_BUG),
             },
@@ -503,14 +503,16 @@ impl Parser<'_, '_> {
 
             TokenSyms::Call => {
                 let gnum = tok.call.gnum;
-                np = self.env.tree.add(NodeKind::Call(CallNode {
-                    body: None,
-                    by_number: tok.call.by_number,
-                    called_gnum: gnum,
-                    name: tok.call.name,
-                    name_end: tok.call.name_end,
-                    entry_count: 1,
-                }));
+                np = self.env.tree.add(|| {
+                    NodeKind::Call(CallNode {
+                        body: None,
+                        by_number: tok.call.by_number,
+                        called_gnum: gnum,
+                        name: tok.call.name,
+                        name_end: tok.call.name_end,
+                        entry_count: 1,
+                    })
+                });
                 self.env.num_call += 1;
                 if tok.call.by_number && gnum == 0 {
                     self.env.flags |= PE_FLAG_HAS_CALL_ZERO;

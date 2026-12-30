@@ -140,7 +140,7 @@ impl Parser<'_, '_> {
         if tok.prop.not {
             cc.set_not();
         }
-        Ok(self.env.tree.add(NodeKind::CClass(cc)))
+        Ok(self.env.tree.add(|| NodeKind::CClass(cc)))
     }
 
     fn cc_cprop_next(&mut self, cc: &mut CClassNode, v: &mut CcValues) -> Result<(), i32> {
@@ -460,7 +460,7 @@ impl Parser<'_, '_> {
         }
         *src = p;
         self.env.parse_depth -= 1;
-        Ok(self.env.tree.add(NodeKind::CClass(cc)))
+        Ok(self.env.tree.add(|| NodeKind::CClass(cc)))
     }
 
     /// The `any_char_in` label.

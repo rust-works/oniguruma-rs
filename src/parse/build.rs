@@ -9,7 +9,7 @@ use crate::types::*;
 
 impl Tree {
     pub(super) fn node_new_cclass(&mut self) -> NodeId {
-        self.add(NodeKind::CClass(CClassNode::default()))
+        self.add(|| NodeKind::CClass(CClassNode::default()))
     }
 
     pub(super) fn node_new_ctype(
@@ -18,11 +18,13 @@ impl Tree {
         not: bool,
         options: OnigOptionType,
     ) -> NodeId {
-        self.add(NodeKind::Ctype(CtypeNode {
-            ctype,
-            not,
-            ascii_mode: opton_is_ascii_mode_ctype(ctype, options),
-        }))
+        self.add(|| {
+            NodeKind::Ctype(CtypeNode {
+                ctype,
+                not,
+                ascii_mode: opton_is_ascii_mode_ctype(ctype, options),
+            })
+        })
     }
 
     pub(super) fn node_new_anychar(&mut self, options: OnigOptionType) -> NodeId {
@@ -42,19 +44,23 @@ impl Tree {
     }
 
     pub fn onig_node_new_list(&mut self, left: NodeId, right: Option<NodeId>) -> NodeId {
-        self.add(NodeKind::List(ConsAltNode {
-            car: left,
-            cdr: right,
-            code_len: None,
-        }))
+        self.add(|| {
+            NodeKind::List(ConsAltNode {
+                car: left,
+                cdr: right,
+                code_len: None,
+            })
+        })
     }
 
     pub fn onig_node_new_alt(&mut self, left: NodeId, right: Option<NodeId>) -> NodeId {
-        self.add(NodeKind::Alt(ConsAltNode {
-            car: left,
-            cdr: right,
-            code_len: None,
-        }))
+        self.add(|| {
+            NodeKind::Alt(ConsAltNode {
+                car: left,
+                cdr: right,
+                code_len: None,
+            })
+        })
     }
 
     /// `make_list`; `ns` is not empty.
@@ -76,15 +82,17 @@ impl Tree {
     }
 
     pub(super) fn node_new_anchor(&mut self, anchor_type: u32) -> NodeId {
-        self.add(NodeKind::Anchor(AnchorNode {
-            body: None,
-            anchor_type,
-            char_min_len: 0,
-            char_max_len: INFINITE_LEN,
-            ascii_mode: false,
-            lead_node: None,
-            code_len: None,
-        }))
+        self.add(|| {
+            NodeKind::Anchor(AnchorNode {
+                body: None,
+                anchor_type,
+                char_min_len: 0,
+                char_max_len: INFINITE_LEN,
+                ascii_mode: false,
+                lead_node: None,
+                code_len: None,
+            })
+        })
     }
 
     pub(super) fn node_new_anchor_with_options(
@@ -111,18 +119,20 @@ impl Tree {
         upper: i32,
         by_number: bool,
     ) -> NodeId {
-        let node = self.add(NodeKind::Quant(QuantNode {
-            body: None,
-            lower,
-            upper,
-            greedy: true,
-            emptiness: BodyEmptyType::IsNotEmpty,
-            head_exact: None,
-            next_head_exact: None,
-            include_referred: 0,
-            empty_status_mem: 0,
-            code_len: None,
-        }));
+        let node = self.add(|| {
+            NodeKind::Quant(QuantNode {
+                body: None,
+                lower,
+                upper,
+                greedy: true,
+                emptiness: BodyEmptyType::IsNotEmpty,
+                head_exact: None,
+                next_head_exact: None,
+                include_referred: 0,
+                empty_status_mem: 0,
+                code_len: None,
+            })
+        });
         if by_number {
             self[node].status |= ND_ST_BY_NUMBER;
         }
@@ -130,16 +140,18 @@ impl Tree {
     }
 
     pub fn onig_node_new_bag(&mut self, bag: BagType) -> NodeId {
-        self.add(NodeKind::Bag(BagNode {
-            body: None,
-            bag,
-            min_len: 0,
-            max_len: 0,
-            min_char_len: 0,
-            max_char_len: 0,
-            opt_count: 0,
-            code_len: None,
-        }))
+        self.add(|| {
+            NodeKind::Bag(BagNode {
+                body: None,
+                bag,
+                min_len: 0,
+                max_len: 0,
+                min_char_len: 0,
+                max_char_len: 0,
+                opt_count: 0,
+                code_len: None,
+            })
+        })
     }
 
     pub(super) fn node_new_stop_backtrack(&mut self, body: Option<NodeId>) -> NodeId {
@@ -194,12 +206,14 @@ impl Tree {
     }
 
     pub(super) fn node_new_fail(&mut self) -> NodeId {
-        self.add(NodeKind::Gimmick(GimmickNode {
-            gimmick: GimmickType::Fail,
-            detail_type: 0,
-            num: 0,
-            id: 0,
-        }))
+        self.add(|| {
+            NodeKind::Gimmick(GimmickNode {
+                gimmick: GimmickType::Fail,
+                detail_type: 0,
+                num: 0,
+                id: 0,
+            })
+        })
     }
 
     /// Keeps the node's status, as C does.
@@ -212,10 +226,12 @@ impl Tree {
     }
 
     pub fn onig_node_new_str(&mut self, s: &[u8]) -> NodeId {
-        let node = self.add(NodeKind::String(StrNode {
-            s: Bytes::default(),
-            flag: 0,
-        }));
+        let node = self.add(|| {
+            NodeKind::String(StrNode {
+                s: Bytes::default(),
+                flag: 0,
+            })
+        });
         // In its place: where it is copied from, it would still be being written.
         self[node].str_mut().s.extend_from_slice(s);
         node
@@ -280,7 +296,7 @@ impl Tree {
         let tail = s[p..].into();
         let flag = self[node].str_().flag;
         let status = self[node].status;
-        let rn = self.add(NodeKind::String(StrNode { s: tail, flag }));
+        let rn = self.add(|| NodeKind::String(StrNode { s: tail, flag }));
         self[rn].status = status;
         self[node].str_mut().s.truncate(p);
         Some(rn)
@@ -313,21 +329,25 @@ impl Tree {
 impl ParseEnv<'_> {
     pub(super) fn node_new_save_gimmick(&mut self, save_type: i32) -> NodeId {
         let id = self.id_entry();
-        self.tree.add(NodeKind::Gimmick(GimmickNode {
-            gimmick: GimmickType::Save,
-            detail_type: save_type,
-            num: 0,
-            id,
-        }))
+        self.tree.add(|| {
+            NodeKind::Gimmick(GimmickNode {
+                gimmick: GimmickType::Save,
+                detail_type: save_type,
+                num: 0,
+                id,
+            })
+        })
     }
 
     pub(super) fn node_new_update_var_gimmick(&mut self, update_var_type: i32, id: i32) -> NodeId {
-        self.tree.add(NodeKind::Gimmick(GimmickNode {
-            gimmick: GimmickType::UpdateVar,
-            detail_type: update_var_type,
-            num: 0,
-            id,
-        }))
+        self.tree.add(|| {
+            NodeKind::Gimmick(GimmickNode {
+                gimmick: GimmickType::UpdateVar,
+                detail_type: update_var_type,
+                num: 0,
+                id,
+            })
+        })
     }
 
     pub(super) fn node_new_keep(&mut self) -> NodeId {
@@ -337,12 +357,14 @@ impl ParseEnv<'_> {
     }
 
     pub(super) fn node_new_callout(&mut self, callout_of: u32, num: i32, id: i32) -> NodeId {
-        self.tree.add(NodeKind::Gimmick(GimmickNode {
-            gimmick: GimmickType::Callout,
-            detail_type: callout_of as i32,
-            num,
-            id,
-        }))
+        self.tree.add(|| {
+            NodeKind::Gimmick(GimmickNode {
+                gimmick: GimmickType::Callout,
+                detail_type: callout_of as i32,
+                num,
+                id,
+            })
+        })
     }
 
     pub(super) fn node_new_backref(
@@ -373,10 +395,12 @@ impl ParseEnv<'_> {
                 break;
             }
         }
-        let node = self.tree.add(NodeKind::BackRef(BackRefNode {
-            backs: backrefs.into(),
-            nest_level: if exist_level { nest_level } else { 0 },
-        }));
+        let node = self.tree.add(|| {
+            NodeKind::BackRef(BackRefNode {
+                backs: backrefs.into(),
+                nest_level: if exist_level { nest_level } else { 0 },
+            })
+        });
         self.tree[node].status = status;
         self.backref_num += 1;
         node

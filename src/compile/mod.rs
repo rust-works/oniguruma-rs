@@ -435,13 +435,13 @@ impl Compiler<'_, '_> {
         self.re.ops.reserve(16);
         self.compile_tree(root)?;
         if self.env.keep_num > 0 {
-            self.add_op(Op::UpdateVar {
+            self.add_op(|| Op::UpdateVar {
                 kind: UPDATE_VAR_KEEP_FROM_STACK_LAST,
                 id: 0,
                 clear: false,
             });
         }
-        self.add_op(Op::End);
+        self.add_op(|| Op::End);
 
         if self.env.num_call > 0 {
             self.fix_unset_addr_list()?;
