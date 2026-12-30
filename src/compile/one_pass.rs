@@ -242,9 +242,33 @@ struct Starts {
 }
 
 impl Starts {
+    #[inline(always)]
     fn add(&mut self, x: &Start<'_>) {
-        for (all, w) in self.set.iter_mut().zip(x.set) {
+        self.add_set(&x.set);
+        self.at_end |= x.at_end;
+        self.has_group |= x.has_group;
+    }
+
+    #[inline(always)]
+    fn add_set(&mut self, set: &BitSet) {
+        for (all, w) in self.set.iter_mut().zip(set) {
             *all |= w;
+        }
+    }
+
+    /// `add`, but of a class only the bytes that its characters start with, and not all that are
+    /// not ASCII.
+    fn add_by_lead_byte(&mut self, x: &Start<'_>) {
+        let mb = match x.op {
+            Some(Op::CClassMb { mb }) => mb,
+            Some(Op::CClassMix { bs, mb, .. }) => {
+                self.add_set(bs);
+                mb
+            }
+            _ => return self.add(x),
+        };
+        for (all, lead) in self.set[4..].iter_mut().zip(mb.lead_bytes()) {
+            *all |= lead;
         }
         self.at_end |= x.at_end;
         self.has_group |= x.has_group;
@@ -515,9 +539,9 @@ impl Program {
         let [mut first, mut second] = [Starts::default(); 2];
         let mut look = Look::new();
         first.is_known = self.starts(0, &mut Look::new(), &mut |x| {
-            first.add(&by_lead_byte(&x));
+            first.add_by_lead_byte(&x);
             if !(second.is_any() && second.at_end)
-                && !self.after_one(&x, &mut look, &mut |y| second.add(&by_lead_byte(&y)))
+                && !self.after_one(&x, &mut look, &mut |y| second.add_by_lead_byte(&y))
             {
                 (second.set, second.at_end) = (ANY, true);
             }
@@ -654,17 +678,21 @@ impl Program {
         let mut has_table = false;
         let mut has_loop_by_character = false;
         let mut look = Look::new();
-        for i in (0..self.ops.len()).rev() {
+        for (i, op) in self.ops.iter().enumerate().rev() {
+            // it leaves no choice, and there is nothing to note for it
+            if is_test(op) && !matches!(op, Op::BackrefCheck { .. }) {
+                continue;
+            }
             look.start_again();
             if !self.is_decided(i, &mut look) {
                 return None;
             }
-            has_table |= matches!(self.ops[i], Op::PushTable { .. });
+            has_table |= matches!(op, Op::PushTable { .. });
             has_loop_by_character |= look.is_loop_by_character;
             room = room.max(look.room);
             has_ways |= look.has_ways
                 || matches!(
-                    self.ops[i],
+                    op,
                     Op::Push { .. }
                         | Op::PushLazy { .. }
                         | Op::Repeat { .. }
@@ -780,16 +808,16 @@ impl Program {
 
     /// `OnePass::is_nested`.
     fn is_nested(&self) -> bool {
-        self.ops.iter().any(|op| matches!(op, Op::Call { .. }))
-            || self.ops.windows(2).any(|w| {
+        self.ops.iter().enumerate().any(|(i, op)| match op {
+            Op::Call { .. } => true,
+            Op::PushIfPeekNext { .. } => {
                 matches!(
-                    w,
-                    [
-                        Op::PushIfPeekNext { .. },
-                        Op::PushSet { other: Some(_), .. }
-                    ]
+                    self.ops.get(i + 1),
+                    Some(Op::PushSet { other: Some(_), .. })
                 )
-            })
+            }
+            _ => false,
+        })
     }
 
     /// How long a match can be, for a program of a few strings that are alternatives. C pushes no
@@ -1465,24 +1493,6 @@ fn is_keep(op: &Op) -> bool {
             ..
         }
     )
-}
-
-/// `x`, but for a class with only the bytes that its characters start with, and not all that are
-/// not ASCII.
-fn by_lead_byte<'a>(x: &Start<'a>) -> Start<'a> {
-    let mut set = x.set;
-    let of_op = match x.op {
-        Some(Op::CClassMb { mb }) => Some((BitSet::default(), mb)),
-        Some(Op::CClassMix { bs, mb, .. }) => Some((*bs, mb)),
-        _ => None,
-    };
-    if let Some((bs, mb)) = of_op {
-        set = bs;
-        for (w, lead) in set[4..].iter_mut().zip(mb.lead_bytes()) {
-            *w |= lead;
-        }
-    }
-    Start { set, ..*x }
 }
 
 fn have_byte_in_common(a: &Start<'_>, b: &Start<'_>) -> bool {
