@@ -71,6 +71,12 @@ impl Bounds {
 const MOST_RETURNS: u32 = 50;
 /// An attempt that goes back no more often than this on the average is faster than one of `match_at`.
 const FEW_RETURNS: u32 = 4;
+/// The same for the bytes that lazy loops have gone through at once, from the start of each attempt:
+/// if they go on to the end of a long text, that is the square of its length.
+const MOST_PASSED: usize = 1 << 16;
+const FEW_PASSED: usize = 1 << 10;
+/// As many bytes as take the time of a character that is looked at by itself.
+const CHARACTER_PASSED: usize = 64;
 
 /// How many choices can be open at one place of the text.
 const MOST_WAYS: usize = 4;
@@ -359,6 +365,10 @@ const MOST_COUNTED: u64 = 1 << 60;
 /// How many times fewer the backtracks counted have to be than what C may make.
 const COUNT_MARGIN: u64 = 2;
 const MOST_FAILED: usize = 1 << 13;
+/// A lazy loop that goes on without going round comes to an operation with what has failed once in so
+/// many bytes, at the same places from wherever it starts. Else each attempt would go through the text
+/// that the one before it has gone through. A power of two.
+const LAZY_MARKS: usize = 16;
 /// `MIN_BACK` with the `FAILED` entries.
 const MOST_BACK_KNOWN: usize = 1024;
 
@@ -416,6 +426,8 @@ pub(super) struct Light<'a> {
     pub(super) keep: usize,
     /// `OnePass::most`, if it is known and no attempt comes near to a limit, or -1.
     most: isize,
+    /// What lazy loops have gone through at once in `Mode::ALL`, less `FEW_PASSED` for each attempt.
+    passed: usize,
 }
 
 /// The places after that of an attempt, for one that fails to go on with. Where many fail soon, that
@@ -458,6 +470,7 @@ impl<'a> Light<'a> {
             bounds,
             best: (ONIG_MISMATCH as isize, 0),
             most: -1,
+            passed: 0,
             keep: INVALID,
         }
     }
@@ -600,6 +613,17 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
     'places: loop {
         // of all attempts, less so many for each: where all of them go back it adds up as well
         returns = returns.saturating_sub(FEW_RETURNS);
+        if MODE == Mode::ALL && light.passed != 0 {
+            // the same for the ways through long loops, which are no returns
+            if light.passed > MOST_PASSED {
+                light.passed = 0;
+                // else `match_at` would go the same ways
+                if reg.known_from().is_some() {
+                    return OFTEN;
+                }
+            }
+            light.passed = light.passed.saturating_sub(FEW_PASSED);
+        }
         fill(&mut mem[1..], [INVALID; 2]);
 
         let mut s = start;
@@ -1328,10 +1352,16 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     // for certain at least one, as `first` may say more than there are
                     let least_fails = if lazy.is_exact { fails } else { 1 };
                     let by_character = i.wrapping_add_signed(*addr as isize);
+                    // where to look whether it has failed, and to remember that it has
+                    let mark = match MODE {
+                        Mode::KNOWN => (s | (LAZY_MARKS - 1)) + 1,
+                        _ => usize::MAX,
+                    };
                     if lazy.after.steps() == 0 {
-                        let mut e = skip_to(&lazy.stop, str, s);
+                        let near = &str[..end.min(mark)];
+                        let mut e = skip_to(&lazy.stop, near, s);
                         if first.then != 0 {
-                            e = skip_to_two(reg, lazy, str, e);
+                            e = skip_to_two(reg, lazy, near, e);
                         }
                         if e != s {
                             // what these leave of the groups is as what comes next leaves it
@@ -1341,7 +1371,18 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 // longer be of use
                                 least += (e - s) as u64 * least_fails;
                             }
+                            if MODE == Mode::ALL {
+                                light.passed += e - s;
+                                if others >= bounds.choices {
+                                    // it would be left in the end, and may come here for each place
+                                    return OFTEN;
+                                }
+                            }
                             s = e;
+                            if MODE == Mode::KNOWN && s == mark {
+                                before = usize::MAX;
+                                continue;
+                            }
                         }
                     }
                     let (goes_on, takes) = match str.get(s) {
@@ -1379,11 +1420,26 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     }
                     if byte(str, s) < 0x80 {
                         s += 1;
+                        if MODE == Mode::KNOWN && s == mark && lazy.after.steps() == 0 {
+                            before = usize::MAX;
+                        }
                     } else if let (0, Some(body)) = (lazy.after.steps(), ops.get(by_character)) {
-                        let (e, passed, can) = lazy_run(reg, body, first, str, s, end);
+                        let (e, passed, can) = if MODE == Mode::KNOWN {
+                            lazy_run::<true>(reg, body, first, str, s, end, mark)
+                        } else {
+                            lazy_run::<false>(reg, body, first, str, s, end, mark)
+                        };
                         others += passed as u64 * fails;
                         if MODE == Mode::KNOWN {
                             least += passed as u64 * least_fails;
+                            if e >= mark {
+                                before = usize::MAX;
+                            }
+                        } else if MODE == Mode::ALL {
+                            light.passed += passed * CHARACTER_PASSED;
+                            if others >= bounds.choices {
+                                return OFTEN;
+                            }
                         }
                         s = e;
                         if can {

@@ -1467,7 +1467,8 @@ fn run<const UTF8: bool>(
                     let body = ops.get((to.addr() - ops.as_ptr().addr()) / size_of::<Op>());
                     let (is_loop, by_character) = (lazy.after.steps() == 0, to);
                     if let (true, Some(body)) = (is_loop, body) {
-                        let (e, passed, can) = lazy_run(reg, body, first, str, s, right_range);
+                        let (e, passed, can) =
+                            lazy_run::<false>(reg, body, first, str, s, right_range, 0);
                         s = e;
                         n += passed as u64;
                         if !can {
@@ -2893,15 +2894,17 @@ fn can_then(then: &BitSet, str: &[u8], p: usize, right_range: usize) -> bool {
 
 /// Goes on in a lazy loop from `s`, where what follows it, `follow`, has failed: to the next place
 /// where that can succeed, or the last one that `body`, which takes one character, comes to. How
-/// often it has failed on the way, that last place included, and whether it can succeed there.
+/// often it has failed on the way, that last place included, and whether it can succeed there. If it
+/// `HAS_MARK`, it goes no further than to the first place from `mark` on, as if it could there.
 #[inline(never)]
-pub(super) fn lazy_run(
+pub(super) fn lazy_run<const HAS_MARK: bool>(
     reg: &Regex,
     body: &Op,
     follow: &Follow,
     str: &[u8],
     mut s: usize,
     right_range: usize,
+    mark: usize,
 ) -> (usize, usize, bool) {
     let ascii = ascii_of(body);
     let then = second(reg, follow);
@@ -2921,8 +2924,9 @@ pub(super) fn lazy_run(
             break;
         };
         s = next;
-        if can_follow(follow, str, s, right_range)
-            && then.is_none_or(|_| can_go_on(reg, follow, str, s, right_range))
+        if HAS_MARK && s >= mark
+            || can_follow(follow, str, s, right_range)
+                && then.is_none_or(|_| can_go_on(reg, follow, str, s, right_range))
         {
             return (s, n, true);
         }
