@@ -391,7 +391,7 @@ impl Compiler<'_, '_> {
 
         self.env.num_mem = self.env.num_named;
         self.reg.num_mem = self.env.num_named;
-        self.reg.names.onig_renumber_name_table(&map);
+        self.reg.extra.make().names.onig_renumber_name_table(&map);
         Ok(root)
     }
 
@@ -952,7 +952,7 @@ impl Compiler<'_, '_> {
             }
         } else {
             let key = self.env.pattern.get(name..name_end).unwrap_or_default();
-            let refs = self.reg.names.onig_name_to_group_numbers(key);
+            let refs = self.reg.extra.names.onig_name_to_group_numbers(key);
             match refs.map(|r| (r.len(), r.first().copied())) {
                 Ok((1, Some(n))) => gnum = n,
                 Ok((0, _)) | Err(_) => {

@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 
 use super::node::NodeId;
-use super::Parser;
+use super::{Extras, Parser};
 use crate::types::*;
 
 pub const CALLOUT_TAG_LIST_FLAG_TAG_EXIST: u32 = 1;
@@ -156,22 +156,27 @@ impl Parser<'_, '_> {
     }
 
     fn reg_callout_list_entry(&mut self) -> i32 {
-        self.reg.callouts.push(CalloutListEntry {
+        let callouts = &mut self.reg.extra.make().callouts;
+        callouts.push(CalloutListEntry {
             in_: ONIG_CALLOUT_OF_CONTENTS,
             ..CalloutListEntry::default()
         });
-        self.reg.callouts.len() as i32
+        callouts.len() as i32
     }
 
     fn callout_tag_entry(&mut self, start: usize, end: usize, num: i32) -> Result<(), i32> {
         let name = &self.s[start..end];
-        let found = self.reg.callout_tags.iter().any(|(t, _)| t == name);
+        let found = self.reg.extra.callout_tags.iter().any(|(t, _)| t == name);
         if found {
             self.set_error_string(start, end);
         } else {
-            self.reg.callout_tags.push((name.to_vec(), num));
+            self.reg
+                .extra
+                .make()
+                .callout_tags
+                .push((name.to_vec(), num));
         }
-        self.reg.callouts[num as usize - 1].tag = Some((start, end));
+        self.reg.extra.make().callouts[num as usize - 1].tag = Some((start, end));
         if found {
             return Err(ONIGERR_MULTIPLEX_DEFINED_NAME);
         }
@@ -180,12 +185,16 @@ impl Parser<'_, '_> {
 
     /// `setup_ext_callout_list_values`.
     pub(super) fn setup_ext_callout_list_values(&mut self) -> Result<(), i32> {
-        for &(_, num) in &self.reg.callout_tags {
-            self.reg.callouts[num as usize - 1].flag |= CALLOUT_TAG_LIST_FLAG_TAG_EXIST;
+        let Extras {
+            callouts,
+            callout_tags: tags,
+            ..
+        } = self.reg.extra.make();
+        for &(_, num) in &*tags {
+            callouts[num as usize - 1].flag |= CALLOUT_TAG_LIST_FLAG_TAG_EXIST;
         }
 
-        let tags = &self.reg.callout_tags;
-        for e in &mut self.reg.callouts {
+        for e in callouts {
             if e.of != ONIG_CALLOUT_OF_NAME {
                 continue;
             }
@@ -320,7 +329,7 @@ impl Parser<'_, '_> {
             .node_new_callout(ONIG_CALLOUT_OF_CONTENTS, num, ONIG_NON_NAME_ID);
 
         let content = self.s[code_start..code_end].to_vec();
-        let e = &mut self.reg.callouts[num as usize - 1];
+        let e = &mut self.reg.extra.make().callouts[num as usize - 1];
         e.of = ONIG_CALLOUT_OF_CONTENTS;
         e.in_ = in_;
         e.name_id = ONIG_NON_NAME_ID;
@@ -583,7 +592,7 @@ impl Parser<'_, '_> {
             }
         }
 
-        let e = &mut self.reg.callouts[num as usize - 1];
+        let e = &mut self.reg.extra.make().callouts[num as usize - 1];
         e.of = ONIG_CALLOUT_OF_NAME;
         e.in_ = builtin.in_;
         e.name_id = name_id_num;

@@ -72,7 +72,7 @@ pub struct NameEntry {
 }
 
 /// `NameTable`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct NameTable {
     /// In insertion order.
     entries: Vec<NameEntry>,
@@ -83,9 +83,11 @@ pub struct NameTable {
 const NONE: u32 = u32::MAX;
 
 impl NameTable {
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        self.bins.clear();
+    pub(super) const fn new() -> NameTable {
+        NameTable {
+            entries: Vec::new(),
+            bins: Vec::new(),
+        }
     }
 
     fn lookup(&self, name: &[u8]) -> Option<usize> {

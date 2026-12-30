@@ -160,7 +160,7 @@ fn node(out: &mut String, env: &ParseEnv, id: NodeId) {
 }
 
 fn callouts(out: &mut String, reg: &ParseReg, env: &ParseEnv) {
-    for e in &reg.callouts {
+    for e in &reg.extra.callouts {
         write!(
             out,
             " [{} {} {} {} {} ",
@@ -240,7 +240,7 @@ fn run(out: &mut String, enc: Encoding, options: u32, depth: u32, pattern: &[u8]
         env.flags
     )
     .unwrap();
-    for e in reg.names.iter() {
+    for e in reg.extra.names.iter() {
         out.push(' ');
         hex(out, &e.name);
         out.push('=');

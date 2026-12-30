@@ -15,7 +15,9 @@ mod prs_bag;
 mod prs_cc;
 mod token;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::ops::Deref;
 
 use crate::bytes::Groups;
 use crate::enc::Encoding;
@@ -43,11 +45,48 @@ pub struct ParseReg {
     pub options: OnigOptionType,
     pub case_fold_flag: OnigCaseFoldType,
     pub num_mem: i32,
+    pub extra: Extra,
+}
+
+/// What only few patterns have. Of the others it is one word, which costs less to make, to move
+/// and to free.
+#[derive(Debug, Clone, Default)]
+pub struct Extra(Option<Box<Extras>>);
+
+#[derive(Debug, Clone)]
+pub struct Extras {
     pub names: NameTable,
     /// `extp->callout_list`; callout number `n` is at `n - 1`.
     pub callouts: Vec<CalloutListEntry>,
     /// `extp->tag_table`: tag name and callout number.
     pub callout_tags: Vec<(Vec<u8>, i32)>,
+}
+
+impl Extras {
+    const fn new() -> Extras {
+        Extras {
+            names: NameTable::new(),
+            callouts: Vec::new(),
+            callout_tags: Vec::new(),
+        }
+    }
+}
+
+impl Deref for Extra {
+    type Target = Extras;
+
+    #[inline]
+    fn deref(&self) -> &Extras {
+        static NONE: Extras = Extras::new();
+        self.0.as_deref().unwrap_or(&NONE)
+    }
+}
+
+impl Extra {
+    /// To change it.
+    pub(crate) fn make(&mut self) -> &mut Extras {
+        self.0.get_or_insert_with(|| Box::new(Extras::new()))
+    }
 }
 
 impl ParseReg {
@@ -56,7 +95,7 @@ impl ParseReg {
         if self.options & ONIG_OPTION_DONT_CAPTURE_GROUP != 0 {
             return false;
         }
-        !(self.names.onig_number_of_names() > 0
+        !(self.extra.names.onig_number_of_names() > 0
             && self.syntax.is_behavior(ONIG_SYN_CAPTURE_ONLY_NAMED_GROUP)
             && self.options & ONIG_OPTION_CAPTURE_GROUP == 0)
     }
@@ -93,9 +132,7 @@ pub fn onig_reg_init(
         options: option,
         case_fold_flag,
         num_mem: 0,
-        names: NameTable::default(),
-        callouts: Vec::new(),
-        callout_tags: Vec::new(),
+        extra: Extra::default(),
     })
 }
 
@@ -251,7 +288,7 @@ impl Parser<'_, '_> {
             .env
             .syntax
             .is_behavior(ONIG_SYN_ALLOW_MULTIPLEX_DEFINITION_NAME);
-        let e = self.reg.names.entry(&self.s[name..name_end]);
+        let e = self.reg.extra.make().names.entry(&self.s[name..name_end]);
         if !e.back_refs.is_empty() && !multiplex {
             self.set_error_string(name, name_end);
             return Err(ONIGERR_MULTIPLEX_DEFINED_NAME);
@@ -263,7 +300,7 @@ impl Parser<'_, '_> {
     /// The groups called `s[name..name_end]`; never empty.
     fn name_to_group_numbers(&mut self, name: usize, name_end: usize) -> Result<Groups, i32> {
         let key = self.s.get(name..name_end).unwrap_or_default();
-        match self.reg.names.name_find(key) {
+        match self.reg.extra.names.name_find(key) {
             Some(e) if !e.back_refs.is_empty() => Ok(e.back_refs.clone()),
             Some(_) => Err(ONIGERR_UNDEFINED_NAME_REFERENCE),
             None => {
@@ -280,9 +317,7 @@ impl Parser<'_, '_> {
 /// On an error, `env.error_info()` has the part of the pattern that the message quotes.
 pub fn onig_parse_tree(reg: &mut ParseReg, env: &mut ParseEnv<'_>) -> Result<NodeId, i32> {
     reg.num_mem = 0;
-    reg.names.clear();
-    reg.callouts.clear();
-    reg.callout_tags.clear();
+    reg.extra = Extra::default();
 
     let pattern = env.pattern;
     env.options = reg.options;
@@ -307,7 +342,7 @@ pub fn onig_parse_tree(reg: &mut ParseReg, env: &mut ParseEnv<'_>) -> Result<Nod
 
     parser.reg.num_mem = parser.env.num_mem;
 
-    if !parser.reg.callouts.is_empty() {
+    if !parser.reg.extra.callouts.is_empty() {
         parser.setup_ext_callout_list_values()?;
     }
 

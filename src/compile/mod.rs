@@ -106,7 +106,7 @@ pub struct Program {
     pub options: OnigOptionType,
     pub syntax: &'static OnigSyntaxType,
     pub case_fold_flag: OnigCaseFoldType,
-    pub names: NameTable,
+    pub extra: Extra,
 
     // optimization info (string search, char map and anchors)
     pub optimize: OptimizeType,
@@ -125,11 +125,6 @@ pub struct Program {
     pub map_set: BitSet,
     pub dist_min: OnigLen,
     pub dist_max: OnigLen,
-
-    /// `extp->callout_list`; callout number `n` is at `n - 1`.
-    pub callouts: Vec<CalloutListEntry>,
-    /// `extp->tag_table`.
-    pub callout_tags: Vec<(Vec<u8>, i32)>,
 }
 
 /// What `onig_new` returns on failure: the code and the `OnigErrorInfo` it filled in.
@@ -261,9 +256,7 @@ fn make_program(
     re.options = reg.options;
     re.case_fold_flag = reg.case_fold_flag;
     re.num_mem = reg.num_mem;
-    re.names = core::mem::take(&mut reg.names);
-    re.callouts = core::mem::take(&mut reg.callouts);
-    re.callout_tags = core::mem::take(&mut reg.callout_tags);
+    re.extra = core::mem::take(&mut reg.extra);
     re.specialize();
     re.literal = re.only_literal();
     Ok(())
@@ -336,7 +329,7 @@ impl Program {
             options: reg.options,
             syntax: reg.syntax,
             case_fold_flag: reg.case_fold_flag,
-            names: NameTable::default(),
+            extra: Extra::default(),
             optimize: OptimizeType::None,
             threshold_len: 0,
             anchor: 0,
@@ -348,8 +341,6 @@ impl Program {
             map_set: BitSet::default(),
             dist_min: 0,
             dist_max: 0,
-            callouts: Vec::new(),
-            callout_tags: Vec::new(),
         }
     }
 
@@ -390,7 +381,7 @@ impl Program {
 
     /// The named groups and their numbers, in `onig_foreach_name`'s order.
     pub fn names(&self) -> impl Iterator<Item = &NameEntry> {
-        self.names.iter()
+        self.extra.names.iter()
     }
 }
 
@@ -457,7 +448,7 @@ impl Compiler<'_, '_> {
         self.re.push_mem_start = self.env.backtrack_mem | self.env.cap_history;
 
         let kept = self.env.backrefed_mem | self.env.cap_history;
-        self.re.push_mem_end = if !self.reg.callouts.is_empty() {
+        self.re.push_mem_end = if !self.reg.extra.callouts.is_empty() {
             self.re.push_mem_start
         } else if self.re.push_mem_start & 1 != 0 {
             // MEM_STATUS_IS_ALL_ON
@@ -484,7 +475,7 @@ impl Compiler<'_, '_> {
         }
 
         self.re.stack_pop_level = if self.re.push_mem_end != 0
-            || !self.reg.callouts.is_empty()
+            || !self.reg.extra.callouts.is_empty()
             || self.env.num_call > 0
         {
             StackPopLevel::All

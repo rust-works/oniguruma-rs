@@ -748,7 +748,7 @@ impl Program {
         let groups = self.num_mem;
         let group = |n: i32| 0 <= n && n <= groups;
         let repeat = |id: i32| usize::try_from(id).is_ok_and(|id| id < self.repeat_range.len());
-        let callout = |num: i32| num >= 1 && num as usize <= self.callouts.len();
+        let callout = |num: i32| num >= 1 && num as usize <= self.extra.callouts.len();
         groups >= 0
             && matches!(self.ops.last(), Some(Op::End))
             && self.repeat_range.iter().all(|r| r.pcode < len)

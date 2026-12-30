@@ -215,10 +215,10 @@ impl MatchParam {
 
     /// `adjust_match_param`: the callout data starts each search empty.
     pub(crate) fn adjust(&mut self, reg: &Regex) {
-        if !self.callout_data.is_empty() || !reg.callouts.is_empty() {
+        if !self.callout_data.is_empty() || !reg.extra.callouts.is_empty() {
             self.callout_data.clear();
             self.callout_data
-                .resize(reg.callouts.len(), CalloutData::default());
+                .resize(reg.extra.callouts.len(), CalloutData::default());
         }
     }
 }
@@ -230,7 +230,7 @@ pub fn onig_name_to_backref_number(
     name: &[u8],
     region: Option<&Region>,
 ) -> Result<i32, i32> {
-    let nums = reg.names.onig_name_to_group_numbers(name)?;
+    let nums = reg.extra.names.onig_name_to_group_numbers(name)?;
     match nums {
         [] => Err(ONIGERR_PARSER_BUG),
         [n] => Ok(*n),

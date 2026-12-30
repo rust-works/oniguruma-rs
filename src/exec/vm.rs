@@ -1998,7 +1998,7 @@ fn run<const UTF8: bool>(
                 }
 
                 Op::CalloutName { num, id } => {
-                    let e = &reg.callouts[*num as usize - 1];
+                    let e = &reg.extra.callouts[*num as usize - 1];
                     let in_ = e.in_;
                     if in_ & ONIG_CALLOUT_IN_PROGRESS != 0 {
                         let r = callouts(reg, msa.callout_data, msa.match_at_call_counter)

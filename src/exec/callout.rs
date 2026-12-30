@@ -61,7 +61,7 @@ impl Callouts<'_> {
     }
 
     fn arg(&self, num: i32, index: usize) -> &CalloutValue {
-        &self.reg.callouts[num as usize - 1].vals[index]
+        &self.reg.extra.callouts[num as usize - 1].vals[index]
     }
 
     /// An argument that is a long or the tag of a callout whose value is wanted.
