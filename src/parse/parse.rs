@@ -444,6 +444,7 @@ impl Parser<'_, '_> {
                     .env
                     .tree
                     .node_new_str_with_options(&buf[..len.max(0) as usize], options);
+                self.env.tree.may_reduce = true;
             }
 
             TokenSyms::QuoteOpen => {
@@ -620,7 +621,11 @@ impl Parser<'_, '_> {
             };
             match tp {
                 Slot::Root => root = replacement,
-                Slot::Car(n) => self.env.tree[n].cons_mut().car = replacement,
+                Slot::Car(n) => {
+                    // it comes after a string
+                    self.env.tree.may_reduce |= self.env.tree[replacement].is_string();
+                    self.env.tree[n].cons_mut().car = replacement;
+                }
             }
             group = 0;
             r = self.fetch_token(tok, src)?;
@@ -697,16 +702,24 @@ impl Parser<'_, '_> {
         } else {
             top = self.env.tree.onig_node_new_list(node, None);
             let mut tail = top;
+            let mut is_after_string = self.env.tree[node].is_string();
             while r != TokenSyms::Eot && r != term && r != TokenSyms::Alt {
                 let (mut node, next) = self.prs_exp(tok, term, src, false)?;
                 r = next;
                 if self.env.tree[node].is_list() {
+                    let car = self.env.tree[node].cons().car;
+                    self.env.tree.may_reduce |= is_after_string & self.env.tree[car].is_string();
                     self.env.tree[tail].cons_mut().cdr = Some(node);
                     while let Some(cdr) = self.env.tree[node].cons().cdr {
                         node = cdr;
                     }
                     tail = node;
+                    let car = self.env.tree[node].cons().car;
+                    is_after_string = self.env.tree[car].is_string();
                 } else {
+                    let is_string = self.env.tree[node].is_string();
+                    self.env.tree.may_reduce |= is_after_string & is_string;
+                    is_after_string = is_string;
                     let cell = self.env.tree.onig_node_new_list(node, None);
                     self.env.tree[tail].cons_mut().cdr = Some(cell);
                     tail = cell;

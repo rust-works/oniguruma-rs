@@ -65,6 +65,7 @@ impl Tree {
 
     /// `make_list`; `ns` is not empty.
     pub(super) fn make_list(&mut self, ns: &[NodeId]) -> NodeId {
+        self.may_reduce = true;
         let mut r = None;
         for &n in ns.iter().rev() {
             r = Some(self.onig_node_new_list(n, r));
@@ -74,6 +75,7 @@ impl Tree {
 
     /// `make_alt`; `ns` is not empty.
     pub(super) fn make_alt(&mut self, ns: &[NodeId]) -> NodeId {
+        self.may_reduce = true;
         let mut r = None;
         for &n in ns.iter().rev() {
             r = Some(self.onig_node_new_alt(n, r));
@@ -252,6 +254,7 @@ impl Tree {
     pub(super) fn node_new_str_crude(&mut self, s: &[u8], options: OnigOptionType) -> NodeId {
         let node = self.node_new_str_with_options(s, options);
         self[node].str_mut().flag |= ND_STRING_CRUDE;
+        self.may_reduce = true;
         node
     }
 

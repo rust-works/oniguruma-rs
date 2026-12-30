@@ -168,6 +168,7 @@ impl<'p> ParseEnv<'p> {
             tree: Tree {
                 // what glibc keeps at hand for the next time, also doubled: up to 1032 bytes
                 nodes: Vec::with_capacity(if pattern.len() > 8 { 14 } else { 7 }),
+                may_reduce: false,
             },
         }
     }

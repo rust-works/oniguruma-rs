@@ -139,6 +139,16 @@ impl Compiler<'_, '_> {
         }
     }
 
+    /// Whether `reduce_string_list` changes nothing, for debug builds.
+    pub(super) fn is_reduced(&mut self, root: NodeId) -> bool {
+        let strings = |tree: &Tree| -> Vec<Option<Vec<u8>>> {
+            let node = |n: &Node| n.is_string().then(|| n.str_().s.to_vec());
+            tree.nodes.iter().map(node).collect()
+        };
+        let before = strings(&self.env.tree);
+        self.reduce_string_list(root).is_ok() && strings(&self.env.tree) == before
+    }
+
     fn reduce_string_list_list(&mut self, node: NodeId) -> Result<(), i32> {
         let mut prev: Option<NodeId> = None;
         let mut prev_node = node;

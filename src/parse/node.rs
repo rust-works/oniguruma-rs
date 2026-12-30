@@ -304,6 +304,10 @@ impl Node {
         )
     }
 
+    pub fn is_string(&self) -> bool {
+        matches!(self.kind, NodeKind::String(_))
+    }
+
     pub fn is_list(&self) -> bool {
         matches!(self.kind, NodeKind::List(_))
     }
@@ -363,6 +367,9 @@ accessors!(gimmick, gimmick_mut, Gimmick, GimmickNode);
 #[derive(Debug, Clone, Default)]
 pub struct Tree {
     pub nodes: Vec<Node>,
+    /// Whether there may be two strings next to each other in a list, or one that is not
+    /// well-formed: only then `reduce_string_list` has something to do.
+    pub may_reduce: bool,
 }
 
 impl Index<NodeId> for Tree {

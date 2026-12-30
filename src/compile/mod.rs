@@ -403,7 +403,12 @@ impl Compiler<'_, '_> {
             self.check_whole_options_position(root)?;
         }
 
-        self.reduce_string_list(root)?;
+        // C always goes through the tree for it
+        if self.env.tree.may_reduce {
+            self.reduce_string_list(root)?;
+        } else {
+            debug_assert!(self.is_reduced(root));
+        }
 
         // mixed use named group and no-named group
         if self.env.num_named > 0
