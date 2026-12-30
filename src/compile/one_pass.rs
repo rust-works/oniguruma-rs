@@ -178,6 +178,8 @@ impl Found {
     const TO_END: u32 = 1 << 29;
     /// `OnePass::is_nested`.
     const NESTED: u32 = 1 << 30;
+    /// It has been looked whether there is a `First`.
+    const LOOKED: u32 = 1 << 31;
 }
 
 impl Clone for Found {
@@ -188,7 +190,7 @@ impl Clone for Found {
 }
 
 /// A first search in no more text than this does without.
-const SHORT: usize = 256;
+pub(crate) const SHORT: usize = 256;
 
 /// The number of operations that are looked at to decide about one: C makes no more backtracks
 /// than that for a way that fails at its first character.
@@ -355,7 +357,7 @@ impl Program {
         } else if found == Found::NEW && len <= SHORT {
             Found::USED
         } else {
-            let how = match self.only_one_pass().or_else(|| self.only_light()) {
+            match self.only_one_pass().or_else(|| self.only_light()) {
                 None => Found::NO,
                 Some(one) => {
                     let lack = u32::from(self.can_lack()) * Found::CAN_LACK;
@@ -382,8 +384,7 @@ impl Program {
                         | if self.is_nested() { Found::NESTED } else { 0 }
                         | lack
                 }
-            };
-            how | self.look_for_first()
+            }
         };
         self.one_pass.how.store(found, Release);
         found
@@ -498,6 +499,15 @@ impl Program {
         self.lacks_else || !self.ops.iter().all(is_counted)
     }
 
+    /// `look_for_first`, noted.
+    #[cold]
+    #[inline(never)]
+    fn note_first(&self, found: u32) -> u32 {
+        let first = Found::LOOKED | self.look_for_first();
+        self.one_pass.how.fetch_or(first, Release);
+        found | first
+    }
+
     /// Finds what `first_of_attempts` has, and what is to be noted for it.
     fn look_for_first(&self) -> u32 {
         const ANY: BitSet = [!0; BITSET_REAL_SIZE];
@@ -585,10 +595,17 @@ impl Program {
         })
     }
 
-    /// What the attempts have to start with, if that is known and `one_pass` has been asked.
+    /// What the attempts have to start with, if `one_pass` has been asked and it can be told. That
+    /// is looked for the first time that it is of use, as many searches never need it.
     #[inline(always)]
     pub(crate) fn first_of_attempts(&self) -> Option<First<'_>> {
-        let found = self.one_pass.how.load(Acquire);
+        let mut found = self.one_pass.how.load(Acquire);
+        if found & Found::LOOKED == 0 {
+            if found < Found::NO {
+                return None;
+            }
+            found = self.note_first(found);
+        }
         (found & Found::FIRST != 0).then(|| First {
             sets: &self.one_pass.first,
             at_end: Found::AT_END.map(|bit| found & bit != 0),
@@ -596,7 +613,13 @@ impl Program {
         })
     }
 
-    /// `First::of_line`.
+    /// Whether `first_of_attempts` has been asked before.
+    #[inline(always)]
+    pub(crate) fn has_looked_for_first(&self) -> bool {
+        self.one_pass.how.load(Relaxed) & Found::LOOKED != 0
+    }
+
+    /// `First::of_line`, if `first_of_attempts` has been asked.
     #[inline(always)]
     pub(crate) fn is_of_line(&self) -> bool {
         self.one_pass.how.load(Relaxed) & Found::LINE != 0

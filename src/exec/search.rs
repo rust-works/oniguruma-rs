@@ -5,7 +5,7 @@ use super::one_pass::{self, Bounds, Light, More};
 use super::stack::INVALID;
 use super::vm::{match_at, ptr_num, MatchArg, Now};
 use super::{MatchParam, Region};
-use crate::compile::{First, Literal, Mode, OnePass, OptimizeType, Regex, MOST_BEFORE};
+use crate::compile::{First, Literal, Mode, OnePass, OptimizeType, Regex, MOST_BEFORE, SHORT};
 use crate::enc::{
     onigenc_get_prev_char_head, onigenc_get_right_adjust_char_head, onigenc_step_back, Encoding,
 };
@@ -589,7 +589,13 @@ pub fn onig_search_with_param(
         } else {
             let first_cap = mp.stack.first_cap(ptr_num(reg));
             let has_room = has_room_for_first(mp.retry_limit_in_match, first_cap);
-            match reg.first_of_attempts() {
+            // An attempt at the start of a short text is less than to look for it.
+            let first = if reg.has_looked_for_first() || str.len() - start > SHORT {
+                reg.first_of_attempts()
+            } else {
+                None
+            };
+            match first {
                 Some(first) if has_room && !first.of_line && !first.is_at(&str[start..]) => {
                     let at = next_start(&first, reg.enc, str, start, range);
                     if at >= range {
