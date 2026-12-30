@@ -52,9 +52,10 @@ What is done in another way than in C, and where it is argued that nobody can te
 - **Near an anchor** (`lacks_exact` in `src/exec/search.rs`): what the optimization looks for is first looked for in the few bytes that the
   anchor leaves, before the anchor is applied as in C.
 - **Fused operations** (`src/compile/fuse.rs`): a loop over one character is one step, a branch that the next byte rules out is not
-  pushed, a lazy loop over one character passes over the places where what comes after it cannot go on, and an alternation of many
-  branches goes to the first that can match. A fused operation stays where the first of those it stands
-  for is, the others stay behind it, and `tools/compile_dump.rs` prints them as C's. `Program::verify` checks each kind.
+  pushed, a lazy loop over one character passes over the places where what comes after it cannot go on, though over no more of
+  them than there are backtracks left, and an alternation of many branches goes to the first that can match. A fused operation
+  stays where the first of those it stands for is, the others stay behind it, and `tools/compile_dump.rs` prints them as C's.
+  `Program::verify` checks each kind.
 - **Runs on the stack** (`STK_ALT_RUN` in `src/exec/stack.rs`): one entry for all that a loop over one character pushes. `Now::extra` is by
   how much C's stack is higher, and it grows when C's would.
 - **`ONIG_OPTION_FIND_LONGEST`** ends once a match is as long as any can be (`Program::most_bytes`).

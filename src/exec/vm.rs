@@ -1484,8 +1484,10 @@ fn run<const UTF8: bool>(
                     let body = ops.get((to.addr() - ops.as_ptr().addr()) / size_of::<Op>());
                     let (is_loop, by_character) = (lazy.after.steps() == 0, to);
                     if let (true, Some(body)) = (is_loop, body) {
+                        // with the one from here these are more than there are left
+                        let most = few_enough(msa.now.backtracks_left, 0);
                         let (e, passed, can) =
-                            lazy_run::<false>(reg, body, first, str, s, right_range, 0);
+                            lazy_run::<false>(reg, body, first, str, s, right_range, most);
                         s = e;
                         n += passed as u64;
                         if !can {
@@ -2911,8 +2913,9 @@ fn can_then(then: &BitSet, str: &[u8], p: usize, right_range: usize) -> bool {
 
 /// Goes on in a lazy loop from `s`, where what follows it, `follow`, has failed: to the next place
 /// where that can succeed, or the last one that `body`, which takes one character, comes to. How
-/// often it has failed on the way, that last place included, and whether it can succeed there. If it
-/// `HAS_MARK`, it goes no further than to the first place from `mark` on, as if it could there.
+/// often it has failed on the way, that last place included, and whether it can succeed there. It goes
+/// no further than to the first place from `most` on, as if it could there, if it `HAS_MARK`, and else
+/// than until it has failed `most` times, which is 1 or more.
 #[inline(never)]
 pub(super) fn lazy_run<const HAS_MARK: bool>(
     reg: &Regex,
@@ -2921,7 +2924,7 @@ pub(super) fn lazy_run<const HAS_MARK: bool>(
     str: &[u8],
     mut s: usize,
     right_range: usize,
-    mark: usize,
+    most: usize,
 ) -> (usize, usize, bool) {
     let ascii = ascii_of(body);
     let then = second(reg, follow);
@@ -2941,15 +2944,25 @@ pub(super) fn lazy_run<const HAS_MARK: bool>(
             break;
         };
         s = next;
-        if HAS_MARK && s >= mark
+        if HAS_MARK && s >= most
             || can_follow(follow, str, s, right_range)
                 && then.is_none_or(|_| can_go_on(reg, follow, str, s, right_range))
         {
             return (s, n, true);
         }
         n += 1;
+        if !HAS_MARK && n >= most {
+            break;
+        }
     }
     (s, n, false)
+}
+
+/// How many places a lazy loop may pass at once with `made` of `all` backtracks: with these made as well,
+/// each of them one or more, it is `all` or more.
+#[inline(always)]
+pub(super) fn few_enough(all: u64, made: u64) -> usize {
+    usize::try_from(all.saturating_sub(made).max(1)).unwrap_or(usize::MAX)
 }
 
 /// Whether there is an ASCII character at `s` that `follow` can start with, and after it one that it

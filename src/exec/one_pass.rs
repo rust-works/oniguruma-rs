@@ -14,10 +14,10 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use super::vm::{
-    ascii_of, ascii_pair, ascii_word, byte, can_go_on, char_before, chars, goes_on_here, last_char,
-    last_place, lazy_run, same_bytes, second, skip_ascii, skip_byte, step, step_byte, step_cclass,
-    step_cclass_not, step_mb, step_mix, step_other, step_word, string_cmp_ic, Ascii, ASCII_ALL,
-    ASCII_NOT_NEWLINE, MAX_NEST_LEVEL,
+    ascii_of, ascii_pair, ascii_word, byte, can_go_on, char_before, chars, few_enough,
+    goes_on_here, last_char, last_place, lazy_run, same_bytes, second, skip_ascii, skip_byte, step,
+    step_byte, step_cclass, step_cclass_not, step_mb, step_mix, step_other, step_word,
+    string_cmp_ic, Ascii, ASCII_ALL, ASCII_NOT_NEWLINE, MAX_NEST_LEVEL,
 };
 use super::{fill, stack::INVALID, Region};
 use crate::compile::{
@@ -810,6 +810,21 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
             };
         }
 
+        // A lazy loop has gone on through the text at once: no further than the limit lets C go.
+        macro_rules! lazy_limit {
+            () => {
+                if MODE == Mode::KNOWN {
+                    // as after a failure
+                    if least > bounds.backtracks.saturating_add(2) {
+                        return ONIGERR_RETRY_LIMIT_IN_MATCH_OVER as isize;
+                    }
+                } else if others >= bounds.choices {
+                    // it would be left in the end, and may come here for each place
+                    return if MODE == Mode::ALL { OFTEN } else { LEFT };
+                }
+            };
+        }
+
         macro_rules! step {
             ($to:expr, $next:expr) => {
                 match $to {
@@ -1353,13 +1368,17 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     let least_fails = if lazy.is_exact { fails } else { 1 };
                     let by_character = i.wrapping_add_signed(*addr as isize);
                     // where to look whether it has failed, and to remember that it has
-                    let mark = match MODE {
-                        Mode::KNOWN => (s | (LAZY_MARKS - 1)) + 1,
-                        _ => usize::MAX,
-                    };
+                    let mark = (s | (LAZY_MARKS - 1)) + 1;
                     let is_here = goes_on_here(reg, first, str, s, end);
                     if !is_here && lazy.after.steps() == 0 {
-                        let near = &str[..end.min(mark)];
+                        let to = match MODE {
+                            Mode::KNOWN => mark,
+                            // the last byte of `near` may not be passed
+                            _ => s
+                                .saturating_add(few_enough(bounds.choices, others))
+                                .saturating_add(1),
+                        };
+                        let near = &str[..end.min(to)];
                         let mut e = skip_to(&lazy.stop, near, s);
                         if first.then != 0 {
                             e = skip_to_two(reg, lazy, near, e);
@@ -1374,11 +1393,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                             if MODE == Mode::ALL {
                                 light.passed += e - s;
-                                if others >= bounds.choices {
-                                    // it would be left in the end, and may come here for each place
-                                    return OFTEN;
-                                }
                             }
+                            lazy_limit!();
                             s = e;
                             if MODE == Mode::KNOWN && s == mark {
                                 before = usize::MAX;
@@ -1429,7 +1445,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         let (e, passed, can) = if MODE == Mode::KNOWN {
                             lazy_run::<true>(reg, body, first, str, s, end, mark)
                         } else {
-                            lazy_run::<false>(reg, body, first, str, s, end, mark)
+                            let most = few_enough(bounds.choices, others);
+                            lazy_run::<false>(reg, body, first, str, s, end, most)
                         };
                         others += passed as u64 * fails;
                         if MODE == Mode::KNOWN {
@@ -1439,10 +1456,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                         } else if MODE == Mode::ALL {
                             light.passed += passed * CHARACTER_PASSED;
-                            if others >= bounds.choices {
-                                return OFTEN;
-                            }
                         }
+                        lazy_limit!();
                         s = e;
                         if can {
                             continue;

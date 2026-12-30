@@ -622,3 +622,31 @@ fn loops_that_share_a_run() {
         assert_eq!(found, Err(ONIGERR_RETRY_LIMIT_IN_MATCH_OVER));
     }
 }
+
+/// A lazy loop goes over the text at once, but no further than the retry limit lets it go: with limits
+/// just below and above what it needs, in ASCII and other characters, there is the same end.
+#[test]
+fn lazy_loops_that_meet_the_limit() {
+    let patterns = [
+        r"0|\D*?[A-Z]_",
+        r" |[^,]*?[0-9]",
+        r"0|(.*?)\d",
+        r"($)0*|(\w*?)ab(?:X|Y)",
+        r"0|(?:[^,]*?|b)*?\D+?[A-Z]_",
+        r"0|\w*?aa\S+?abc",
+    ];
+    let n = if cfg!(miri) { 60 } else { 300 };
+    for pattern in patterns {
+        let re = compile(pattern, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for unit in ["a", "\u{e9}", "a\u{e9}", "aab"] {
+            let subject = unit.repeat(n / unit.chars().count());
+            let near = n as u64;
+            for retries in [near / 2, 2 * near, 40 * near]
+                .into_iter()
+                .chain(near - 4..near + 5)
+            {
+                agree(&re, pattern, subject.as_bytes(), retries, 0);
+            }
+        }
+    }
+}
