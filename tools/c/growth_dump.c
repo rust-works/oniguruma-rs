@@ -1,5 +1,5 @@
 /* The C side of tools/growth_diff.py: see tools/growth_dump.rs. A text for which a search needs more than
-   MOST backtracks is left out, and those after it: the port may take as long. */
+   MOST backtracks is left out, and those after it, each with a "-": the port may take as long. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -108,9 +108,13 @@ main(void)
         if (i > 0 && nanoseconds() - t0 > LONG) break;
       }
       onig_free_match_param(mp);
-      if (! ok) break;
-      printf("%ld:%lu:%lu ", n, first, later);
-      if (nanoseconds() - t0 > LONG) break;
+      if (ok) printf("%ld:%lu:%lu ", n, first, later);
+      if (! ok || nanoseconds() - t0 > LONG) {
+        /* a "+" for those left out only as this one took long */
+        if (! ok) fputs("- ", stdout);
+        while (strtok(0, " \n") != 0) fputs(ok ? "+ " : "- ", stdout);
+        break;
+      }
     }
     putchar('\n');
     fflush(stdout);

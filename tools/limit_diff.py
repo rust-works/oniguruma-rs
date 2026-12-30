@@ -5,15 +5,21 @@ bounds for that number, and tells that it is over the limit by the lower one: if
 C goes on with. Loops mostly, as they pass over many characters at once, and branches that a table or the next byte rules out,
 which it counts without going there.
 
-    tools/limit_diff.py [--count N] [--seed S]"""
+    tools/limit_diff.py [--count N] [--seed S] [--few-steps]
+
+That matcher also has a bound for its own steps, `MOST_STEPS`, for the case that the lower one were wrong. As that one is exact,
+no search is known that comes to this, so without --few-steps a fault there goes unnoticed. With it, the port is a copy in
+target/few-steps where an attempt may only go back three times: nearly all are left to the other matcher then."""
 import argparse
 import os
 import random
+import shutil
+import subprocess
 import sys
 
 import search_diff as sd
 
-ONE = ['.', '.', '[^x]', '[^,]', '\\w', '(?m:.)', '[ab]', 'a', 'é', '[aé]', '[^é]', '\\D', '[^/]', '(?:a|b)', '(?:ab|a|é)', '(?:\\w\\s?)',
+ONE = ['.', '.', '[^x]', '[^,]', '\\w', '(?s:.)', '[ab]', 'a', 'é', '[aé]', '[^é]', '\\D', '[^/]', '(?:a|b)', '(?:ab|a|é)', '(?:\\w\\s?)',
        '(?:b|,|é|a)', '(?:b|c|a)', '(?:ab|,a|a)', '(?:b|a)', '(?:bb|ab|a)']
 LOOP = ['*?', '*?', '+?', '+?', '*?', '??', '{2,}?', '*', '+']
 THEN = ['', '', '', 'b', ',', ',x', '[A-Z]_', '[ab]x', 'é,', '(,)', '(?:,|x)', '\\b_', '$', '\\z', 'x?,', '(?=b)', ',?x', 'ab']
@@ -36,7 +42,7 @@ def part(r, d):
 
 def many(r):
     """Two to four loops that can share out a run in many ways, or loops in a loop: C goes back 1,000 to 100,000 times."""
-    one = r.choice([['.', '[^x]', '\\D', '(?m:.)'], ['[^,X]', '.', '[^/]'], ['\\w', '[ab]', '[^ X]', '[a-é]'], ['.', '[^é]', '[^X]', '(?:a|b|é|,)']])
+    one = r.choice([['.', '[^x]', '\\D', '(?s:.)'], ['[^,X]', '.', '[^/]'], ['\\w', '[ab]', '[^ X]', '[a-é]'], ['.', '[^é]', '[^X]', '(?:a|b|é|,)']])
     then = r.choice([[''], [''], ['', 'b', ','], [',', 'b', '[ab]', '[bé]a'], ['', '(b)', '(?:,|b)', '\\b']])
     loops = [r.choice(['%s', '%s', '(%s)', '(?:%s)']) % (r.choice(one) + r.choice(['*?', '+?', '*?', '+?', '*', '+']) + r.choice(then))
              for _ in range(r.choice([2, 2, 3, 3, 4]))]
@@ -50,7 +56,7 @@ def greedy(r):
     """Greedy loops, by one byte, by a set, by characters of more bytes, over all and counted, each before something that can start
     at every place or at few of them. And runs of one character that are longer than what is looked at in one go."""
     c = r.choice(['a', 'a', 'a', 'b', 'é', 'あ', ' '])
-    body = [c, c, '\\w', '.', '.', '(?m:.)', '[^x]', '[^,]', '[a-é]', '[^X]', '\\S', '(?:%s|b)' % c, '(?:,|%s)' % c, '(?:%sb|%s)' % (c, c)]
+    body = [c, c, '\\w', '.', '.', '(?s:.)', '[^x]', '[^,]', '[a-é]', '[^X]', '\\S', '(?:%s|b)' % c, '(?:,|%s)' % c, '(?:%sb|%s)' % (c, c)]
     # these start at every place of a run, and fail at the second byte
     body += ['(?:%sb)' % c, '(?:%s,)' % c, '(?:%sb)' % c]
     then = ['', '', c, c, c + c, '\\w', '.', '[^,]', '(%s)' % c, '(?:%s|b)' % c, '(?:b|,|%s)' % c, '\\b', 'b', ',', ',%s' % c, '(?=%s)' % c]
@@ -82,12 +88,36 @@ def cases(count, seed):
             yield p.encode(), s.encode()
 
 
+def with_few_steps():
+    """The program of a copy of the port with a bound that is come to."""
+    to = os.path.join(sd.ROOT, 'target', 'few-steps')
+    os.makedirs(to, exist_ok=True)
+    for d in ('src', 'tools'):
+        shutil.copytree(os.path.join(sd.ROOT, d), os.path.join(to, d), dirs_exist_ok=True)
+    for f in ('Cargo.toml', 'README.md'):
+        shutil.copy(os.path.join(sd.ROOT, f), to)
+    path = os.path.join(to, 'src', 'exec', 'one_pass.rs')
+    with open(path) as f:
+        text = f.read()
+    for name, now, few in (('MOST_STEPS', 4, 0), ('LEAST_STEPS', 4096, 3)):
+        line = 'const %s: u64 = %d;'
+        assert text.count(line % (name, now)) == 1, name
+        text = text.replace(line % (name, now), line % (name, few))
+    with open(path, 'w') as f:
+        f.write(text)
+    env = dict(os.environ, CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS='true', CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS='true')
+    subprocess.run(['cargo', 'build', '-q', '--release', '--example', 'search_dump', '--target-dir', os.path.join(to, 'target')], cwd=to, check=True, env=env)
+    return os.path.join(to, 'target', 'release', 'examples', 'search_dump')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--count', type=int, default=3000, help='patterns; 2 or 3 subjects each')
     ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('--few-steps', action='store_true')
     args = ap.parse_args()
     sd.build('search_dump')
+    port = with_few_steps() if args.few_steps else os.path.join(sd.ROOT, 'target', 'release', 'examples', 'search_dump')
     reference = os.path.join(sd.OUT, 'search_dump')
 
     def lines(of):
@@ -109,7 +139,7 @@ def main():
     tried = [(max(limit, 1), p, s) for _, n, p, s in found
              for limit in [n - 1, n, n + 1, n + 9, n + n // 50, n + n // 8, n + n // 2, 2 * n + 3]]
     c = sd.run(reference, lines(tried), 300)
-    rs = sd.run(os.path.join(sd.ROOT, 'target', 'release', 'examples', 'search_dump'), lines(tried), 300)
+    rs = sd.run(port, lines(tried), 300)
     diffs = [(len(t[1]) + len(t[2]), t, a, b) for t, a, b in zip(tried, c, rs) if a != b]
     print('%d searches of %d cases, %d of them with 1,000 backtracks or more and %d with 10,000, %d over the limit, %d differences'
           % (len(tried), len(found), sum(f[1] >= 1000 for f in found), sum(f[1] >= 10000 for f in found), sum(map(is_over, c)), len(diffs)))

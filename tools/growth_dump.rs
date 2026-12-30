@@ -1,7 +1,7 @@
 //! What the searches of tools/growth_diff.py cost with the port: for each line on stdin of options,
 //! retry limit, pattern and texts of growing length, all but the first two in hexadecimal, for each text the
 //! result, the instructions of the first pass with a new `Scratch`, and those of a later one, for which the port
-//! can go another way. The texts after one that takes long are left out.
+//! can go another way. For the texts after one that takes long there is a "+", as they are left out.
 
 use std::hint::black_box;
 use std::io::{BufRead, Write};
@@ -71,7 +71,12 @@ fn main() {
             writeln!(out, "E").unwrap();
             continue;
         };
+        let mut is_long = false;
         for text in f {
+            if is_long {
+                write!(out, "+ ").unwrap();
+                continue;
+            }
             let text = unhex(text);
             let mut scratch = Scratch::new();
             scratch.set_retry_limit_in_match(limit);
@@ -92,9 +97,7 @@ fn main() {
                 }
             }
             write!(out, "{n}:{first}:{later} ").unwrap();
-            if start.elapsed().as_nanos() > LONG {
-                break;
-            }
+            is_long = start.elapsed().as_nanos() > LONG;
         }
         writeln!(out).unwrap();
         out.flush().unwrap();
