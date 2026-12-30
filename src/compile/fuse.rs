@@ -578,13 +578,12 @@ impl Program {
         if !is_loop && !is_optional {
             return None;
         }
-        let ascii = match body {
-            Op::AnyChar => [!(1 << 0x0a), !0, !0, !0],
-            Op::AnyCharMl | Op::CClassMbNot { .. } => [!0; 4],
-            _ => *first_bytes(body)?.first_chunk()?,
-        };
         let mut takes = [!0; BITSET_REAL_SIZE];
-        takes[..4].copy_from_slice(&ascii);
+        match body {
+            Op::AnyChar => takes[0] = !(1 << 0x0a),
+            Op::AnyCharMl | Op::CClassMbNot { .. } => {}
+            _ => takes = first_bytes(body)?,
+        }
 
         let mut main = i + 1;
         while let Some(&Op::Jump { addr }) = self.ops.get(main) {

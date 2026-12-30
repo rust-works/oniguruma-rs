@@ -1464,42 +1464,67 @@ fn run<const UTF8: bool>(
                         pc = pc.wrapping_add(1);
                         continue 'vm;
                     }
-                    if lazy.after.steps() == 0
-                        && str
-                            .get(s)
-                            .is_some_and(|&c| c < 0x80 && bitset_at(&lazy.takes, u32::from(c)))
-                        && goes_on_here(reg, first, str, s + 1, right_range)
-                    {
-                        // `lazy_run` would come to that, and this to the same again
-                        s += 1;
-                        if first.mem_end != 0 {
-                            set_end!(first.mem_end as usize, s);
-                        }
-                        backtracks!(u64::from(first.fails));
-                        push_alt!(to.addr(), s);
-                        pc = pc.wrapping_add(1);
-                        continue 'vm;
-                    }
+                    // Most runs are short, and those not worth a call of `lazy_run`: these are the first
+                    // characters of a loop, as long as they are ASCII.
                     let mut n = 1;
-                    let body = ops.get((to.addr() - ops.as_ptr().addr()) / size_of::<Op>());
-                    let (is_loop, by_character) = (lazy.after.steps() == 0, to);
-                    if let (true, Some(body)) = (is_loop, body) {
-                        // with the one from here these are more than there are left
-                        let most = few_enough(msa.now.backtracks_left, 0);
-                        let (e, passed, can) =
-                            lazy_run::<false>(reg, body, first, str, s, right_range, most);
-                        s = e;
-                        n += passed as u64;
-                        if !can {
-                            pc = by_character;
+                    let mut run = Lazily::ByCharacter;
+                    if lazy.after.steps() == 0 {
+                        for left in (0..FEW_LAZY).rev() {
+                            let c = match str.get(s) {
+                                Some(&c)
+                                    if s < right_range && bitset_at(&lazy.takes, u32::from(c)) =>
+                                {
+                                    c
+                                }
+                                // it fails there
+                                _ => break,
+                            };
+                            if c >= 0x80 {
+                                let near = str.get(s + 2..s + 6).unwrap_or_default();
+                                if !near.iter().any(|&c| bitset_at(&first.set, u32::from(c))) {
+                                    run = Lazily::Far;
+                                }
+                                break;
+                            }
+                            s += 1;
+                            if can_follow(first, str, s, right_range)
+                                && can_go_on(reg, first, str, s, right_range)
+                            {
+                                run = Lazily::GoesOn;
+                                break;
+                            }
+                            n += 1;
+                            if left == 0 {
+                                run = Lazily::Far;
+                            }
                         }
-                    } else {
-                        pc = by_character;
+                    }
+                    if let Lazily::Far = run {
+                        run = Lazily::ByCharacter;
+                        if let Some(body) =
+                            ops.get((to.addr() - ops.as_ptr().addr()) / size_of::<Op>())
+                        {
+                            // with those up to here these are more than there are left
+                            let most = few_enough(msa.now.backtracks_left, 0);
+                            let (e, passed, can) =
+                                lazy_run::<false>(reg, body, first, str, s, right_range, most);
+                            s = e;
+                            n += passed as u64;
+                            if can {
+                                run = Lazily::GoesOn;
+                            }
+                        }
                     }
                     if first.mem_end != 0 {
                         set_end!(first.mem_end as usize, s);
                     }
                     backtracks!(n * u64::from(first.fails));
+                    if let Lazily::GoesOn = run {
+                        push_alt!(to.addr(), s);
+                        pc = pc.wrapping_add(1);
+                    } else {
+                        pc = to;
+                    }
                     continue 'vm;
                 }
 
@@ -2691,6 +2716,19 @@ pub(super) fn last_char(
 
 /// So many places are looked at one after another before a call for the rest is worth it.
 const BY_ONE: usize = 8;
+
+/// So many characters of a lazy loop, before a call of `lazy_run` is.
+const FEW_LAZY: usize = 4;
+
+/// How it goes on from a lazy loop, where what comes after it cannot match.
+enum Lazily {
+    /// With the next character of the loop.
+    ByCharacter,
+    /// The same, and there can be many of them.
+    Far,
+    /// With what comes after it, which can match here.
+    GoesOn,
+}
 
 /// The words of a `BitSet` that have the ASCII characters.
 pub(super) type Ascii = [u32; 4];
