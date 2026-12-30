@@ -2128,7 +2128,7 @@ fn run<const UTF8: bool>(
                 }
                 continue;
             }
-            let mut place = last_place(reg, follow, str, lo, hi, right_range);
+            let mut place = last_place_apart(reg, follow, str, lo, hi, right_range);
             if follow.room != 0 && !has_room(msa, index!(top) + (hi - lo) * each, follow.room) {
                 place = Some(hi);
             }
@@ -2870,8 +2870,7 @@ fn end_of_run(
 }
 
 /// The last place from `lo` to `hi`, characters of one byte, where what follows the loop can succeed.
-// `run` in `one_pass` has no registers for it
-#[inline(never)]
+#[inline(always)]
 pub(super) fn last_place(
     reg: &Regex,
     follow: &Follow,
@@ -2880,9 +2879,9 @@ pub(super) fn last_place(
     hi: usize,
     right_range: usize,
 ) -> Option<usize> {
-    // most are short, and nothing is to be kept for a call
-    if follow.then == 0 && hi < right_range && hi.wrapping_sub(lo) < BY_ONE {
-        if let Some(t) = str.get(lo..=hi) {
+    // Most are short, or can go on from the first place: nothing is to be kept for a call.
+    if let (true, Some(t)) = (hi < right_range, str.get(lo..=hi)) {
+        if let (0, 0..BY_ONE) = (follow.then, hi - lo) {
             let mut n = t.len();
             while let Some(&c) = n.checked_sub(1).and_then(|n| t.get(n)) {
                 n -= 1;
@@ -2892,8 +2891,24 @@ pub(super) fn last_place(
             }
             return None;
         }
+        if can_be_at(follow, second(reg, follow), str, hi, right_range) {
+            return Some(hi);
+        }
     }
     last_place_far(reg, follow, str, lo, hi, right_range)
+}
+
+/// `last_place` for `run`, which would have too few registers with it in there.
+#[inline(never)]
+fn last_place_apart(
+    reg: &Regex,
+    follow: &Follow,
+    str: &[u8],
+    lo: usize,
+    hi: usize,
+    right_range: usize,
+) -> Option<usize> {
+    last_place(reg, follow, str, lo, hi, right_range)
 }
 
 /// `last_place` for all others.
@@ -2907,14 +2922,7 @@ fn last_place_far(
     right_range: usize,
 ) -> Option<usize> {
     let then = second(reg, follow);
-    let can = |p: usize| {
-        can_follow(follow, str, p, right_range)
-            // a byte that is not ASCII can be a character for the loop, and only a part of one for
-            // what comes after it
-            && then.is_none_or(|then| {
-                str.get(p).is_none_or(|&c| c >= 0x80) || can_then(then, str, p + 1, right_range)
-            })
-    };
+    let can = |p: usize| can_be_at(follow, then, str, p, right_range);
     let near = lo.max((hi + 1).saturating_sub(BY_ONE));
     if let Some(p) = (near..=hi).rev().find(|&p| can(p)) {
         return Some(p);
@@ -2929,6 +2937,24 @@ fn last_place_far(
         (None, Some(t)) => crate::simd::rfind(&follow.set, &t[..near - lo]).map(|p| lo + p),
         (Some(then), Some(t)) => crate::simd::rfind_pair(&follow.set, then, t).map(|p| lo + p),
     }
+}
+
+/// Whether what `follow` is of can succeed at `p`, a place that a loop has come to, by the byte
+/// there and the one after it.
+#[inline(always)]
+fn can_be_at(
+    follow: &Follow,
+    then: Option<&BitSet>,
+    str: &[u8],
+    p: usize,
+    right_range: usize,
+) -> bool {
+    can_follow(follow, str, p, right_range)
+        // a byte that is not ASCII can be a character for the loop, and only a part of one for
+        // what comes after it
+        && then.is_none_or(|then| {
+            str.get(p).is_none_or(|&c| c >= 0x80) || can_then(then, str, p + 1, right_range)
+        })
 }
 
 /// Whether what `follow` is of can succeed at `p`, by the byte there.

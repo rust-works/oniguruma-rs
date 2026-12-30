@@ -669,6 +669,12 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
             () => {{
                 if MODE >= Mode::ALL {
                     let found = loop {
+                        let mut at = Way {
+                            n_back,
+                            height,
+                            others,
+                            least,
+                        };
                         let found = go_back::<MODE>(
                             reg,
                             str,
@@ -676,11 +682,10 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             &mut counts,
                             &mut calls,
                             back,
-                            &mut n_back,
-                            &mut height,
-                            &mut others,
-                            &mut least,
+                            &mut at,
                         );
+                        (n_back, height) = (at.n_back, at.height);
+                        (others, least) = (at.others, at.least);
                         if MODE == Mode::ALL {
                             break found;
                         }
@@ -1953,7 +1958,10 @@ fn skip_to_two(reg: &Regex, lazy: &Lazy, str: &[u8], mut s: usize) -> usize {
 /// Goes back to the last place from which there is another way, and undoes what has been done
 /// since. Returns where to go on, or `None` if there is none.
 #[allow(clippy::too_many_arguments)]
-// locals of `run`, its one caller, and to stay in registers
+// locals of `run`, its one caller, and to stay in registers.
+// The entries that are there most of the time are seen to here. From the first of another kind on
+// it is for a function that is not inlined: with it in here `run` has too few registers for its main
+// loop, and coming back here from it costs calls more.
 // it has many callers, whose frame would be too much for a small stack without optimization
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn go_back<const MODE: u8>(
@@ -1963,11 +1971,122 @@ fn go_back<const MODE: u8>(
     counts: &mut [u32; MOST_REPEATS],
     calls: &mut Calls,
     back: &mut [Back],
-    n_back: &mut usize,
-    height: &mut u32,
-    others: &mut u64,
-    least: &mut u64,
+    at: &mut Way,
 ) -> Option<(usize, usize)> {
+    loop {
+        let k = at.n_back.checked_sub(1)?;
+        let e = *back.get(k)?;
+        if e.kind == ALT {
+            at.n_back = k;
+            at.height = e.height;
+            at.others += 1;
+            if MODE == Mode::KNOWN {
+                at.least += 1;
+            }
+            return Some((e.a, e.b));
+        }
+        match e.kind & KIND {
+            RUN => {
+                let (addr, follow, each) = loop_at(reg, e.a)?;
+                let (lo, hi) = (e.b, e.c);
+                let place = last_place(reg, follow, str, lo, hi, str.len());
+                let passed = place.map_or(hi - lo + 1, |p| hi - p) as u64;
+                let fails = passed * u64::from(follow.fails) + u64::from(place.is_some());
+                at.others += fails;
+                if MODE == Mode::KNOWN {
+                    at.least += fails;
+                }
+                at.n_back = k;
+                let Some(p) = place else {
+                    // what the last failure leaves
+                    if follow.mem_end != 0 {
+                        mem[follow.mem_end as usize][1] = lo;
+                    }
+                    continue;
+                };
+                at.height = e.height;
+                if p > lo {
+                    // no more than there are bytes
+                    at.height += (p - lo) as u32 * each;
+                    if let Some(e) = back.get_mut(k) {
+                        e.c = p - 1;
+                    }
+                    at.n_back = k + 1;
+                }
+                return Some((e.a.wrapping_add_signed(addr as isize), p));
+            }
+            // `run` sees to it
+            FAILED => {
+                at.n_back = k;
+                return None;
+            }
+            RUN_CHARS | PEEK => break,
+            _ => undo(&e, mem, counts, calls),
+        }
+        at.n_back = k;
+    }
+    let (found, way) = go_back_far::<MODE>(reg, str, mem, counts, calls, back, *at);
+    *at = way;
+    found
+}
+
+/// Of the loop at `i`: where it goes on, by what, and how many entries each of its places has.
+#[inline(always)]
+fn loop_at(reg: &Regex, i: usize) -> Option<(i32, &Follow, u32)> {
+    Some(match reg.ops.get(i)? {
+        Op::PushLoop { addr, follow } | Op::PushOrJumpLoop { addr, follow, .. } => {
+            (*addr, follow, 1)
+        }
+        Op::AnyCharStar { follow } | Op::AnyCharMlStar { follow } => (1, follow, 1),
+        Op::RepeatOne { addr, follow, .. } => (*addr, follow, 2),
+        _ => return None,
+    })
+}
+
+/// How far `run` has come, of what a failure changes.
+#[derive(Clone, Copy)]
+struct Way {
+    /// The entries of `back`, and of C's stack at the most.
+    n_back: usize,
+    height: u32,
+    /// The choices that push nothing in the end, and how often C has gone back at least.
+    others: u64,
+    least: u64,
+}
+
+/// `go_back`, for entries of all kinds. `at` is passed by value, so that it need not be in memory in `run`.
+#[allow(clippy::too_many_arguments)] // as above
+#[inline(never)]
+fn go_back_far<const MODE: u8>(
+    reg: &Regex,
+    str: &[u8],
+    mem: &mut [[usize; 2]],
+    counts: &mut [u32; MOST_REPEATS],
+    calls: &mut Calls,
+    back: &mut [Back],
+    mut at: Way,
+) -> (Option<(usize, usize)>, Way) {
+    let found = go_back_to::<MODE>(reg, str, mem, counts, calls, back, &mut at);
+    (found, at)
+}
+
+#[allow(clippy::too_many_arguments)] // as above
+#[inline(always)]
+fn go_back_to<const MODE: u8>(
+    reg: &Regex,
+    str: &[u8],
+    mem: &mut [[usize; 2]],
+    counts: &mut [u32; MOST_REPEATS],
+    calls: &mut Calls,
+    back: &mut [Back],
+    at: &mut Way,
+) -> Option<(usize, usize)> {
+    let Way {
+        n_back,
+        height,
+        others,
+        least,
+    } = at;
     loop {
         let k = n_back.checked_sub(1)?;
         let e = back.get_mut(k)?;
@@ -1985,14 +2104,7 @@ fn go_back<const MODE: u8>(
             // `run` sees to it
             FAILED => return None,
             RUN | RUN_CHARS => {
-                let (addr, follow, each) = match reg.ops.get(e.a)? {
-                    Op::PushLoop { addr, follow } | Op::PushOrJumpLoop { addr, follow, .. } => {
-                        (*addr, follow, 1)
-                    }
-                    Op::AnyCharStar { follow } | Op::AnyCharMlStar { follow } => (1, follow, 1),
-                    Op::RepeatOne { addr, follow, .. } => (*addr, follow, 2),
-                    _ => return None,
-                };
+                let (addr, follow, each) = loop_at(reg, e.a)?;
                 let (lo, hi) = (e.b, e.c);
                 let (place, passed) = if e.kind == RUN {
                     let place = last_place(reg, follow, str, lo, hi, str.len());
