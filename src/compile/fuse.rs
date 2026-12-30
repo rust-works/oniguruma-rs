@@ -695,6 +695,9 @@ impl Program {
         };
         another(another(i)?)?;
 
+        // the first branch that has a byte gets it, the last one what is left at the end
+        let mut by_byte = [u8::MAX; CHAR_MAP_SIZE];
+        let mut left = [!0; BITSET_REAL_SIZE];
         let mut branches = [Next(0); MOST];
         let mut last = 0;
         let mut at = i;
@@ -704,9 +707,28 @@ impl Program {
             let Some(&Op::Push { addr }) = self.ops.get(at) else {
                 break;
             };
-            if addr <= 0 || last + 1 == MOST || self.ops.get(at + 1).and_then(first_bytes).is_none()
-            {
+            if addr <= 0 || last + 1 == MOST {
                 break;
+            }
+            match self.ops.get(at + 1) {
+                Some(&Op::Str1 { c, .. }) => {
+                    let to = &mut by_byte[usize::from(c)];
+                    *to = (*to).min(last as u8);
+                    bitset_clear_bit(&mut left, u32::from(c));
+                }
+                op => {
+                    let Some(set) = op.and_then(first_bytes) else {
+                        break;
+                    };
+                    for (w, (left, bits)) in left.iter_mut().zip(set).enumerate() {
+                        let mut bits = bits & *left;
+                        *left &= !bits;
+                        while bits != 0 {
+                            by_byte[w * 32 + bits.trailing_zeros() as usize] = last as u8;
+                            bits &= bits - 1;
+                        }
+                    }
+                }
             }
             last += 1;
             at = target(at, addr, self.ops.len())?;
@@ -714,25 +736,13 @@ impl Program {
         if last < 2 {
             return None;
         }
-        let mut table = Box::new(AltTable {
-            by_byte: [last as u8; CHAR_MAP_SIZE],
-            branches: branches[..=last].to_vec(),
-        });
-        // the first branch that has a byte gets it
-        let mut left = [!0; BITSET_REAL_SIZE];
-        for (j, b) in branches[..last].iter().enumerate() {
-            let body = self.ops.get(i.wrapping_add_signed(b.steps() + 1));
-            let set = body.and_then(first_bytes)?;
-            for (w, (left, bits)) in left.iter_mut().zip(set).enumerate() {
-                let mut bits = bits & *left;
-                *left &= !bits;
-                while bits != 0 {
-                    table.by_byte[w * 32 + bits.trailing_zeros() as usize] = j as u8;
-                    bits &= bits - 1;
-                }
-            }
+        for j in &mut by_byte {
+            *j = (*j).min(last as u8);
         }
-        Some(table)
+        Some(Box::new(AltTable {
+            by_byte,
+            branches: branches[..=last].to_vec(),
+        }))
     }
 
     /// What the matcher's unchecked accesses rest on: every operation it can go to from
