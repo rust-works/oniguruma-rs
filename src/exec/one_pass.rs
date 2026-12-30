@@ -286,6 +286,14 @@ struct Count {
     most: u64,
 }
 
+/// An attempt of `Mode::KNOWN` that goes back or round a loop more often than this is left to
+/// `match_at`: so often for each backtrack that C may make and for each place of the text, and in any
+/// case. This is only a net for a fault: `Count::least` is all that C has made, so the attempt ends before,
+/// at C's limit. If it were too small, one could go on for as many steps as the cube of the length. What a
+/// loop goes through at once is not counted: C goes through that too, and often more than once.
+const MOST_STEPS: u64 = 4;
+const LEAST_STEPS: u64 = 4096;
+
 /// More than any count gets to by single steps, so that adding these does not overflow.
 const MOST_COUNTED: u64 = 1 << 60;
 /// How many times fewer the backtracks counted have to be than what C may make.
@@ -554,8 +562,13 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
         let mut before = 0;
         let mut least = 0u64;
         let mut high = 0u32;
+        // and how often it has gone back or round a loop, and may
+        let mut steps = 0u64;
+        let mut most_steps = 0;
         if MODE == Mode::KNOWN {
             known.open.clear();
+            most_steps = bounds.backtracks.saturating_add(end as u64);
+            most_steps = most_steps.saturating_mul(MOST_STEPS).max(LEAST_STEPS);
         }
 
         // An operation fails: there is another way, or that is all.
@@ -604,6 +617,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                         // more than enough to be sure of it
                         if least > bounds.backtracks.saturating_add(2) {
                             return ONIGERR_RETRY_LIMIT_IN_MATCH_OVER as isize;
+                        }
+                        // rounds of a loop as well; from one failure to the next these come to an end
+                        steps += 1;
+                        if steps > most_steps {
+                            return LEFT;
                         }
                     } else {
                         returns += 1;
@@ -674,11 +692,22 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
         }};
     }
 
-        // A way that C has pushed and that has failed at once, where only `KNOWN` counts that.
+        // Ways that C has pushed and that have failed at once, where only `KNOWN` counts that,
         macro_rules! failed {
             ($n:expr) => {
                 if MODE == Mode::KNOWN {
-                    others += $n;
+                    let n: u64 = $n;
+                    others += n;
+                    least += n;
+                }
+            };
+        }
+        // and where all do.
+        macro_rules! failed_for_all {
+            ($n:expr) => {
+                others += $n;
+                if MODE == Mode::KNOWN {
+                    least += $n;
                 }
             };
         }
@@ -728,6 +757,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                 before = i;
                 if is_back {
                     // Round a loop, or after a failure.
+                    steps += 1;
                     if i < known.from {
                         return LEFT;
                     }
@@ -1020,7 +1050,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                 }
                 Op::PushPopLoop { addr } => {
                     (s, _) = body_run(ops.get(i + 1), enc, str, s);
-                    others += 1;
+                    failed_for_all!(1);
                     i = i.wrapping_add_signed(*addr as isize);
                 }
                 Op::PushOrJumpLoop { addr, c, .. } => {
@@ -1119,7 +1149,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                         s += 1;
                         i = after(i, *next);
                     } else {
-                        others += 1;
+                        failed_for_all!(1);
                         i = i.wrapping_add_signed(*addr as isize);
                     }
                 }
@@ -1193,7 +1223,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                                 s += 2;
                                 i = after(i + 1, *next);
                             } else {
-                                others += 1;
+                                failed_for_all!(1);
                                 i = exit;
                             }
                             continue;
@@ -1209,11 +1239,12 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                             i += 1;
                         }
                     } else {
-                        others += if MODE == Mode::KNOWN {
+                        let fails = if MODE == Mode::KNOWN {
                             u64::from(first.fails)
                         } else {
                             1
                         };
+                        failed_for_all!(fails);
                         i = exit;
                     }
                 }
@@ -1225,7 +1256,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool>(
                     } else {
                         last
                     };
-                    others += j as u64;
+                    failed_for_all!(j as u64);
                     if MODE != Mode::NONE && j < last {
                         other_way!(after(i, branches[j + 1]));
                     }
@@ -1592,6 +1623,9 @@ fn go_back<const MODE: u8>(
                     continue;
                 };
                 *others += 1;
+                if MODE == Mode::KNOWN {
+                    *least += 1;
+                }
                 *height = e.height;
                 if p > lo {
                     // no more than there are bytes

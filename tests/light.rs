@@ -5,7 +5,10 @@
 //! both, so each pattern is run with and without it. The answers have to be the same, and so has
 //! whether a limit stops the search.
 
-use oniguruma_rs::types::{ONIG_OPTION_CAPTURE_GROUP, ONIG_OPTION_FIND_LONGEST};
+use oniguruma_rs::error::ONIGERR_RETRY_LIMIT_IN_MATCH_OVER;
+use oniguruma_rs::types::{
+    ONIG_OPTION_CAPTURE_GROUP, ONIG_OPTION_FIND_LONGEST, ONIG_OPTION_IGNORECASE,
+};
 use oniguruma_rs::{Regex, Scratch, Span};
 
 type Found = Result<Option<Vec<Span>>, i32>;
@@ -601,4 +604,21 @@ fn random_recursion() {
         }
     }
     assert!(compiled > 500, "{compiled}");
+}
+
+/// Loops that can share out a run in many ways. From the second search on, the matcher that remembers
+/// what has failed once took steps by the cube of the length for this, where C ends soon at its limit.
+/// That gave the right answer, but on a text as long as this one it took far too long to wait for.
+#[test]
+#[cfg_attr(miri, ignore = "long texts")]
+fn loops_that_share_a_run() {
+    let options = ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_IGNORECASE;
+    let re = Regex::new(br"\w+a{10,}\w+ab", options).unwrap();
+    let subject = [b'a'; 20_000];
+    let mut scratch = Scratch::new();
+    scratch.set_retry_limit_in_match(5000);
+    for _ in 0..4 {
+        let found = search(&re, &mut scratch, &subject, 0);
+        assert_eq!(found, Err(ONIGERR_RETRY_LIMIT_IN_MATCH_OVER));
+    }
 }
