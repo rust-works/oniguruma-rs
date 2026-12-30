@@ -1330,6 +1330,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                 Op::PushLazy { addr, next, lazy } if MODE != Mode::NONE => {
                     let first = &lazy.first;
                     let fails = u64::from(first.fails);
+                    // for certain at least one, as `first` may say more than there are
+                    let least_fails = if lazy.is_exact { fails } else { 1 };
                     let by_character = i.wrapping_add_signed(*addr as isize);
                     if lazy.after.steps() == 0 {
                         let mut e = skip_to(&lazy.stop, str, s);
@@ -1340,9 +1342,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             // what these leave of the groups is as what comes next leaves it
                             others += (e - s) as u64 * fails;
                             if MODE == Mode::KNOWN {
-                                // C comes back once or more for each, and with `least` too small
-                                // an attempt goes on for long that can no longer be of use
-                                least += (e - s) as u64;
+                                // with `least` too small an attempt goes on for long that can no
+                                // longer be of use
+                                least += (e - s) as u64 * least_fails;
                             }
                             s = e;
                         }
@@ -1374,7 +1376,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     }
                     others += fails;
                     if MODE == Mode::KNOWN {
-                        least += 1;
+                        least += least_fails;
                     }
                     lazy_groups(lazy, mem, &counts, s);
                     if !takes {
@@ -1386,7 +1388,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         let (e, passed, can) = lazy_run(reg, body, first, str, s, end);
                         others += passed as u64 * fails;
                         if MODE == Mode::KNOWN {
-                            least += passed as u64;
+                            least += passed as u64 * least_fails;
                         }
                         s = e;
                         if can {
