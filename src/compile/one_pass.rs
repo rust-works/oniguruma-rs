@@ -1615,6 +1615,9 @@ fn takes_code(op: &Op, code: OnigCodePoint) -> bool {
 mod tests {
     extern crate std;
 
+    use alloc::boxed::Box;
+    use alloc::rc::Rc;
+
     use super::*;
     use crate::compile::{onig_new, Regex};
     use crate::exec::{onig_search_with_param, MatchParam};
@@ -1625,10 +1628,17 @@ mod tests {
     std::thread_local! {
         /// How long the next `hold_up` is, or 0 for never.
         static DELAY: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        /// What other threads do during the next `hold_up`.
+        static MEANWHILE: core::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { core::cell::Cell::new(None) };
     }
 
-    /// Before each store of what has been found: here a thread can be held up, for up to 30 us.
+    /// Before each store of what has been found: here a thread can be held up, for up to 30 us, or
+    /// until others have done something.
     pub(super) fn hold_up() {
+        if let Some(others) = MEANWHILE.take() {
+            others();
+        }
         let x = DELAY.get();
         if x != 0 {
             DELAY.set(x.wrapping_mul(1_103_515_245).wrapping_add(12345) | 1);
@@ -1655,46 +1665,148 @@ mod tests {
         (how.load(Relaxed), start.load(Relaxed), sets)
     }
 
-    /// The work of threads that were held up, one after they have seen that nothing was there, in
-    /// each order, with that of others in between.
+    /// What a thread does with a program, and how it is held up: at its store until all that
+    /// follow have done theirs, or not at all.
+    type Step = (fn(&Regex), bool);
+
+    const STEPS: [Step; 6] = [
+        (short_search, true),
+        (short_search, false),
+        (long_search, true),
+        (long_search, false),
+        (look_for_first, true),
+        (look_for_first, false),
+    ];
+
+    fn short_search(re: &Regex) {
+        re.one_pass(1);
+    }
+
+    fn long_search(re: &Regex) {
+        re.one_pass(LONG);
+    }
+
+    fn look_for_first(re: &Regex) {
+        re.first_of_attempts();
+    }
+
+    /// A program, what it has to come to, and what it has come to so far.
+    struct Watched {
+        re: Regex,
+        want: (u32, u32, [BitSet; 2]),
+        so_far: core::cell::Cell<(u32, u32)>,
+    }
+
+    impl Watched {
+        /// Each word is as it was, or has gone from nothing to its one value.
+        fn check(&self, order: usize) {
+            let (how, start, _) = found(&self.re);
+            let before = self.so_far.replace((how, start));
+            let is_good =
+                |before, now, want| now == want || now == Found::NEW && before == Found::NEW;
+            assert!(
+                is_good(before.0, how, self.want.0) && is_good(before.1, start, self.want.1),
+                "{order}: {before:x?}, then {how:x} {start:x}"
+            );
+        }
+    }
+
+    /// Does `n` steps, which `order` has the numbers of.
+    fn go(x: &Rc<Watched>, order: usize, n: u32) {
+        if n == 0 {
+            return;
+        }
+        let (step, is_held_up) = STEPS[order % STEPS.len()];
+        let rest = order / STEPS.len();
+        if is_held_up {
+            let y = Rc::clone(x);
+            MEANWHILE.set(Some(Box::new(move || go(&y, rest, n - 1))));
+        }
+        step(&x.re);
+        x.check(order);
+        // that has not happened if there was nothing to store
+        match MEANWHILE.take() {
+            Some(others) => others(),
+            None if !is_held_up => go(x, rest, n - 1),
+            None => {}
+        }
+        x.check(order);
+    }
+
+    /// Threads that see that nothing is there, and store what they have found only after others
+    /// have been there: all orders of a few of them.
     #[test]
     fn a_late_store_takes_nothing_back() {
         // with a `First` and without, of a line, and one without the light matcher
-        for pattern in ["[ab]0", "\\d+\\w", "^a", "a*", "(?i:k)|.", "abc"] {
-            let steps: [fn(&Regex); 4] = [
-                |re| re.one_pass.is_used.store(true, Relaxed),
-                |re| {
-                    re.look_for_one_pass(LONG);
-                },
-                |re| {
-                    re.note_first();
-                },
-                |re| {
-                    re.one_pass(1);
-                    re.first_of_attempts();
-                },
-            ];
+        let patterns = ["\\d+\\w", "[ab]0", "^a", "a*", "(?i:k)|.", "abc"];
+        let (patterns, n) = if cfg!(miri) {
+            (&patterns[..1], 2)
+        } else {
+            (&patterns[..], 5)
+        };
+        for pattern in patterns {
             let done = regex(pattern);
             done.one_pass(LONG);
             done.first_of_attempts();
             let want = found(&done);
             assert!(want.0 != Found::NEW && want.1 != Found::NEW);
-            for order in 0..steps.len().pow(5) {
-                let re = regex(pattern);
-                let mut rest = order;
-                for _ in 0..5 {
-                    let before = found(&re);
-                    steps[rest % steps.len()](&re);
-                    rest /= steps.len();
-                    let now = found(&re);
-                    // each goes from nothing to the one value, and stays there
-                    assert!(before.0 == Found::NEW || before.0 == now.0);
-                    assert!(before.1 == Found::NEW || before.1 == now.1);
-                }
-                re.one_pass(LONG);
-                re.first_of_attempts();
-                assert_eq!(found(&re), want, "{pattern} {order}");
+            for order in 0..STEPS.len().pow(n) {
+                let x = Rc::new(Watched {
+                    re: regex(pattern),
+                    want,
+                    so_far: Default::default(),
+                });
+                go(&x, order, n);
+                x.re.one_pass(LONG);
+                x.re.first_of_attempts();
+                assert_eq!(found(&x.re), want, "{pattern} {order}");
             }
+        }
+    }
+
+    /// Who sees that it has been looked for `First` sees all of its sets.
+    ///
+    /// Only Miri shows a store or a load of `start` with too weak an order, and only if nothing else
+    /// orders the threads: `-Zmiri-address-reuse-cross-thread-rate=0`.
+    #[test]
+    fn readers_get_whole_sets() {
+        for pattern in ["\\d+\\w", "[ab]0"] {
+            let done = regex(pattern);
+            done.one_pass(LONG);
+            let want = done.first_of_attempts().map(|f| [f.set(0), f.set(1)]);
+            assert!(want.is_some());
+            for _ in 0..if cfg!(miri) { 20 } else { 200 } {
+                let re = regex(pattern);
+                std::thread::scope(|scope| {
+                    for _ in 0..2 {
+                        scope.spawn(|| {
+                            while !re.has_looked_for_first() {
+                                std::thread::yield_now();
+                            }
+                            let got = re.first_of_attempts().map(|f| [f.set(0), f.set(1)]);
+                            assert_eq!(got, want, "{pattern}");
+                        });
+                    }
+                    scope.spawn(|| {
+                        re.one_pass(LONG);
+                        re.first_of_attempts();
+                    });
+                });
+            }
+        }
+    }
+
+    /// Without the mode for it an attempt would be left to the other matcher at a condition that
+    /// stands alone, `(?(1))`. That finds the same, so that only the mode shows it.
+    #[test]
+    fn a_condition_alone_needs_its_mode() {
+        for pattern in ["(a)(?(1))b", "(?(1))b(a)"] {
+            let re = regex(pattern);
+            assert!(re
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::BackrefCheck { .. })));
+            assert_eq!(re.how(), "SOME", "{pattern}");
         }
     }
 
