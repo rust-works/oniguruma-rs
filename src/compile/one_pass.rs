@@ -5,7 +5,7 @@ use core::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
-use super::fuse::{first_bytes, next_of, takes_one, target, OTHER_ROOM};
+use super::fuse::{first_bytes, next_of, only, takes_one, target, OTHER_ROOM};
 use super::{CheckPositionType, Literal, Next, Op, OptimizeType, Program, NOT_FIRST_MATCH};
 use crate::enc::unicode::words_below_256;
 use crate::enc::Encoding;
@@ -1449,12 +1449,6 @@ fn by_lead_byte<'a>(x: &Start<'a>) -> Start<'a> {
         }
     }
     Start { set, ..*x }
-}
-
-fn only(c: u8) -> BitSet {
-    let mut set = BitSet::default();
-    bitset_set_bit(&mut set, u32::from(c));
-    set
 }
 
 fn have_byte_in_common(a: &Start<'_>, b: &Start<'_>) -> bool {

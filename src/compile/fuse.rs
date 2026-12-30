@@ -15,7 +15,7 @@ pub(super) const OTHER_ROOM: u16 = 3;
 
 /// The set of `c` alone. Made as a whole: it is mostly read at once, and a processor lets a read of
 /// all wait for a write to a part of it just before.
-fn only(c: u8) -> BitSet {
+pub(super) fn only(c: u8) -> BitSet {
     core::array::from_fn(|w| u32::from(w == usize::from(c / 32)) << (c % 32))
 }
 
