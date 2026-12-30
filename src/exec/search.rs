@@ -637,7 +637,9 @@ pub fn onig_search_with_param(
             && mp.guess.is_good()
         {
             // else it may not, in text that is not well-formed
-            let past = (start + reg.dist_max as usize).saturating_add(4);
+            let past = start
+                .saturating_add(reg.dist_max as usize)
+                .saturating_add(4);
             if str[start..past.min(str.len())].is_ascii() {
                 let area = Area {
                     from: start,
