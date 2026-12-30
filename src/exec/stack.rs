@@ -105,8 +105,21 @@ impl fmt::Debug for Stack {
 /// `ALLOCA_PTR_NUM_LIMIT`.
 const ALLOCA_PTR_NUM_LIMIT: usize = 50;
 
-/// How many entries of the buffer are filled at a time.
+/// How many entries of the buffer are filled at first. Most searches need no more, and an allocator
+/// has room of this size, 1024 bytes, at hand more often than for all that C has on its stack.
+const FIRST_FILL: usize = 32;
+
+/// How many are filled at a time after that.
 const FILL_STEP: usize = 1024;
+
+/// Up to where a buffer is filled next of which `n` entries are filled.
+fn next_fill(n: usize) -> usize {
+    if n < FIRST_FILL {
+        FIRST_FILL
+    } else {
+        n.saturating_add(FILL_STEP)
+    }
+}
 
 impl Stack {
     /// `MATCH_ARG_INIT`, and what `STACK_INIT` does the first time.
@@ -202,7 +215,7 @@ impl Stack {
             }
         }
         if self.top >= self.buf.len() {
-            let n = self.cap.clamp(self.top + 1, self.top + FILL_STEP);
+            let n = self.cap.clamp(self.top + 1, next_fill(self.top));
             if self.buf.try_reserve(n - self.buf.len()).is_err() {
                 self.match_end();
                 return Err(ONIGERR_MEMORY);
@@ -248,6 +261,42 @@ mod tests {
             assert_eq!(stack.grow(1, limit), Ok(()));
             stack.top = 1;
             assert_eq!(stack.grow(usize::MAX, limit), Err(error));
+        }
+    }
+
+    /// The matcher writes `buf[top]` unasked after `grow`, and below `lim` without calling it.
+    #[test]
+    fn grow_makes_room_for_the_next_entry_and_leaves_the_size_to_c() {
+        for limit in [0, 7, 100, 161, 5000] {
+            for ptr_num in [0, ALLOCA_PTR_NUM_LIMIT + 1] {
+                let mut stack = Stack::default();
+                stack.search_start(ptr_num);
+                stack.match_start();
+                assert_eq!(stack.lim, 0);
+                // C's stack of the same history, which has all its entries from the start
+                let mut c = stack.clone();
+                for top in 0..3000 {
+                    stack.top = top;
+                    c.top = top;
+                    let full = top >= c.cap;
+                    let of_c = if full { c.double(limit) } else { Ok(()) };
+                    if top >= stack.lim {
+                        assert_eq!(stack.grow(1, limit), of_c, "limit {limit}, top {top}");
+                    } else {
+                        assert!(!full, "limit {limit}, top {top}");
+                    }
+                    assert_eq!(stack.cap, c.cap, "limit {limit}, top {top}");
+                    if of_c.is_err() {
+                        break;
+                    }
+                    assert!(top < stack.buf.len(), "limit {limit}, top {top}");
+                    assert!(stack.lim <= stack.buf.len(), "limit {limit}, top {top}");
+                    assert!(stack.buf.len() <= stack.cap.max(top + 1));
+                }
+                stack.match_end();
+                stack.search_end(ptr_num);
+                assert_eq!(stack.kept(), Some((c.cap, ptr_num)));
+            }
         }
     }
 }
