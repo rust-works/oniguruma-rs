@@ -1280,7 +1280,10 @@ impl Compiler<'_, '_> {
         let mut next = Some(node);
         while let Some(n) = next {
             let car = self.env.tree[n].cons().car;
-            self.tune_tree(car, state)?;
+            // of these only a string with other cases has something to do
+            if !self.env.tree[car].is_plain() || is_real_ignorecase(&self.env.tree[car]) {
+                self.tune_tree(car, state)?;
+            }
             if let Some(prev) = prev {
                 self.tune_next(prev, car)?;
             }

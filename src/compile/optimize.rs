@@ -756,6 +756,22 @@ impl Compiler<'_, '_> {
         }
     }
 
+    /// The length that `optimize_nodes` finds for a string or a class.
+    fn plain_len(&self, node: NodeId) -> Option<MinMaxLen> {
+        let enc = self.reg.enc;
+        let (min, max) = match &self.env.tree[node].kind {
+            NodeKind::String(s) => (s.s.len(), s.s.len()),
+            NodeKind::CClass(cc) if cc.mbuf.is_none() && !cc.is_not() => (1, 1),
+            NodeKind::CClass(_) => (enc.min_enc_len(), enc.max_enc_len()),
+            NodeKind::Ctype(_) => (enc.min_enc_len(), enc.max_enc_len()),
+            _ => return None,
+        };
+        Some(MinMaxLen {
+            min: min as OnigLen,
+            max: max as OnigLen,
+        })
+    }
+
     fn optimize_list(&mut self, node: NodeId, opt: &mut OptNode, mm: MinMaxLen) -> Result<(), i32> {
         let mut pos = mm;
         let mut spare = self.take_spare();
@@ -872,8 +888,19 @@ impl Compiler<'_, '_> {
         }
 
         let body = self.body(node)?;
-        self.optimize_nodes(body, opt, mm)?;
-        let len = opt.len;
+        // only the length is needed of what may not be there
+        let plain_len = if lower > 0 {
+            None
+        } else {
+            self.plain_len(body)
+        };
+        let len = match plain_len {
+            Some(len) => len,
+            None => {
+                self.optimize_nodes(body, opt, mm)?;
+                opt.len
+            }
+        };
 
         if lower > 0 {
             if lower > 1 && opt.sb.len > 0 && opt.sb.reach_end {

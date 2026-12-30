@@ -170,7 +170,9 @@ impl Compiler<'_, '_> {
                 if let Some(p) = prev.take() {
                     self.check_valid_string(p)?;
                 }
-                self.reduce_string_list(curr)?;
+                if !self.env.tree[curr].is_plain() {
+                    self.reduce_string_list(curr)?;
+                }
                 prev_node = cell;
             }
         }
