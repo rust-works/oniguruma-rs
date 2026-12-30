@@ -262,3 +262,44 @@ fn lead_bytes_are_those_of_members() {
         }
     }
 }
+
+/// Whatever ranges there are, and in whatever order: the same as from one lead byte at a time.
+#[test]
+fn lead_bytes_are_those_found_one_by_one() {
+    let one_by_one = |ranges: &[OnigCodePoint]| {
+        let mut leads = [0u32; 4];
+        for r in ranges[1..].as_chunks::<2>().0 {
+            for (first, n, shift) in [(0xc0, 32, 6), (0xe0, 16, 12), (0xf0, 5, 18)] {
+                for lead in (0..n).filter(|&i| r[0] >> shift <= i && i <= r[1] >> shift) {
+                    let bit = first - 0x80 + lead;
+                    leads[bit as usize / 32] |= 1 << (bit % 32);
+                }
+            }
+        }
+        leads
+    };
+    let ends = [
+        0u32, 0x3f, 0x40, 0x7f, 0x80, 0x7bf, 0x7ff, 0x800, 0xfff, 0x1000, 0x1fff, 0x2000,
+    ]
+    .into_iter()
+    .chain([
+        0xf000, 0xffff, 0x1_0000, 0x3_ffff, 0x4_0000, 0x13_ffff, 0x14_0000,
+    ])
+    .chain([0x7fff_ffff, u32::MAX]);
+    let all: Vec<[u32; 2]> = ends
+        .clone()
+        .flat_map(|a| ends.clone().map(move |b| [a, b]))
+        .filter(|[a, b]| a <= b)
+        .collect();
+    let step = if cfg!(miri) { 17 } else { 1 };
+    for a in all.iter().step_by(step) {
+        for b in all.iter().step_by(step) {
+            let list = [2, a[0], a[1], b[0], b[1]];
+            assert_eq!(
+                Ranges::from(&list[..]).lead_bytes(),
+                one_by_one(&list),
+                "{list:x?}"
+            );
+        }
+    }
+}

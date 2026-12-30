@@ -414,12 +414,20 @@ impl Ranges {
     /// of a `BitSet`: also in a form that is longer than it has to be.
     pub(crate) fn lead_bytes(&self) -> [u32; 4] {
         let mut bytes = 0u128;
+        // the characters that a lead byte of three stands for: one of four stands for many times
+        // that, so that another range in the same ones adds nothing
+        let mut done = u32::MAX;
         for r in self.ranges[1..].as_chunks::<2>().0 {
+            if r[1] >> 12 == done && r[0] >> 12 == done && r[0] >= 0x800 {
+                continue;
+            }
+            done = r[1] >> 12;
             // the first of those for 2, 3 and 4 bytes, how many there are, and what each stands for
             for (first, n, shift) in [(0xc0, 32, 6), (0xe0, 16, 12), (0xf0, 5, 18)] {
                 let [from, to] = r.map(|code| code >> shift);
-                for lead in from..=to.min(n - 1) {
-                    bytes |= 1 << (first - 0x80 + lead);
+                let to = to.min(n - 1);
+                if from <= to {
+                    bytes |= u128::from((2u64 << to) - (1 << from)) << (first - 0x80);
                 }
             }
         }
