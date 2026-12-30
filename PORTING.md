@@ -102,6 +102,8 @@ On Linux, with gcc:
 - `--primed` with any of those: each match parameter has the stack of a search before. A light matcher is tried in some places only then.
 - `--state` with any of those: also what a search leaves in the match parameter for the next one, the size of the stack that is kept.
   A search that answers without an attempt where C makes one, or makes one where C does not, differs in nothing else.
+- `PORT_TARGET=i686-unknown-linux-musl` before any of those: the port with addresses of 32 bits, against the same C. An operation is 60
+  bytes there and not 64, and only what is on 32 bits shows a step that counts on the latter.
 - `cargo +nightly fuzz run diff`: port and C in one process, on inputs that coverage of the port guides (`fuzz/src/lib.rs` has
   how bytes become patterns). `cargo +nightly fuzz run search` is the port alone under AddressSanitizer.
 - `tools/bench.py`: the speed of both. A change to `src/exec/vm.rs` wants a run before and after.

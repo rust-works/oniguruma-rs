@@ -17,6 +17,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'target', 'reference')
 
 
+def port(name):
+    """The port's program: for the target of Cargo that `PORT_TARGET` names, if it does. The reference stays as it is."""
+    return os.path.join(ROOT, 'target', os.environ.get('PORT_TARGET', ''), 'release', 'examples', name)
+
+
 def build(name):
     subprocess.run([os.path.join(ROOT, 'tools', 'build_reference.sh')], check=True)
     subprocess.run(['gcc', '-std=gnu17', '-O1', '-g', '-Wall', '-Itools/c', '-Ireference/src',
@@ -25,7 +30,8 @@ def build(name):
     # Overflow is a bug in the port even where the answer happens to agree.
     env = dict(os.environ, CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS='true',
                CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS='true')
-    subprocess.run(['cargo', 'build', '-q', '--release', '--example', name], cwd=ROOT,
+    target = ['--target', os.environ['PORT_TARGET']] if os.environ.get('PORT_TARGET') else []
+    subprocess.run(['cargo', 'build', '-q', '--release', '--example', name, *target], cwd=ROOT,
                    check=True, env=env)
 
 
@@ -57,7 +63,7 @@ def main():
     all_cases = list(cases(args.count, args.seed))
     lines = ['%s %d %d %s\n' % (e, o, d, p.hex() or '-') for e, o, d, p in all_cases]
     c = run(os.path.join(OUT, name), lines)
-    rs = run(os.path.join(ROOT, 'target', 'release', 'examples', name), lines)
+    rs = run(port(name), lines)
 
     crashes, diffs, trees, codes = [], [], 0, set()
     for case, a, b in zip(all_cases, c, rs):

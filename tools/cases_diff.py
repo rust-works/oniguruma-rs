@@ -13,7 +13,7 @@ import os
 import subprocess
 import sys
 
-from parse_diff import build
+from parse_diff import build, port
 from search_diff import OUT, ROOT
 
 
@@ -58,8 +58,8 @@ def main():
     for name, lines, ways in sets:
         for args in ways:
             c = results(os.path.join(OUT, 'search_dump'), lines, args)
-            port = results(os.path.join(ROOT, 'target', 'release', 'examples', 'search_dump'), lines, args)
-            diffs = [x for x in zip(lines, c, port) if x[1] != x[2]]
+            rs = results(port('search_dump'), lines, args)
+            diffs = [x for x in zip(lines, c, rs) if x[1] != x[2]]
             bad += len(diffs)
             refused = sum(a == 'E' for a in c)
             print('%s%s: %d cases, %d refused by onig_new, %d differences'

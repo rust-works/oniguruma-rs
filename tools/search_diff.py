@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 from gen_patterns import cases as compile_cases
-from parse_diff import build
+from parse_diff import build, port
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'target', 'reference')
@@ -289,7 +289,7 @@ def main():
     lines = ['%s %d %d %d %d %d %d %s %s\n' % (c[:7] + (c[7].hex() or '-', c[8].hex() or '-'))
              for c in all_cases]
     c = run(os.path.join(OUT, 'search_dump'), lines, 120, extra)
-    rs = run(os.path.join(ROOT, 'target', 'release', 'examples', 'search_dump'), lines, 300, extra)
+    rs = run(port('search_dump'), lines, 300, extra)
 
     crashes, diffs, refused, searches, matches, errors = [], [], 0, 0, 0, {}
     for case, a, b in zip(all_cases, c, rs):
