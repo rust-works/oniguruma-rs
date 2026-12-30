@@ -150,8 +150,8 @@ pub(crate) struct Compiler<'a, 'p> {
     pub(crate) re: &'a mut Program,
     /// `UnsetAddrList`: the index of an `OP_CALL` and the group it calls.
     pub(crate) unset_addr_list: Vec<(usize, NodeId)>,
-    /// One that is not in use, for the next that is needed.
-    spare_opt: Option<Box<optimize::OptNode>>,
+    /// Those that are not in use, for the next that are needed.
+    spare_opt: Option<Box<optimize::Spare>>,
 }
 
 /// `onig_new`: compiles `pattern`. A `parse_depth_limit` of 0 is the default
