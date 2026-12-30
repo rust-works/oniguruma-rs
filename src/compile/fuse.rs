@@ -256,6 +256,14 @@ impl Program {
                 (lazy.mem_start, lazy.if_below) = (0, None);
             }
         }
+        // where nothing is known of what comes next, it is only more work than a `Push`
+        for op in &mut self.ops {
+            if let Op::PushLazy { addr, lazy, .. } = op {
+                if lazy.first.set == [!0; BITSET_REAL_SIZE] && lazy.first.at_end {
+                    *op = Op::Push { addr: *addr };
+                }
+            }
+        }
     }
 
     /// `first`, and the bytes after the first character without which it fails, if whatever takes

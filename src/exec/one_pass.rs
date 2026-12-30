@@ -19,7 +19,7 @@ use super::vm::{
     step_cclass_not, step_mb, step_mix, step_other, step_word, string_cmp_ic, Ascii, ASCII_ALL,
     ASCII_NOT_NEWLINE, MAX_NEST_LEVEL,
 };
-use super::{fill, stack::INVALID, Region};
+use super::{fill, search::remembers_later, stack::INVALID, Region};
 use crate::compile::{
     First, Follow, Lazy, Mode, Next, OnePass, Op, Regex, TextSegmentBoundaryType, MOST_LOOKED_AT,
     MOST_REPEATS, MOST_TRIED, MOST_TRIED_OPS,
@@ -416,8 +416,8 @@ pub(super) struct Light<'a> {
     pub(super) keep: usize,
     /// `OnePass::most`, if it is known and no attempt comes near to a limit, or -1.
     most: isize,
-    /// Whether `remember` is to do it. Else it leaves it to `match_at`.
-    remembers: bool,
+    /// That of the search, for `remembers_later`.
+    match_stack_limit: u32,
 }
 
 /// The places after that of an attempt, for one that fails to go on with. Where many fail soon, that
@@ -451,7 +451,7 @@ impl<'a> Light<'a> {
         mem: &'a mut [[usize; 2]],
         work: &'a mut Work,
         bounds: Bounds,
-        remembers: bool,
+        match_stack_limit: u32,
     ) -> Self {
         Light {
             reg,
@@ -461,7 +461,7 @@ impl<'a> Light<'a> {
             bounds,
             best: (ONIG_MISMATCH as isize, 0),
             most: -1,
-            remembers,
+            match_stack_limit,
             keep: INVALID,
         }
     }
@@ -529,10 +529,10 @@ impl<'a> Light<'a> {
     }
 
     /// After `OFTEN`: the attempt at `start` once more, with what has failed remembered, and how to
-    /// make those after it.
+    /// make those after it. Not if `general_search` is to go on first, unless it is `at_once`.
     #[cold]
     #[inline(never)]
-    pub(super) fn remember(&mut self, start: usize) -> (isize, Attempt) {
+    pub(super) fn remember(&mut self, start: usize, at_once: bool) -> (isize, Attempt) {
         let is_longest = self.reg.options & ONIG_OPTION_FIND_LONGEST != 0;
         let attempt = match (self.reg.enc, is_longest) {
             (Encoding::Utf8, false) => run::<true, { Mode::KNOWN }, false, false>,
@@ -541,7 +541,8 @@ impl<'a> Light<'a> {
             (Encoding::Ascii, true) => longest::<false, { Mode::KNOWN }>,
         };
         let Work { back, known } = &mut *self.work;
-        if self.remembers && known.start(self.reg, self.str, back) {
+        let is_now = at_once || !remembers_later(self.reg, self.match_stack_limit);
+        if is_now && known.start(self.reg, self.str, back) {
             (attempt(self, start, None), attempt)
         } else {
             (LEFT, attempt)
@@ -1383,9 +1384,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         lazy_groups(lazy, mem, &counts, s);
                         fail!();
                     } else {
-                        let step = ops
-                            .get(by_character)
-                            .and_then(|body| step_one(body, enc, str, s));
+                        // no closure: with one, `s` would be in memory for all operations
+                        let step = match ops.get(by_character) {
+                            Some(body) => step_one(body, enc, str, s),
+                            None => None,
+                        };
                         match step {
                             Some(e) => s = e,
                             None => fail!(),

@@ -75,7 +75,7 @@ impl OnePass {
     }
 
     /// Whether what a match ends with is the end, nothing else narrows where one can start, and the
-    /// first match ends a search: what the optimization finds, if there is one, is where one starts.
+    /// first match ends a search: what the optimization finds, and there is one, is where one starts.
     #[inline(always)]
     pub(crate) fn is_to_end(self) -> bool {
         self.0 & Found::TO_END != 0
@@ -358,7 +358,7 @@ impl Program {
                     let ends_at_first = anchor == 0 && is_first;
                     let is_to_end = matches!(anchor, ANCR_END_BUF | ANCR_SEMI_END_BUF)
                         && is_first
-                        && (self.optimize == OptimizeType::None || self.finds_start());
+                        && self.finds_start();
                     let is_simple = ends_at_first
                         && (self.optimize == OptimizeType::None || self.finds_start());
                     let is_near = ends_at_first

@@ -2822,6 +2822,32 @@ pub(super) fn last_place(
     hi: usize,
     right_range: usize,
 ) -> Option<usize> {
+    // most are short, and nothing is to be kept for a call
+    if follow.then == 0 && hi < right_range && hi.wrapping_sub(lo) < BY_ONE {
+        if let Some(t) = str.get(lo..=hi) {
+            let mut n = t.len();
+            while let Some(&c) = n.checked_sub(1).and_then(|n| t.get(n)) {
+                n -= 1;
+                if bitset_at(&follow.set, u32::from(c)) {
+                    return Some(lo + n);
+                }
+            }
+            return None;
+        }
+    }
+    last_place_far(reg, follow, str, lo, hi, right_range)
+}
+
+/// `last_place` for all others.
+#[inline(never)]
+fn last_place_far(
+    reg: &Regex,
+    follow: &Follow,
+    str: &[u8],
+    lo: usize,
+    hi: usize,
+    right_range: usize,
+) -> Option<usize> {
     let then = second(reg, follow);
     let can = |p: usize| {
         can_follow(follow, str, p, right_range)

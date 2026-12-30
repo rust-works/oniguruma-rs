@@ -119,22 +119,18 @@ fn find_exact(
         .min(text_range)
         .checked_sub(text)?;
     let hay = &str[text..text + places + target.len() - 1];
-    if places > WORD {
-        return find_exact_far(target, pair, hay, text);
-    }
-    find_exact_near(target, hay, places).map(|at| text + at)
-}
-
-/// The rest of it, out of the way: it needs more registers.
-#[inline(never)]
-fn find_exact_far(target: &[u8], pair: (u8, u8), hay: &[u8], text: usize) -> Option<usize> {
-    if let (&[c], Some(near)) = (target, hay.first_chunk()) {
+    let at = if places <= WORD {
+        find_exact_near(target, hay, places)?
+    } else if let (&[c], Some(near)) = (target, hay.first_chunk()) {
         // it often is one of the next
-        if let Some(at) = first_of(u64::from_le_bytes(*near), c) {
-            return Some(text + at);
+        match first_of(u64::from_le_bytes(*near), c) {
+            Some(at) => at,
+            None => simd::find_exact(target, pair, hay)?,
         }
-    }
-    simd::find_exact(target, pair, hay).map(|at| text + at)
+    } else {
+        simd::find_exact(target, pair, hay)?
+    };
+    Some(text + at)
 }
 
 /// The same where `\z` or `\Z` comes after it, for a search from `start`.
@@ -521,14 +517,6 @@ pub fn onig_search_with_param(
     } else {
         None
     };
-    if let Some(way) = one_pass {
-        if way.is_to_end() && start < range {
-            let region = region.as_deref_mut();
-            if let Some(found) = light_to_end(reg, str, start, region, mp, way) {
-                return found;
-            }
-        }
-    }
     // Where only the one at the start of the text can match, and there is a stack from a search
     // before, a search that fails leaves nothing. The attempt can then as well be made as looking
     // whether what it needs is there, unless it could go back and try more. Not if what is needed
@@ -625,6 +613,14 @@ pub fn onig_search_with_param(
                 general_search(reg, str, &area, region, option, mp, is_plain, left_at)
             }
         };
+    }
+    if let Some(way) = one_pass {
+        if way.is_to_end() && start < range {
+            let region = region.as_deref_mut();
+            if let Some(found) = light_to_end(reg, str, start, region, mp, way) {
+                return found;
+            }
+        }
     }
     // Where there may be a match right at the start, to see that is less than to look where the
     // optimization finds the first. If there is one, it does find it. If there is none, it was for
@@ -993,17 +989,15 @@ fn light_to_end(
         data_range: end,
         places: None,
     };
-    let mut then = Then::Go;
-    if reg.optimize != OptimizeType::None {
-        let Some(p) = find_start(reg, str, from, range) else {
-            return Some(Ok(None));
-        };
-        area.places = Some(LowHigh { low: p, high: p });
-        from = p;
-        if p + 1 == range {
-            then = Then::Stop;
-        }
-    }
+    let Some(at) = find_start(reg, str, from, range) else {
+        return Some(Ok(None));
+    };
+    area.places = Some(LowHigh { low: at, high: at });
+    let then = if at + 1 == range {
+        Then::Stop
+    } else {
+        Then::Go
+    };
     debug_assert!(
         match apply_anchor(reg, str, start, end) {
             Anchored::Range(s, e) => (s, e) == (area.start, range),
@@ -1018,7 +1012,7 @@ fn light_to_end(
         region.as_deref_mut(),
         mp,
         way,
-        Some(from),
+        Some(at),
         then,
     );
     Some(match found {
@@ -1063,8 +1057,8 @@ fn light_first(
     let bounds = Bounds::new(way, first_cap, mp.retry_limit_in_match, area.from);
     let n = reg.num_mem as usize + 1;
     make_room(&mut mp.mem, n);
-    let remembers = !remembers_later(reg, mp);
-    let mut light = Light::new(reg, str, &mut mp.mem[..n], &mut mp.light, bounds, remembers);
+    let limit = mp.match_stack_limit;
+    let mut light = Light::new(reg, str, &mut mp.mem[..n], &mut mp.light, bounds, limit);
     let run = light.attempt(way);
     let mut any = at.is_some();
     let first = at.map(|s| run(&mut light, s, None));
@@ -1073,7 +1067,7 @@ fn light_first(
         _ if then == Then::Forget => return Err(0),
         (Some(mut r), Some(s)) if then == Then::Stop => {
             if r == one_pass::OFTEN {
-                (r, _) = light.remember(s);
+                (r, _) = light.remember(s, false);
             }
             // an error can be told
             let is_known = r >= 0 || r == ONIG_MISMATCH as isize;
@@ -1136,12 +1130,13 @@ fn put_match(region: &mut Region, mem: &[[usize; 2]], keep: usize, s: usize, r: 
 /// is quicker, where the light matcher goes back often. Not where an attempt that is broken off
 /// leaves something else than C: the limit of the stack can make it smaller, and the region.
 #[inline(always)]
-fn remembers_later(reg: &Regex, mp: &MatchParam) -> bool {
-    mp.match_stack_limit == 0
+pub(super) fn remembers_later(reg: &Regex, match_stack_limit: u32) -> bool {
+    match_stack_limit == 0
         && reg.options & (ONIG_OPTION_FIND_LONGEST | ONIG_OPTION_FIND_NOT_EMPTY) == 0
 }
 
-/// How many backtracks the attempts of `general_search` may make before what fails is remembered,
+/// How many backtracks the attempts of `general_search` may make before what fails is remembered:
+/// no more than a short search is worth,
 const FEW_BACKTRACKS: u64 = 256;
 /// and how many more for each byte that they have got on by.
 const BACKTRACKS_BY_PLACE: u64 = 32;
@@ -1163,10 +1158,11 @@ fn search_and_remember(
     let first_cap = mp.stack.first_cap(ptr_num);
     let bounds = Bounds::new(way, first_cap, mp.retry_limit_in_match, area.from);
     let n = reg.num_mem as usize + 1;
-    let mut light = Light::new(reg, str, &mut mp.mem[..n], &mut mp.light, bounds, true);
+    let limit = mp.match_stack_limit;
+    let mut light = Light::new(reg, str, &mut mp.mem[..n], &mut mp.light, bounds, limit);
     // which makes room
     light.attempt(way);
-    let (mut r, run) = light.remember(at);
+    let (mut r, run) = light.remember(at, true);
     let mut s = at;
     if r == ONIG_MISMATCH as isize {
         let starts = if has_room_for_first(mp.retry_limit_in_match, first_cap) {
@@ -1244,7 +1240,7 @@ fn general_search(
     // where the attempts start that are not known to fail
     left_at: usize,
 ) -> Result<Option<usize>, i32> {
-    if is_plain && area.start < area.range && remembers_later(reg, mp) {
+    if is_plain && area.start < area.range && remembers_later(reg, mp.match_stack_limit) {
         let way = reg.one_pass(str.len()).filter(|way| way.is_known());
         if let Some(way) = way {
             return search_by_turns(reg, str, area, region, mp, way, left_at);
@@ -1515,14 +1511,41 @@ fn next_start(first: &First<'_>, enc: Encoding, str: &[u8], mut s: usize, range:
     if first.of_line {
         return next_start_of_line(first, enc, str, s, range);
     }
-    if s >= range || first.is_at(&str[s..]) {
-        return s;
-    }
-    s = after(enc, str, s);
-    if s < range {
-        s = next_start_after(first, enc, str, s, range);
+    while s < range && !first.is_at(&str[s..]) {
+        s = if str[s] < 0x80 {
+            // by itself, as most text is only that, and it takes less
+            let p = next_ascii_start(first, str, s + 1, range);
+            // but for the last byte it has been looked at
+            if p >= range || str[p] < 0x80 && p + 1 < str.len() {
+                return p;
+            }
+            p
+        } else {
+            next_start_after(first, enc, str, s + enc.mbc_enc_len(str, s), range)
+        };
     }
     s
+}
+
+/// A place from `s` on, or `range`, before which there are only ASCII characters where no attempt
+/// can come to anything.
+fn next_ascii_start(first: &First<'_>, str: &[u8], s: usize, range: usize) -> usize {
+    const NEAR: usize = 8;
+
+    let near = range.min(s + NEAR);
+    for p in s..near {
+        if str[p] >= 0x80 || first.is_at(&str[p..]) {
+            return p;
+        }
+    }
+    if near == range {
+        return range;
+    }
+    let mut set = first.set(0);
+    set[4..].fill(!0);
+    // with the byte after the last place, if there is one
+    let hay = &str[near..str.len().min(range + 1)];
+    near + simd::find_pair(&set, &first.set(1), hay).unwrap_or(hay.len() - 1)
 }
 
 /// Where the character at `s` ends, without a call for an ASCII one.
@@ -1570,9 +1593,9 @@ fn next_start_of_line(
     s
 }
 
-/// `next_start` for more than one character: a few of them one after another, and then the next
-/// place with the bytes for it wherever it is, if going from character to character gets there, as
-/// in `map_search`.
+/// `next_start` in text with characters that are not ASCII: a few of them one after another, and
+/// then the next place with the bytes for it wherever it is, if going from character to character
+/// gets there, as in `map_search`.
 fn next_start_after(
     first: &First<'_>,
     enc: Encoding,
@@ -1679,20 +1702,11 @@ fn search_range(reg: &Regex, str: &[u8], range: usize) -> usize {
 /// The first places that the optimization finds for a forward search, if any.
 #[inline(always)]
 fn first_places(reg: &Regex, str: &[u8], start: usize, range: usize) -> Option<LowHigh> {
-    let places = first_places_or_none(reg, str, start, range);
-    (places.high != NONE).then_some(places)
-}
-
-/// The same, in two registers, with `NONE` for `high`. An `Option` comes back in memory, and to read it at once in other
-/// pieces than it was written in takes about as long as a short search.
-#[inline(never)]
-fn first_places_or_none(reg: &Regex, str: &[u8], start: usize, range: usize) -> LowHigh {
-    let places = if reg.finds_start() {
+    if reg.finds_start() {
         find_start(reg, str, start, range).map(|p| LowHigh { low: p, high: p })
     } else {
         forward_search(reg, str, start, search_range(reg, str, range))
-    };
-    places.unwrap_or(LowHigh { low: 0, high: NONE })
+    }
 }
 
 /// Whether the optimization lets C make an attempt at `start`, for a forward search from there: to
@@ -1789,7 +1803,7 @@ fn light_search(
                 None => run(light, s, None),
             };
             if r == one_pass::OFTEN {
-                (r, run) = light.remember(s);
+                (r, run) = light.remember(s, false);
             }
             (r, s)
         });
@@ -1839,7 +1853,7 @@ fn light_search(
         };
         if r == one_pass::OFTEN {
             n = MANY;
-            (r, run) = light.remember(more.at.get());
+            (r, run) = light.remember(more.at.get(), false);
         }
         (r, more.at.get())
     })
