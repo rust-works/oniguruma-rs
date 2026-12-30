@@ -322,17 +322,24 @@ pub fn onig_is_error_code_needs_param(code: i32) -> bool {
 
 /// The message of `code`, byte for byte as `onig_error_code_to_str` writes it: a long name is cut
 /// at 27 bytes, which may split a UTF-8 character, and marked with `...`. `einfo` is used only
-/// by the codes that quote a name. The result may hold NUL bytes from the name.
+/// by the codes that quote a name. The result may hold NUL bytes from the name. It is empty if there
+/// is no memory for it.
 pub fn onig_error_code_to_str(code: i32, einfo: Option<&OnigErrorInfo>) -> Vec<u8> {
     let format = onig_error_code_to_format(code).as_bytes();
+    let mut out = Vec::new();
     if !onig_is_error_code_needs_param(code) {
-        return format.to_vec();
+        if out.try_reserve_exact(format.len()).is_ok() {
+            out.extend_from_slice(format);
+        }
+        return out;
     }
     // to_ascii, for an encoding whose minimum character length is one.
     let par = einfo.map_or(&[][..], |e| &e.par[..]);
     let len = par.len().min(MAX_ERROR_PAR_LEN - 3);
 
-    let mut out = Vec::with_capacity(ONIG_MAX_ERROR_MESSAGE_LEN);
+    if out.try_reserve_exact(ONIG_MAX_ERROR_MESSAGE_LEN).is_err() {
+        return out;
+    }
     let mut i = 0;
     while i < format.len() {
         if format[i] == b'%' {

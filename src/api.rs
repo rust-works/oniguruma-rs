@@ -6,7 +6,7 @@ use core::fmt;
 
 use crate::compile;
 use crate::enc::Encoding;
-use crate::error::onig_error_code_to_str;
+use crate::error::{onig_error_code_to_format, onig_error_code_to_str};
 use crate::exec::{onig_name_to_backref_number, onig_search_with_param, MatchParam, Region};
 use crate::syntax::ONIG_SYNTAX_PERL_NG;
 use crate::types::*;
@@ -23,7 +23,8 @@ pub struct Error {
     /// One of [`codes`](crate::codes), or the code of a `(*ERROR{-n})` in the pattern.
     pub code: i32,
     /// The message `onig_error_code_to_str` writes. It is bytes because a message that quotes a
-    /// name can cut it inside a multibyte character; `Display` replaces what is not UTF-8.
+    /// name can cut it inside a multibyte character; `Display` replaces what is not UTF-8. It is
+    /// empty if there was no memory for it, and `Display` then writes what the code stands for.
     pub message: Vec<u8>,
 }
 
@@ -38,6 +39,9 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.message.is_empty() {
+            return f.write_str(onig_error_code_to_format(self.code));
+        }
         for chunk in self.message.utf8_chunks() {
             f.write_str(chunk.valid())?;
             if !chunk.invalid().is_empty() {
@@ -140,13 +144,19 @@ impl Regex {
     ///
     /// # Errors
     ///
-    /// A limit that was reached (see [`Scratch`]), or a `(*ERROR)` in the pattern.
+    /// A limit that was reached (see [`Scratch`]), a `(*ERROR)` in the pattern, or no memory
+    /// ([`ONIGERR_MEMORY`](crate::codes::ONIGERR_MEMORY)).
     pub fn search(&self, subject: &[u8], start: usize) -> Result<Option<Vec<Span>>, Error> {
         let mut scratch = Scratch::new();
         if !self.search_in(&mut scratch, subject, start)? {
             return Ok(None);
         }
-        Ok(Some((0..scratch.len()).map(|i| scratch.span(i)).collect()))
+        let mut spans = Vec::new();
+        if spans.try_reserve_exact(scratch.len()).is_err() {
+            return Err(Error::from_code(ONIGERR_MEMORY));
+        }
+        spans.extend((0..scratch.len()).map(|i| scratch.span(i)));
+        Ok(Some(spans))
     }
 
     /// [`search`](Self::search) into `scratch`, which a loop of searches reuses: `true` when it
