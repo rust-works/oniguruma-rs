@@ -80,18 +80,18 @@ impl Regex {
         options: OnigOptionType,
         parse_depth_limit: u32,
     ) -> Result<Self, Error> {
-        compile::onig_new(
+        compile::onig_new_as(
             pattern,
             options,
             Encoding::Utf8,
             &ONIG_SYNTAX_PERL_NG,
             parse_depth_limit,
+            |re| Self { re },
+            |e| Error {
+                code: e.code,
+                message: e.message(),
+            },
         )
-        .map(|re| Self { re })
-        .map_err(|e| Error {
-            code: e.code,
-            message: e.message(),
-        })
     }
 
     /// The number of capture groups, not counting the whole match.
