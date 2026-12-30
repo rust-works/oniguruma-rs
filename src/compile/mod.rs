@@ -670,6 +670,18 @@ mod tests {
         }
     }
 
+    /// The only way to a `Regex` is by what `verify` says.
+    #[test]
+    fn verified_refuses_what_verify_refuses() {
+        let reg = onig_reg_init(0, 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG).unwrap();
+        for (op, is_right) in [(Op::Jump { addr: 1 }, true), (Op::Jump { addr: 2 }, false)] {
+            let mut p = Program::empty(&reg);
+            p.ops = [op, Op::End].to_vec();
+            let is_made = Regex::verified(p, |_| (), || ()).is_ok();
+            assert_eq!(is_made, is_right);
+        }
+    }
+
     #[test]
     fn verify_wants_an_end() {
         let reg = onig_reg_init(0, 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG).unwrap();

@@ -335,3 +335,76 @@ fn a_long_greedy_loop_meets_the_limits_of_its_rounds() {
     assert_eq!(run("\\A[ab]*", &subject[..319], 10_000, 200), Ok(true));
     assert_eq!(run("\\A[ab]*", &subject[..320], 10_000, 200), Err(-15));
 }
+
+fn span_at_first(pattern: &str, subject: &str) -> Option<(usize, usize)> {
+    let re = Regex::new(pattern.as_bytes(), 0).unwrap_or_else(|e| panic!("{pattern}: {e}"));
+    let mut scratch = Scratch::new();
+    match re
+        .search_in(&mut scratch, subject.as_bytes(), 0)
+        .map_err(|e| e.code)
+    {
+        Ok(true) => scratch.span(0),
+        Ok(false) => None,
+        Err(code) => panic!("{pattern} {subject:?}: {code}"),
+    }
+}
+
+/// What is known of a match before the search must not hold anything of the part before it. Where
+/// it does, the text is taken to need more than it does. `tools/cases/search_hints.txt` compares
+/// the same and more with C.
+#[test]
+fn a_part_that_is_not_looked_into_leaves_no_hint_of_the_one_before() {
+    for (pattern, subject, want) in [
+        // a group that is reached for the sixth time
+        (
+            "\\g<i>\\g<i>\\g<i>\\g<i>\\g<i>\\Z(?<i>[ab\n])",
+            "-ababa\n",
+            Some((1, 7)),
+        ),
+        (
+            "\\g<i>\\g<i>\\g<i>\\g<i>\\g<i>xyz(?<i>[ab])",
+            "-abababxyzb",
+            Some((2, 11)),
+        ),
+        // none, or perhaps none, of it
+        ("xyz(?<n>abc){0}[a-c]", "-xyzb", Some((1, 5))),
+        ("xyz(?:abc|bd)*[a-c]", "-xyzb", Some((1, 5))),
+        ("xyz[ab]*c", "-xyzc", Some((1, 5))),
+        // with one of two ways, and with nothing where there is no second
+        ("xyz(?((?=a))ab|cd)", "-xyzcd", Some((1, 6))),
+        ("xyz(?((?=a))ab|xy)", "-xyzab", Some((1, 6))),
+        ("xyz(?((?=a))ab)", "-xyz", Some((1, 4))),
+        // a class of characters of more than a byte
+        ("[^a]?xyz", "éxyz", Some((0, 5))),
+        ("[^a]?[^b]?xyz", "ééxyz", Some((0, 7))),
+        // the string after something else has other cases too
+        ("[0-9](?i:abc)", "-1aBC", Some((1, 5))),
+        ("(?i:[0-9]k)", "1\u{212a}", Some((0, 4))),
+    ] {
+        assert_eq!(span_at_first(pattern, subject), want, "{pattern}");
+    }
+}
+
+/// An alternation goes to the first branch that can start with the byte, and on from there.
+#[test]
+fn an_alternation_takes_the_first_branch_that_matches() {
+    let sets: [&[&str]; 6] = [
+        &["[ab]x", "ay", "bz", "[a-d]w"],
+        &["ax", "[ab]y", "az", "b"],
+        &["a", "[ab]x", "ay", "[^a]z"],
+        &["[^ab]x", "a", "é", "[a-z]w"],
+        &["ax", "bx", "cx", "", "ay"],
+        &["\\wx", "a", "\\W", "d"],
+    ];
+    for branches in sets {
+        let all = format!("\\A(?:{})", branches.join("|"));
+        for first in ["a", "b", "c", "d", "é", "-", "\0", "~"] {
+            for second in ["", "x", "y", "z", "w"] {
+                let subject = format!("{first}{second}");
+                let one = |b: &&str| span_at_first(&format!("\\A(?:{b})"), &subject);
+                let want = branches.iter().find_map(one);
+                assert_eq!(span_at_first(&all, &subject), want, "{all} {subject:?}");
+            }
+        }
+    }
+}

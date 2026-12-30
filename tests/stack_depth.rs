@@ -78,7 +78,7 @@ fn nested_conditionals() {
     deepest("if-then", |n| {
         format!("(a){}", nest("(?(1)b", "c", "|d)", n))
     });
-    deepest("if-condition", |n| nest("(?(?=", "a", ")b|c)", n));
+    deepest("if-condition", |n| nest("(?((?=", "a", "))b|c)", n));
 }
 
 #[test]
