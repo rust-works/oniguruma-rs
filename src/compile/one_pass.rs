@@ -297,6 +297,21 @@ impl Look {
         }
     }
 
+    /// For the operation before the one looked at: all but `last` is as it was at first.
+    fn start_again(&mut self) {
+        let Look {
+            left,
+            depth,
+            room,
+            has_group,
+            has_ways,
+            is_loop_by_character,
+            last: _,
+        } = self;
+        (*left, *depth, *room) = (MOST_LOOKED_AT, 0, 0);
+        (*has_group, *has_ways, *is_loop_by_character) = (false, false, false);
+    }
+
     fn push(&mut self, n: u32) {
         self.depth += n;
         self.room = self.room.max(self.depth);
@@ -615,18 +630,14 @@ impl Program {
         // the next byte has decided already.
         let mut has_table = false;
         let mut has_loop_by_character = false;
-        let mut last = None;
+        let mut look = Look::new();
         for i in (0..self.ops.len()).rev() {
-            let mut look = Look {
-                last,
-                ..Look::new()
-            };
+            look.start_again();
             if !self.is_decided(i, &mut look) {
                 return None;
             }
             has_table |= matches!(self.ops[i], Op::PushTable { .. });
             has_loop_by_character |= look.is_loop_by_character;
-            last = look.last;
             room = room.max(look.room);
             has_ways |= look.has_ways
                 || matches!(
