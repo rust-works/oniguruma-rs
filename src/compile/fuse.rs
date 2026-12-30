@@ -131,8 +131,10 @@ impl Program {
     /// matcher goes on without dispatching. It moves no operation, and what the matcher finds,
     /// the backtracks it counts and the stack it uses stay the same.
     pub(super) fn specialize(&mut self) {
-        for i in 0..self.ops.len() {
-            self.skip_jump(i);
+        for i in 1..self.ops.len() {
+            if matches!(self.ops[i], Op::Jump { .. }) {
+                self.skip_jump(i - 1);
+            }
         }
         // but for those of the loops that are made one operation
         let has_pop = (0..self.ops.len()).any(|i| {
@@ -476,15 +478,11 @@ impl Program {
         Some(first)
     }
 
-    /// An operation that a `Jump` follows goes to where that leads.
+    /// The operation at `i`, which a `Jump` follows, goes to where that leads.
     fn skip_jump(&mut self, i: usize) {
         /// Jumps can go round in a circle.
         const MOST: usize = 4;
 
-        // without one, it goes on to the next operation, as it was made
-        if !matches!(self.ops.get(i + 1), Some(Op::Jump { .. })) {
-            return;
-        }
         let mut to = i + 1;
         for _ in 0..MOST {
             match self.ops.get(to) {
