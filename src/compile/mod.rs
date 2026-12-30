@@ -459,7 +459,9 @@ impl Compiler<'_, '_> {
 
         self.set_optimize_info_from_tree(root)?;
 
-        self.re.ops = Vec::with_capacity(16);
+        // The `Regex` keeps the room; 8 are enough for most short patterns.
+        let room = if self.env.pattern.len() > 8 { 16 } else { 8 };
+        self.re.ops = Vec::with_capacity(room);
         self.compile_tree(root)?;
         if self.env.keep_num > 0 {
             self.add_op(|| Op::UpdateVar {
