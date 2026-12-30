@@ -13,41 +13,33 @@ const ASCII_WORD: [u32; 4] = [0, 0x03ff_0000, 0x87ff_fffe, 0x07ff_fffe];
 /// How many entries the way that `other` of `Op::PushSet` is about can push before it fails.
 pub(super) const OTHER_ROOM: u16 = 3;
 
+/// The set of `c` alone. Made as a whole: it is mostly read at once, and a processor lets a read of
+/// all wait for a write to a part of it just before.
+fn only(c: u8) -> BitSet {
+    core::array::from_fn(|w| u32::from(w == usize::from(c / 32)) << (c % 32))
+}
+
 /// The bytes that `op` can succeed on, and maybe others, if it is one that fails on some: it then
 /// looks at the byte before it does anything else.
 pub(super) fn first_bytes(op: &Op) -> Option<BitSet> {
     /// All bytes that are not ASCII, for the characters that they are part of.
     const OTHERS: BitSet = [0, 0, 0, 0, !0, !0, !0, !0];
 
-    let mut set = BitSet::default();
-    match op {
-        Op::Str1 { c, .. } | Op::Str2 { c, .. } => bitset_set_bit(&mut set, u32::from(*c)),
-        Op::Str { s, .. } => bitset_set_bit(&mut set, u32::from(*s.first()?)),
-        Op::CClass { bs, .. } => set = *bs,
-        Op::CClassMix { bs, .. } => {
-            set = *bs;
-            for (w, o) in set.iter_mut().zip(OTHERS) {
-                *w |= o;
-            }
-        }
-        Op::CClassMb { .. } => set = OTHERS,
-        Op::CClassNot { bs, .. } => set = bs.map(|w| !w),
-        Op::CClassMixNot { bs, .. } => {
-            for ((w, o), b) in set.iter_mut().zip(OTHERS).zip(bs) {
-                *w = !b | o;
-            }
-        }
-        Op::Word { .. } | Op::WordAscii => {
-            set = OTHERS;
-            set[..4].copy_from_slice(&ASCII_WORD);
-        }
-        Op::NoWord | Op::NoWordAscii => {
-            set = OTHERS;
-            set[..4].copy_from_slice(&ASCII_WORD.map(|w| !w));
-        }
+    let with_others = |set: BitSet| core::array::from_fn(|w| set[w] | OTHERS[w]);
+    let not = |set: &BitSet| set.map(|w| !w);
+    let word = |not: u32| core::array::from_fn(|w| ASCII_WORD.get(w).map_or(!0, |set| set ^ not));
+    Some(match op {
+        Op::Str1 { c, .. } | Op::Str2 { c, .. } => only(*c),
+        Op::Str { s, .. } => only(*s.first()?),
+        Op::CClass { bs, .. } => *bs,
+        Op::CClassMix { bs, .. } => with_others(*bs),
+        Op::CClassMb { .. } => OTHERS,
+        Op::CClassNot { bs, .. } => not(bs),
+        Op::CClassMixNot { bs, .. } => with_others(not(bs)),
+        Op::Word { .. } | Op::WordAscii => word(0),
+        Op::NoWord | Op::NoWordAscii => word(!0),
         _ => return None,
-    }
-    Some(set)
+    })
 }
 
 /// Whether `op` is one that takes a character, for the loops that do so themselves.
