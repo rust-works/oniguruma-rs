@@ -1082,6 +1082,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                 Op::Jump { addr } => i = i.wrapping_add_signed(*addr as isize),
 
                 Op::Call { addr } if MODE == Mode::ALL && NEST => {
+                    if pushed as u64 + others >= bounds.choices {
+                        // It would be left in the end, as neither of them ever gets smaller here.
+                        // With many calls that is late, and `match_at` does all of it again.
+                        return LEFT;
+                    }
                     if calls.depth == MAX_NEST_LEVEL {
                         fail!();
                     }
