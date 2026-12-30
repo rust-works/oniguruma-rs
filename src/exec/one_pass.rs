@@ -1339,6 +1339,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         if e != s {
                             // what these leave of the groups is as what comes next leaves it
                             others += (e - s) as u64 * fails;
+                            if MODE == Mode::KNOWN {
+                                // C comes back once or more for each, and with `least` too small
+                                // an attempt goes on for long that can no longer be of use
+                                least += (e - s) as u64;
+                            }
                             s = e;
                         }
                     }
@@ -1368,6 +1373,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         continue;
                     }
                     others += fails;
+                    if MODE == Mode::KNOWN {
+                        least += 1;
+                    }
                     lazy_groups(lazy, mem, &counts, s);
                     if !takes {
                         fail!();
@@ -1377,6 +1385,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     } else if let (0, Some(body)) = (lazy.after.steps(), ops.get(by_character)) {
                         let (e, passed, can) = lazy_run(reg, body, first, str, s, end);
                         others += passed as u64 * fails;
+                        if MODE == Mode::KNOWN {
+                            least += passed as u64;
+                        }
                         s = e;
                         if can {
                             continue;
