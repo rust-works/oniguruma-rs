@@ -787,9 +787,21 @@ impl Compiler<'_, '_> {
     }
 
     fn optimize_list(&mut self, node: NodeId, opt: &mut OptNode, mm: MinMaxLen) -> Result<(), i32> {
-        let mut pos = mm;
         let mut spare = self.take_spare();
-        let xo = &mut spare.opt;
+        self.optimize_list_with(node, opt, mm, &mut spare.opt)?;
+        self.give_back(spare);
+        Ok(())
+    }
+
+    /// `optimize_list`, with `xo` for its elements.
+    fn optimize_list_with(
+        &mut self,
+        node: NodeId,
+        opt: &mut OptNode,
+        mm: MinMaxLen,
+        xo: &mut OptNode,
+    ) -> Result<(), i32> {
+        let mut pos = mm;
         let mut next = Some(node);
         while let Some(n) = next {
             let c = self.env.tree[n].cons();
@@ -798,7 +810,6 @@ impl Compiler<'_, '_> {
             concat_left_node_opt_info(self.reg.enc, opt, xo);
             next = c.cdr;
         }
-        self.give_back(spare);
         Ok(())
     }
 
@@ -1066,7 +1077,13 @@ impl Compiler<'_, '_> {
     /// `set_optimize_info_from_tree`.
     pub(super) fn set_optimize_info_from_tree(&mut self, root: NodeId) -> Result<(), i32> {
         let mut opt = OptNode::default();
-        self.optimize_nodes(root, &mut opt, MinMaxLen::default())?;
+        if self.env.tree[root].is_list() {
+            // most are, and need no other than this one
+            let mut xo = OptNode::default();
+            self.optimize_list_with(root, &mut opt, MinMaxLen::default(), &mut xo)?;
+        } else {
+            self.optimize_nodes(root, &mut opt, MinMaxLen::default())?;
+        }
         self.spare_opt = None;
 
         self.re.anchor = opt.anc.left
