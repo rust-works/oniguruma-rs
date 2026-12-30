@@ -44,15 +44,17 @@ What is done in another way than in C, and where it is argued that nobody can te
   keeps no `StackType` entries but counts how high C's stack gets and how many backtracks it makes. It gives an attempt up, and
   `match_at` makes it again, if a count could come near a limit or it meets something that it does not know. Its modes, `Mode`, are
   `NONE` (no failure can lead to a match, so there is nothing to go back to), `SOME`, `ALL` (goes back as C does, over fewer entries) and
-  `KNOWN` (`ALL` after 50 returns in an attempt: what has failed at a place is remembered with what it cost, so that `(a+)+b`
-  is linear; it still ends with the error of the retry limit where C does). An attempt that fails goes on with the next place
+  `KNOWN` (what has failed at a place is remembered with what it cost, so that `(a+)+b` is linear; it still ends with the error of the
+  retry limit where C does). A search that goes back much in `ALL` is left to `match_at`, which is quicker at that, and only if that
+  makes too many backtracks for the progress it makes does `KNOWN` take over (`search_by_turns`). An attempt that fails goes on with the next place
   itself (`More`) if one is likely to be near.
 - **What the searches before were like** (`Guess` in `src/exec/mod.rs`): whether to try first where a search starts, and whether the light
   matcher is of use, is taken from what became of it in the last searches with the same `Scratch`. Only the time depends on it.
 - **Near an anchor** (`lacks_exact` in `src/exec/search.rs`): what the optimization looks for is first looked for in the few bytes that the
   anchor leaves, before the anchor is applied as in C.
 - **Fused operations** (`src/compile/fuse.rs`): a loop over one character is one step, a branch that the next byte rules out is not
-  pushed, and an alternation of many branches goes to the first that can match. A fused operation stays where the first of those it stands
+  pushed, a lazy loop over one character passes over the places where what comes after it cannot go on, and an alternation of many
+  branches goes to the first that can match. A fused operation stays where the first of those it stands
   for is, the others stay behind it, and `tools/compile_dump.rs` prints them as C's. `Program::verify` checks each kind.
 - **Runs on the stack** (`STK_ALT_RUN` in `src/exec/stack.rs`): one entry for all that a loop over one character pushes. `Now::extra` is by
   how much C's stack is higher, and it grows when C's would.
@@ -92,7 +94,7 @@ On Linux, with gcc:
   sizes at which the stack grows. Run them after a change to `src/simd.rs`, to a loop or to what is pushed.
 - `tools/option_diff.py`: the same with every option, given to the compilation, to the search and to both.
 - `tools/nested_diff.py`: the same for all small patterns of a loop in a group in a loop; `--count` takes some of them.
-- `tools/{ways,state,count,known,many,run,rounds,behind,edge,fold,call,near,wild,full,often,never,second}_diff.py`: the same, each aimed at one thing that a faster matcher can get
+- `tools/{ways,state,count,known,many,run,rounds,behind,edge,fold,call,near,wild,full,often,never,second,lazy,ends,hand,open_count,round}_diff.py`: the same, each aimed at one thing that a faster matcher can get
   wrong; the first lines of each say what. `tools/loops_diff.sh` runs them all. A new way through the matcher wants a generator that
   is seen to fail when the way is broken.
 - `tools/cases_diff.py`: the cases of `tools/cases/`, which no generator makes or too seldom. Each is there for a guard whose loss

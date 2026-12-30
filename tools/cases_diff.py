@@ -22,13 +22,13 @@ def number_wrap():
     get the numbers of the first ones again, with the same pattern and a text that matches. If what the first have left were
     still there, it would not match.
 
-    The first case makes 38 such searches, each one between it and the last 2. With 32,749 to 32,763 of those a matcher that
+    The first case makes 36 such searches, each one between it and the last 3. With 21,834 to 21,845 of those a matcher that
     does not clear the table gives a wrong answer. If the matcher changes, count again: then this may test nothing."""
     def case(pattern, subject):
         return 'utf8 256 0 100000 0 0 0 %s %s\n' % (pattern.encode().hex(), subject.encode().hex())
 
     long = '(?:(?:a|b|ab)*x|(?:a|ab|b)*c)[^!]'
-    return ([case(long, 'ab' * 9 + 'ac!')] + [case('(?:a|b|ab)*c[^!]', 'ab' * 5 + 'c!')] * 32756
+    return ([case(long, 'ab' * 9 + 'ac!')] + [case('(?:a|b|ab)*c[^!]', 'ab' * 5 + 'c!')] * 21840
             + [case(long, 'ab' * 9 + 'acz')])
 
 
