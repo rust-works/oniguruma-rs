@@ -682,6 +682,112 @@ mod tests {
         }
     }
 
+    /// The name of an operation, without what it holds.
+    fn name(op: &Op) -> alloc::string::String {
+        let all = alloc::format!("{op:?}");
+        all.chars().take_while(|c| c.is_alphanumeric()).collect()
+    }
+
+    /// No text that an operation takes starts with a byte that is not in its set, and of the ASCII
+    /// characters it has no others.
+    #[test]
+    fn first_bytes_has_all_that_an_operation_can_take() {
+        const PATTERNS: [&str; 18] = [
+            "a",
+            "ab",
+            "abcdef",
+            "é",
+            "éa",
+            "[a-c]",
+            "[a-cé]",
+            "[a-cé-あ]",
+            "[éあ]",
+            "[^a-c]",
+            "[^é]",
+            "[^a-cé]",
+            "[^a-cé-あ]",
+            "\\w",
+            "\\W",
+            "[\\W]",
+            "[^\\W]",
+            "[^\\Wé]",
+        ];
+        // that of a class with such characters says nothing about their bytes
+        let mb = crate::enc::unicode::Ranges::from(&[1, 0xe9, 0xe9][..]);
+        for bs in [[0; BITSET_REAL_SIZE], [!0; BITSET_REAL_SIZE]] {
+            let next = Next::default();
+            let mix = Op::CClassMix {
+                bs,
+                next,
+                mb: mb.clone(),
+            };
+            let not = Op::CClassMixNot { bs, mb: mb.clone() };
+            for (op, ascii) in [(mix, bs[0]), (not, !bs[0])] {
+                let want = [ascii, ascii, ascii, ascii, !0, !0, !0, !0];
+                assert_eq!(fuse::first_bytes(&op), Some(want), "{op:?}");
+            }
+        }
+
+        let mut seen = alloc::collections::BTreeSet::new();
+        for enc in [Encoding::Utf8, Encoding::Ascii] {
+            for (pattern, options) in PATTERNS
+                .into_iter()
+                .flat_map(|p| [(p, 0), (p, ONIG_OPTION_WORD_IS_ASCII)])
+            {
+                let syntax = &ONIG_SYNTAX_PERL_NG;
+                let Ok(re) = onig_new(pattern.as_bytes(), options, enc, syntax, 0) else {
+                    panic!("{pattern}");
+                };
+                let Some(set) = fuse::first_bytes(&re.ops[0]) else {
+                    // which can take any that is no such character
+                    assert!(matches!(re.ops[0], Op::CClassMbNot { .. }), "{pattern}");
+                    continue;
+                };
+                seen.insert(name(&re.ops[0]));
+                let mut ascii = [0; BITSET_REAL_SIZE];
+                let mut look = |text: &[u8]| {
+                    let mut mp = crate::exec::MatchParam::default();
+                    let end = text.len();
+                    let r =
+                        crate::exec::onig_search_with_param(&re, text, 0, end, None, 0, &mut mp);
+                    if r == Ok(Some(0)) {
+                        let c = u32::from(text[0]);
+                        assert!(bitset_at(&set, c), "{pattern} {enc:?} {text:x?}");
+                        bitset_set_bit(&mut ascii, c);
+                    }
+                };
+                for c in (0..0x3100).chain([0xffff, 0x10000, 0x10ffff]) {
+                    for more in ["", "a", "b", "bcdef"] {
+                        if let Some(c) = char::from_u32(c) {
+                            look(alloc::format!("{c}{more}").as_bytes());
+                        }
+                    }
+                }
+                for c in 0x80..=0xff {
+                    look(&[c]);
+                }
+                assert_eq!(set[..4], ascii[..4], "{pattern} {enc:?}");
+            }
+        }
+        assert_eq!(
+            seen.into_iter().collect::<Vec<_>>(),
+            [
+                "CClass",
+                "CClassMb",
+                "CClassMix",
+                "CClassMixNot",
+                "CClassNot",
+                "NoWord",
+                "NoWordAscii",
+                "Str",
+                "Str1",
+                "Str2",
+                "Word",
+                "WordAscii"
+            ]
+        );
+    }
+
     #[test]
     fn verify_wants_an_end() {
         let reg = onig_reg_init(0, 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG).unwrap();

@@ -408,3 +408,37 @@ fn an_alternation_takes_the_first_branch_that_matches() {
         }
     }
 }
+
+/// Of many attempts in a row, one after the first goes back often: it is that one that is made again
+/// in another way, not the one that they started with.
+#[test]
+fn an_attempt_among_many_is_made_again_where_it_was() {
+    for (pattern, before) in [("(?i)(?:ab|a)*$", "a\n"), ("(?i)(?:ab|a)*?c?$", "ac")] {
+        let at = 8 * before.len();
+        let subject = before.repeat(8) + &"a".repeat(70);
+        let re = compile(pattern);
+        let mut scratch = Scratch::new();
+        for _ in 0..3 {
+            let r = re.search_in(&mut scratch, subject.as_bytes(), 0);
+            let want = (true, Some((at, subject.len())));
+            assert_eq!((r.unwrap(), scratch.span(0)), want, "{pattern}");
+        }
+    }
+}
+
+/// A table that gives a class no character of more than a byte leaves it those that it has.
+#[test]
+fn a_class_keeps_its_characters_when_a_table_adds_none() {
+    for pattern in [
+        "[é\\p{ASCII}]",
+        "[éあ\\p{ASCII}]",
+        "[あé[:ascii:]]",
+        "[é\\x{0}-\\x{7f}]",
+    ] {
+        for subject in ["é", "a"] {
+            let want = Some((0, subject.len()));
+            assert_eq!(span_at_first(pattern, subject), want, "{pattern}");
+        }
+        assert_eq!(span_at_first(pattern, "ü"), None, "{pattern}");
+    }
+}
