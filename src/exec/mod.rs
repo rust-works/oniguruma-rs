@@ -215,7 +215,7 @@ impl MatchParam {
 
     /// `adjust_match_param`: the callout data starts each search empty.
     pub(crate) fn adjust(&mut self, reg: &Regex) {
-        if !self.callout_data.is_empty() || !reg.extra.callouts.is_empty() {
+        if !self.callout_data.is_empty() || reg.extra.has_callouts() {
             self.callout_data.clear();
             self.callout_data
                 .resize(reg.extra.callouts.len(), CalloutData::default());

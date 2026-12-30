@@ -83,6 +83,12 @@ impl Deref for Extra {
 }
 
 impl Extra {
+    /// Each search asks for it: nothing of the empty one is read.
+    #[inline]
+    pub(crate) fn has_callouts(&self) -> bool {
+        self.0.as_ref().is_some_and(|x| !x.callouts.is_empty())
+    }
+
     /// To change it.
     pub(crate) fn make(&mut self) -> &mut Extras {
         self.0.get_or_insert_with(|| Box::new(Extras::new()))

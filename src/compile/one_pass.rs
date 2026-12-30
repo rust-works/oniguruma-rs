@@ -693,7 +693,7 @@ impl Program {
             | ONIG_OPTION_NOT_BEGIN_POSITION;
 
         if self.options & OTHER_OPTIONS != 0
-            || !self.extra.callouts.is_empty()
+            || self.extra.has_callouts()
             || self.repeat_range.len() > MOST_REPEATS
         {
             return None;
@@ -754,7 +754,7 @@ impl Program {
 
         if self.options & OTHER_OPTIONS != 0
             || self.options & ONIG_OPTION_FIND_LONGEST != 0 && self.num_mem != 0
-            || !self.extra.callouts.is_empty()
+            || self.extra.has_callouts()
             || self.repeat_range.len() > MOST_REPEATS
         {
             return None;
