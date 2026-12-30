@@ -30,6 +30,11 @@ path = "tools/compile_dump.rs"
 name = "search_dump"
 path = "tools/search_dump.rs"
 
+# The port's side of tools/growth_diff.py.
+[[example]]
+name = "growth_dump"
+path = "tools/growth_dump.rs"
+
 # The port's side of tools/bench.py.
 [[example]]
 name = "bench"
