@@ -392,7 +392,9 @@ impl Compiler<'_, '_> {
                 let mut next = Some(node);
                 while let Some(n) = next {
                     let c = self.env.tree[n].cons();
-                    self.check_backrefs(c.car)?;
+                    if !self.env.tree[c.car].is_plain() {
+                        self.check_backrefs(c.car)?;
+                    }
                     next = c.cdr;
                 }
             }
@@ -440,7 +442,9 @@ impl Compiler<'_, '_> {
                 let mut next = Some(node);
                 while let Some(n) = next {
                     let c = self.env.tree[n].cons();
-                    self.set_empty_repeat_node_trav(c.car, empty);
+                    if !self.env.tree[c.car].is_plain() {
+                        self.set_empty_repeat_node_trav(c.car, empty);
+                    }
                     next = c.cdr;
                 }
             }

@@ -351,7 +351,16 @@ impl Compiler<'_, '_> {
     }
 
     /// `node_min_byte_len`.
+    #[inline(always)]
     pub(super) fn node_min_byte_len(&mut self, node: NodeId) -> OnigLen {
+        match &self.env.tree[node].kind {
+            NodeKind::String(s) => s.s.len() as OnigLen,
+            NodeKind::Ctype(_) | NodeKind::CClass(_) => self.env.enc.min_enc_len() as OnigLen,
+            _ => self.node_min_byte_len_below(node),
+        }
+    }
+
+    fn node_min_byte_len_below(&mut self, node: NodeId) -> OnigLen {
         let mut len: OnigLen = 0;
         match &self.env.tree[node].kind {
             NodeKind::BackRef(br) => {
@@ -399,10 +408,6 @@ impl Compiler<'_, '_> {
                     next = c.cdr;
                 }
             }
-            NodeKind::String(s) => len = s.s.len() as OnigLen,
-            NodeKind::Ctype(_) | NodeKind::CClass(_) => {
-                len = self.env.enc.min_enc_len() as OnigLen;
-            }
             NodeKind::Quant(q) => {
                 let (lower, body) = (q.lower, q.body);
                 if let (true, Some(body)) = (lower > 0, body) {
@@ -411,12 +416,9 @@ impl Compiler<'_, '_> {
                 }
             }
             NodeKind::Bag(_) => len = self.node_min_byte_len_bag(node),
-            NodeKind::Gimmick(g) => {
-                if g.gimmick == GimmickType::Fail {
-                    len = INFINITE_LEN;
-                }
-            }
-            NodeKind::Anchor(_) => {}
+            NodeKind::Gimmick(g) if g.gimmick == GimmickType::Fail => len = INFINITE_LEN,
+            // and strings and classes, which don't come here
+            _ => {}
         }
         len
     }

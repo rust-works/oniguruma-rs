@@ -564,7 +564,16 @@ pub(super) fn skip_table(enc: Encoding, s: &[u8]) -> ([u8; CHAR_MAP_SIZE], i32) 
 
 impl Compiler<'_, '_> {
     /// `node_max_byte_len`.
+    #[inline(always)]
     fn node_max_byte_len(&mut self, node: NodeId) -> OnigLen {
+        match &self.env.tree[node].kind {
+            NodeKind::String(s) => s.s.len() as OnigLen,
+            NodeKind::Ctype(_) | NodeKind::CClass(_) => self.env.enc.max_enc_len() as OnigLen,
+            _ => self.node_max_byte_len_below(node),
+        }
+    }
+
+    fn node_max_byte_len_below(&mut self, node: NodeId) -> OnigLen {
         let mut len: OnigLen = 0;
         match &self.env.tree[node].kind {
             NodeKind::List(_) => {
@@ -583,10 +592,6 @@ impl Compiler<'_, '_> {
                     len = len.max(self.node_max_byte_len(c.car));
                     next = c.cdr;
                 }
-            }
-            NodeKind::String(s) => len = s.s.len() as OnigLen,
-            NodeKind::Ctype(_) | NodeKind::CClass(_) => {
-                len = self.env.enc.max_enc_len() as OnigLen;
             }
             NodeKind::BackRef(br) => {
                 let n = &self.env.tree[node];
@@ -626,7 +631,8 @@ impl Compiler<'_, '_> {
                 }
             }
             NodeKind::Bag(_) => len = self.node_max_byte_len_bag(node),
-            NodeKind::Anchor(_) | NodeKind::Gimmick(_) => {}
+            // and strings and classes, which don't come here
+            _ => {}
         }
         len
     }
