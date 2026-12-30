@@ -39,7 +39,7 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup toolchain install "$MSRV" --profile minimal
           rustup default stable
-          rustup target add thumbv7em-none-eabi
+          rustup target add thumbv7em-none-eabi i686-unknown-linux-musl
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
@@ -66,6 +66,16 @@ jobs:
           python3 tools/nested_diff.py --count 60000
           tools/loops_diff.sh 3000
           python3 tools/cases_diff.py
+      - name: The port with addresses of 32 bits, against the same reference
+        run: |
+          python3 tools/cases_diff.py
+          python3 tools/search_diff.py --count 20000
+          python3 tools/second_diff.py --count 3000
+          python3 tools/lazy_diff.py --count 3000
+          python3 tools/ends_diff.py --count 3000
+          python3 tools/near_diff.py --count 3000
+        env:
+          PORT_TARGET: i686-unknown-linux-musl
 
   aarch64:
     if: github.event_name != 'schedule'
