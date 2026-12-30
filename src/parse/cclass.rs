@@ -112,6 +112,94 @@ pub(super) fn add_code_range_to_buf(
     Ok(())
 }
 
+/// Adds ranges to a list of them, each after the end of the one before, and comes to what
+/// `add_code_range_to_buf` would for one after the other: in one pass, where that searches the
+/// list and moves its end for each. After an error there is no list any more.
+struct AddInOrder<'a> {
+    pbuf: &'a mut CodeRanges,
+    /// The list as far as the ranges have come, with its count not yet right.
+    done: Vec<OnigCodePoint>,
+    /// The ranges after those, from `at` on.
+    rest: Vec<OnigCodePoint>,
+    at: usize,
+}
+
+impl<'a> AddInOrder<'a> {
+    fn new(pbuf: &'a mut CodeRanges) -> Self {
+        AddInOrder {
+            done: pbuf.take().unwrap_or_default(),
+            rest: Vec::new(),
+            at: 0,
+            pbuf,
+        }
+    }
+
+    fn add(&mut self, mut from: OnigCodePoint, to: OnigCodePoint) -> Result<(), i32> {
+        /// As many ranges are looked at one by one before the place is searched for.
+        const NEAR: usize = 8;
+
+        debug_assert!(from <= to);
+        if self.done.is_empty() {
+            self.done.reserve(32);
+            self.done.push(0);
+        }
+        let mut last = to;
+        if self.at == self.rest.len() {
+            if self.done.len() == 1 || from > self.done[self.done.len() - 1] {
+                return self.push(from, to);
+            }
+            let ends_before = |r: &[OnigCodePoint; 2]| r[1] < from;
+            let (done, _) = self.done[1..].as_chunks::<2>();
+            let low = done.partition_point(ends_before);
+            self.rest = self.done.split_off(1 + low * 2);
+            self.at = 0;
+        }
+        let (rest, _) = self.rest[self.at..].as_chunks::<2>();
+        let mut n = rest.iter().take(NEAR).take_while(|r| r[1] < from).count();
+        if n == NEAR {
+            n = rest.partition_point(|r| r[1] < from);
+        }
+        self.done.extend_from_slice(rest[..n].as_flattened());
+        self.at += n * 2;
+        // The last range can have been made longer by one that was in the list.
+        if let [_, .., start, end] = self.done[..] {
+            if end >= from {
+                from = from.min(start);
+                last = last.max(end);
+                self.done.truncate(self.done.len() - 2);
+            }
+        }
+        // One that starts right after `to` is joined too, but not one that ends right before
+        // `from`, nor one that starts right after what has just been joined.
+        while let Some(&[start, end]) = self.rest[self.at..].first_chunk::<2>() {
+            if start > to.saturating_add(1) {
+                break;
+            }
+            from = from.min(start);
+            last = last.max(end);
+            self.at += 2;
+        }
+        self.push(from, last)
+    }
+
+    fn push(&mut self, from: OnigCodePoint, to: OnigCodePoint) -> Result<(), i32> {
+        let n = (self.done.len() - 1 + self.rest.len() - self.at) / 2;
+        if n >= ONIG_MAX_MULTI_BYTE_RANGES_NUM as usize {
+            return Err(ONIGERR_TOO_MANY_MULTI_BYTE_RANGES);
+        }
+        self.done.extend_from_slice(&[from, to]);
+        Ok(())
+    }
+
+    fn finish(mut self) {
+        if !self.done.is_empty() {
+            self.done.extend_from_slice(&self.rest[self.at..]);
+            self.done[0] = (self.done.len() / 2) as OnigCodePoint;
+            *self.pbuf = Some(self.done);
+        }
+    }
+}
+
 fn set_all_multi_byte_range(pbuf: &mut CodeRanges) -> Result<(), i32> {
     add_code_range_to_buf(pbuf, MBCODE_START_POS, ALL)
 }
@@ -195,9 +283,11 @@ fn or_code_range_buf<'a>(
         not_code_range_buf(bbuf2, pbuf)?;
     }
 
+    let mut ranges = AddInOrder::new(pbuf);
     for i in 0..n1 {
-        add_code_range_to_buf(pbuf, data1[1 + i * 2], data1[1 + i * 2 + 1])?;
+        ranges.add(data1[1 + i * 2], data1[1 + i * 2 + 1])?;
     }
+    ranges.finish();
     Ok(())
 }
 
@@ -374,6 +464,7 @@ fn add_ctype_to_cc_by_range(
     let from_of = |i: usize| mbr[1 + i * 2];
     let to_of = |i: usize| mbr[2 + i * 2];
 
+    let mut ranges = AddInOrder::new(&mut cc.mbuf);
     if !not {
         let mut i = 0;
         'sb_end: while i < n {
@@ -381,7 +472,7 @@ fn add_ctype_to_cc_by_range(
             while j <= to_of(i) {
                 if j >= sb_out {
                     if j > from_of(i) {
-                        add_code_range_to_buf(&mut cc.mbuf, j, to_of(i))?;
+                        ranges.add(j, to_of(i))?;
                         i += 1;
                     }
                     break 'sb_end;
@@ -392,7 +483,7 @@ fn add_ctype_to_cc_by_range(
             i += 1;
         }
         while i < n {
-            add_code_range_to_buf(&mut cc.mbuf, from_of(i), to_of(i))?;
+            ranges.add(from_of(i), to_of(i))?;
             i += 1;
         }
     } else {
@@ -417,15 +508,18 @@ fn add_ctype_to_cc_by_range(
         prev = sb_out;
         for i in 0..n {
             if prev < from_of(i) {
-                add_code_range_to_buf(&mut cc.mbuf, prev, from_of(i) - 1)?;
+                ranges.add(prev, from_of(i) - 1)?;
             }
             prev = to_of(i).wrapping_add(1);
             if prev == 0 {
-                return Ok(());
+                break;
             }
         }
-        add_code_range_to_buf(&mut cc.mbuf, prev, ALL)?;
+        if prev != 0 {
+            ranges.add(prev, ALL)?;
+        }
     }
+    ranges.finish();
     Ok(())
 }
 
@@ -655,5 +749,117 @@ pub(super) fn add_code_into_cc(cc: &mut CClassNode, code: OnigCodePoint, enc: En
         let _ = add_code_range_to_buf(&mut cc.mbuf, code, code);
     } else {
         bitset_set_bit(&mut cc.bs, code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Added = Result<CodeRanges, i32>;
+
+    /// The list after `ranges`, or the error and at which of them: one by one, and in order.
+    fn both(list: &CodeRanges, ranges: &[[OnigCodePoint; 2]]) -> [(usize, Added); 2] {
+        let mut one_by_one = list.clone();
+        let mut i = 0;
+        let r = ranges.iter().try_for_each(|r| {
+            i += 1;
+            add_code_range_to_buf(&mut one_by_one, r[0], r[1])
+        });
+        let one_by_one = (i, r.map(|()| one_by_one));
+
+        let mut in_order = list.clone();
+        let mut i = 0;
+        let mut add = AddInOrder::new(&mut in_order);
+        let r = ranges.iter().try_for_each(|r| {
+            i += 1;
+            add.add(r[0], r[1])
+        });
+        if r.is_ok() {
+            add.finish();
+        }
+        [one_by_one, (i, r.map(|()| in_order))]
+    }
+
+    /// `n` ranges, each after the one before, with few or no code points between and in them.
+    fn some(n: usize, most: u32, random: &mut impl FnMut(u32) -> u32) -> Vec<[OnigCodePoint; 2]> {
+        let mut ranges = Vec::new();
+        let mut from = random(most);
+        for _ in 0..n {
+            let to = from + random(most);
+            ranges.push([from, to]);
+            from = to + 1 + random(most);
+        }
+        ranges
+    }
+
+    #[test]
+    fn ranges_added_in_order_are_as_added_one_by_one() {
+        let mut x = 1u32;
+        let mut random = |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 8) % n
+        };
+        let mut joined = 0;
+        for i in 0..200_000 {
+            let [n, m] = [random(9 + i / 5000) as usize, random(9) as usize];
+            let mut list = None;
+            for r in some(n, 1 + i % 6, &mut random) {
+                add_code_range_to_buf(&mut list, r[0], r[1]).unwrap();
+            }
+            let mut ranges = some(m, 1 + i / 6 % 6, &mut random);
+            // up to the last code point, or right before it
+            for (at, i) in [(8, 0), (9, 1)] {
+                if random(10) == at {
+                    if let Some(r) = ranges.last_mut() {
+                        r[1] = ALL - i;
+                    }
+                }
+            }
+            if random(8) == 0 {
+                add_code_range_to_buf(&mut list, ALL - random(4), ALL).unwrap();
+            }
+            let [a, b] = both(&list, &ranges);
+            assert_eq!(a, b, "{ranges:?} to {list:?}");
+            let len = |list: &CodeRanges| list.as_ref().map_or(0, |list| list.len() / 2);
+            joined += usize::from(len(&a.1.unwrap()) < len(&list) + ranges.len());
+        }
+        assert!(joined > 50_000);
+    }
+
+    #[test]
+    fn the_most_ranges_in_order_are_the_most_one_by_one() {
+        const MOST: usize = ONIG_MAX_MULTI_BYTE_RANGES_NUM as usize;
+        let every = |n: usize, by: u32, first: u32| -> Vec<[OnigCodePoint; 2]> {
+            (0..n as u32).map(|i| [first + i * by; 2]).collect()
+        };
+        let mut seen = [0; 2];
+        for n in [0, 1, MOST / 2, MOST - 1, MOST] {
+            let m = MOST - n;
+            for (n, m) in [(n, m), (n.saturating_sub(1), m), (n, m + 1), (n + 1, m)] {
+                if n > MOST {
+                    continue;
+                }
+                let mut list = None;
+                for r in every(n, 4, 100) {
+                    add_code_range_to_buf(&mut list, r[0], r[1]).unwrap();
+                }
+                // before, between and after those of the list, and one that joins all at the end
+                for first in [0, 102, 100 + 4 * n as u32] {
+                    for joins in [false, true] {
+                        let mut ranges = every(m, 4, first);
+                        if joins {
+                            ranges.push([first + 4 * m as u32, ALL]);
+                        }
+                        let [a, b] = both(&list, &ranges);
+                        seen[usize::from(a.1.is_err())] += 1;
+                        assert!(a == b, "{n} and {m} from {first}, {joins}");
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 10), "{seen:?}");
     }
 }
