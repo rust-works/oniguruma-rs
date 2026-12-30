@@ -859,10 +859,11 @@ mod tests {
             b"(?~)", b"(?~|a|b)", b"(?(?=a)b|c)", b"(?(?=a)b)", b"*", b"?", b"+?", b"*+", b"{1}",
             b"{2}", b"{0}", b"{,1}", b"|", b".", b"[s]", b"\\R",
         ];
-        let n = if cfg!(miri) { 4 } else { PARTS.len() };
+        let n = if cfg!(miri) { 5 } else { PARTS.len() };
+        let part = |i: usize| PARTS[i % n * PARTS.len() / n];
         let (mut with, mut without) = (0, 0);
         for i in 0..n * n * n {
-            let parts = [PARTS[i % n], PARTS[i / n % n], PARTS[i / n / n]].concat();
+            let parts = [part(i), part(i / n), part(i / n / n)].concat();
             for (before, after) in [("", ""), ("(", ")*x"), ("(?(?=q)", "|y)")] {
                 let p = [before.as_bytes(), &parts, after.as_bytes()].concat();
                 for option in [0, ONIG_OPTION_IGNORECASE, ONIG_OPTION_EXTEND] {
