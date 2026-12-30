@@ -1137,9 +1137,9 @@ pub(super) fn remembers_later(reg: &Regex, match_stack_limit: u32) -> bool {
 
 /// How many backtracks the attempts of `general_search` may make before what fails is remembered:
 /// no more than a short search is worth,
-const FEW_BACKTRACKS: u64 = 256;
+const FEW_BACKTRACKS: u64 = 64;
 /// and how many more for each byte that they have got on by.
-const BACKTRACKS_BY_PLACE: u64 = 32;
+const BACKTRACKS_BY_PLACE: u64 = 16;
 
 /// The rest of a search from the attempt at `at` on, by the light matcher and with what has failed
 /// remembered. Or before which place all attempts are known to fail.
