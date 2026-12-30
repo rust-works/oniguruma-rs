@@ -603,6 +603,42 @@ mod tests {
         assert!(!accepts(&[Op::CalloutName { num: 1, id: 1 }]));
     }
 
+    /// Each entry of the table on its own, at the least number that is wrong and around it.
+    #[test]
+    fn verify_refuses_a_table_with_one_wrong_entry() {
+        let one_by_one = |table: &AltTable| {
+            let is_branch = |&j: &u8| usize::from(j) < table.branches.len();
+            table.by_byte.iter().all(is_branch)
+        };
+        let step = if cfg!(miri) { 51 } else { 1 };
+        for n in [0usize, 1, 2, 3, 16, 100, 250, 254, 255, 256, 257] {
+            // all of them go to what follows, or, but for the last, to where they are
+            let mut branches = alloc::vec![Next(0); n];
+            if let Some(last) = branches.last_mut() {
+                *last = Next(Next::STEP);
+            }
+            let others = [0, n.saturating_sub(1)].map(|j| j.min(255) as u8);
+            for at in (0..CHAR_MAP_SIZE).step_by(step) {
+                for j in [n.wrapping_sub(1), n, n + 1, 255] {
+                    let Ok(j) = u8::try_from(j) else { continue };
+                    for other in others {
+                        let mut table = AltTable {
+                            by_byte: [other; CHAR_MAP_SIZE],
+                            branches: branches.clone(),
+                        };
+                        table.by_byte[at] = j;
+                        let right = one_by_one(&table);
+                        assert_eq!(right, usize::from(j) < n);
+                        assert_eq!(fuse::all_below(&table.by_byte, n), right);
+                        let table = table.into();
+                        let is_accepted = accepts(&[Op::PushTable { addr: 1, table }]);
+                        assert_eq!(is_accepted, right, "{n} branches, {j} at {at}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn verify_wants_an_end() {
         let reg = onig_reg_init(0, 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG).unwrap();

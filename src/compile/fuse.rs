@@ -110,6 +110,12 @@ pub(super) fn target(i: usize, addr: i32, len: usize) -> Option<usize> {
     (to < len).then_some(to)
 }
 
+/// Whether each of `numbers` is below `n`. That is so if the greatest one is, which is found many
+/// at a time.
+pub(super) fn all_below(numbers: &[u8; CHAR_MAP_SIZE], n: usize) -> bool {
+    usize::from(numbers.iter().fold(0, |most, &j| j.max(most))) < n
+}
+
 impl Next {
     /// The operation this goes to from the one at `i`, if there is one.
     pub(super) fn target(self, i: usize, len: usize) -> Option<usize> {
@@ -794,10 +800,7 @@ impl Program {
                         && others
                             .iter()
                             .all(|b| b.target(i, len).is_some_and(|t| t + 1 < len))
-                        && table
-                            .by_byte
-                            .iter()
-                            .all(|&j| usize::from(j) < table.branches.len())
+                        && all_below(&table.by_byte, table.branches.len())
                 }
                 Op::Jump { addr }
                 | Op::Push { addr }
