@@ -374,6 +374,8 @@ fn a_part_that_is_not_looked_into_leaves_no_hint_of_the_one_before() {
         ("xyz(?((?=a))ab|cd)", "-xyzcd", Some((1, 6))),
         ("xyz(?((?=a))ab|xy)", "-xyzab", Some((1, 6))),
         ("xyz(?((?=a))ab)", "-xyz", Some((1, 4))),
+        // a condition that asks for a group takes nothing, whatever the group took
+        ("(?=(a..)?)(?(1)a|bcde)xyz", "axyz", Some((0, 4))),
         // a class of characters of more than a byte
         ("[^a]?xyz", "éxyz", Some((0, 5))),
         ("[^a]?[^b]?xyz", "ééxyz", Some((0, 7))),
@@ -440,5 +442,30 @@ fn a_class_keeps_its_characters_when_a_table_adds_none() {
             assert_eq!(span_at_first(pattern, subject), want, "{pattern}");
         }
         assert_eq!(span_at_first(pattern, "ü"), None, "{pattern}");
+    }
+}
+
+/// A range from ASCII on sets the bits of all bytes from 0x80 on, though they are parts of
+/// characters: a negated class may take characters that start with them.
+#[test]
+fn a_negated_class_with_a_range_from_ascii_on_takes_what_is_past_it() {
+    for (pattern, subject, want) in [
+        ("[^a-é]?", "あ", Some((0, 3))),
+        ("[^a-ÿ]+", "aあ", Some((1, 4))),
+        ("[^a-é]?", "é", Some((0, 0))),
+    ] {
+        assert_eq!(span_at_first(pattern, subject), want, "{pattern}");
+    }
+}
+
+/// A round that takes nothing but gives a group a new value is not the last one.
+#[test]
+fn an_empty_round_that_sets_a_group_goes_on() {
+    for (pattern, subject, want) in [
+        ("(?:()|())*\\1\\2", "", Some((0, 0))),
+        ("(?:\\1a|()|())*\\2b", "b", Some((0, 1))),
+        ("(?:()|()|())*\\3\\1", "a", Some((0, 0))),
+    ] {
+        assert_eq!(span_at_first(pattern, subject), want, "{pattern}");
     }
 }
