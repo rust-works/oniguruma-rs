@@ -48,6 +48,7 @@ def subjects():
     files = {
         'text': text,
         'needle': text + ' needle',
+        'long': text[:20000],
         'emails': emails,
         'short': short,
         'anchored': ''.join('abc %s def\n' % ' '.join(r.choice(words) for _ in range(6))
@@ -84,6 +85,9 @@ WORK = [
     ('short-anchored', r'^[a-z]+-[0-9]+', CG, 'short', 'l'),
     ('backtrack-nested', r'(a+)+b', CG, 'as', 'l'),
     ('backtrack-alt', r'^(\d|\d\d)*$', CG, 'digits', 'l'),
+    # both end at the retry limit, which the port has to notice without doing all that there is to do
+    ('limit-lazy', r'a|[^/]+[^/]+(?:\D*?)+?[A-Z]_', CG, 'long', 'w'),
+    ('limit-lazy-group', r'($)0*|\b((?:[^/]*?.+?[A-Z]_\S)(\w{1,3}GET\.|-[^"][a-z]\s)?[^,]*?id)', CG, 'long', 'w'),
     ('backref', r'(\w)\1', CG, 'text', 'w'),
     ('lookaround', r'(?<= )\w+(?= )', CG, 'text', 'w'),
     ('word-boundary', r'\bthe\b', CG, 'text', 'w'),

@@ -124,7 +124,7 @@ def main():
     ap.add_argument('--few-steps', action='store_true')
     args = ap.parse_args()
     sd.build('search_dump')
-    port = with_few_steps() if args.few_steps else os.path.join(sd.ROOT, 'target', 'release', 'examples', 'search_dump')
+    port = with_few_steps() if args.few_steps else sd.port('search_dump')
     reference = os.path.join(sd.OUT, 'search_dump')
 
     def lines(of):

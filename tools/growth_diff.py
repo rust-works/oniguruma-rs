@@ -110,7 +110,7 @@ def main():
             out = [' '.join(out[k:k + len(LENGTHS)]) for k in range(0, len(out), len(LENGTHS))]
         return [[] if a == 'E' or a.startswith('CRASH') else [tuple(map(int, x.split(':'))) if ':' in x else x for x in a.split()] for a in out]
 
-    c, new = costs(os.path.join(sd.OUT, 'growth_dump')), costs(args.port or os.path.join(sd.ROOT, 'target', 'release', 'examples', 'growth_dump'))
+    c, new = costs(os.path.join(sd.OUT, 'growth_dump')), costs(args.port or sd.port('growth_dump'))
     old = costs(args.old) if args.old else None
     if args.deep:
         print('millions, first/later search:')
