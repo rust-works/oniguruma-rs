@@ -795,6 +795,90 @@ mod tests {
         assert!(!p.verify());
     }
 
+    /// Whether the parser says that there may be strings to join in `pattern`, and whether there
+    /// are none. `None` if it refuses the pattern.
+    fn joins(pattern: &[u8], option: OnigOptionType, enc: Encoding) -> Option<(bool, bool)> {
+        let mut reg = onig_reg_init(option, ONIGENC_CASE_FOLD_DEFAULT, enc, &ONIG_SYNTAX_PERL_NG)
+            .expect("the options are valid");
+        let mut re = Program::empty(&reg);
+        let mut env = ParseEnv::new(pattern, 0);
+        let root = onig_parse_tree(&mut reg, &mut env).ok()?;
+        let may_reduce = env.tree.may_reduce;
+        let mut c = Compiler {
+            reg: &mut reg,
+            env: &mut env,
+            re: &mut re,
+            unset_addr_list: Vec::new(),
+            spare_opt: None,
+        };
+        Some((may_reduce, c.is_reduced(root)))
+    }
+
+    #[test]
+    fn the_parser_knows_where_strings_meet() {
+        for p in [
+            r"a(?:b)",
+            r"(?:a)b",
+            r"(?:a)(?:b)",
+            r"a(?:)",
+            r"a(?:)b",
+            r"a\Qb\E",
+            r"\Qa\Eb",
+            r"a\Q\Eb",
+            r"a\x{62}",
+            r"\x62\x63",
+            r"a{1}b",
+            r"ab{1}c",
+            r"a(?:b.)",
+            r"x(?:.a)b",
+            r"a(?:bc*)",
+            r"(a(?:b))",
+            r"(?i:a(?:b))",
+            r"(?i)a(?:b)",
+            r"(x)?(?(1)a(?:b)|c)",
+            r"(x)?(?(1)c|a(?:b))",
+            r"(?~a(?:b))",
+            r"(?=a(?:b))",
+            r"(?:a(?:b))*",
+            r".|a(?:b)",
+        ] {
+            assert_eq!(
+                joins(p.as_bytes(), 0, Encoding::Utf8),
+                Some((true, false)),
+                "{p}"
+            );
+        }
+
+        // all of up to three of these after each other, alone and below something
+        #[rustfmt::skip]
+        const PARTS: [&[u8]; 48] = [
+            b"a", b"bc", b"s", "\u{e9}".as_bytes(), b"\\.", b" ", b"#x\n", b"(?#c)",
+            b"\\Qd\\E", b"\\Q\\E", b"\\x62", b"\\x{62}", b"\\x{3042}", b"\\xe3\\x81\\x82", b"\\xff",
+            b"\\x{d800}", b"(?:)", b"(?:a)", b"(?:bc)", b"(?:a.)", b"(?:.a)", b"(?:ab*)", b"(?:a|b)",
+            b"()", b"(a)", b"(?i)", b"(?i:s)", b"(?-i:s)", b"(?x)", b"(?>a)", b"(?=a)", b"(?~a)",
+            b"(?~)", b"(?~|a|b)", b"(?(?=a)b|c)", b"(?(?=a)b)", b"*", b"?", b"+?", b"*+", b"{1}",
+            b"{2}", b"{0}", b"{,1}", b"|", b".", b"[s]", b"\\R",
+        ];
+        let n = if cfg!(miri) { 4 } else { PARTS.len() };
+        let (mut with, mut without) = (0, 0);
+        for i in 0..n * n * n {
+            let parts = [PARTS[i % n], PARTS[i / n % n], PARTS[i / n / n]].concat();
+            for (before, after) in [("", ""), ("(", ")*x"), ("(?(?=q)", "|y)")] {
+                let p = [before.as_bytes(), &parts, after.as_bytes()].concat();
+                for option in [0, ONIG_OPTION_IGNORECASE, ONIG_OPTION_EXTEND] {
+                    for enc in [Encoding::Utf8, Encoding::Ascii] {
+                        let Some((may_reduce, is_reduced)) = joins(&p, option, enc) else {
+                            continue;
+                        };
+                        assert!(may_reduce || is_reduced, "{:?}", p.escape_ascii());
+                        *if is_reduced { &mut without } else { &mut with } += 1;
+                    }
+                }
+            }
+        }
+        assert!(with > 0 && without > 0);
+    }
+
     #[test]
     fn a_failed_compilation_leaves_nothing_for_the_next() {
         let mut reg = onig_reg_init(0, 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG).unwrap();
