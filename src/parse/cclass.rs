@@ -148,6 +148,15 @@ impl<'a> AddInOrder<'a> {
             if self.done.len() == 1 || from > self.done[self.done.len() - 1] {
                 return self.push(from, to);
             }
+            // Many come inside of the last one, as after a table that goes to the end. With that one
+            // taken out, there is always room for what they make together.
+            if let [.., before, start, end] = self.done[..] {
+                let is_only_last = self.done.len() == 3 || before < from;
+                if is_only_last && start <= to.saturating_add(1) {
+                    self.done.truncate(self.done.len() - 2);
+                    return self.push(from.min(start), to.max(end));
+                }
+            }
             let ends_before = |r: &[OnigCodePoint; 2]| r[1] < from;
             let (done, _) = self.done[1..].as_chunks::<2>();
             let low = done.partition_point(ends_before);
@@ -821,6 +830,11 @@ mod tests {
             if random(8) == 0 {
                 add_code_range_to_buf(&mut list, ALL - random(4), ALL).unwrap();
             }
+            // one that others come inside of
+            if random(4) == 0 {
+                let from = random(40);
+                add_code_range_to_buf(&mut list, from, from + random(40)).unwrap();
+            }
             let [a, b] = both(&list, &ranges);
             assert_eq!(a, b, "{ranges:?} to {list:?}");
             let len = |list: &CodeRanges| list.as_ref().map_or(0, |list| list.len() / 2);
@@ -845,6 +859,14 @@ mod tests {
                 let mut list = None;
                 for r in every(n, 4, 100) {
                     add_code_range_to_buf(&mut list, r[0], r[1]).unwrap();
+                }
+                // inside of the last of the list
+                if n > 0 {
+                    let mut list = list.clone();
+                    let from = 100 + 4 * (n as u32 - 1);
+                    add_code_range_to_buf(&mut list, from, ALL).unwrap();
+                    let [a, b] = both(&list, &every(m, 4, from + 1));
+                    assert!(a == b && a.1 == Ok(list), "{n} and {m} inside");
                 }
                 // before, between and after those of the list, and one that joins all at the end
                 for first in [0, 102, 100 + 4 * n as u32] {

@@ -425,6 +425,8 @@ impl Ranges {
 
         let mut bytes = 0u128;
         let (mut ranges, _) = self.ranges[1..].as_chunks::<2>();
+        debug_assert!(self.ranges[1..].is_sorted());
+        debug_assert!(ranges.windows(2).all(|r| r[0][1] < r[1][0]));
         while let [r, rest @ ..] = ranges {
             // the first of those for 2, 3 and 4 bytes, how many there are, and what each stands for
             for (first, n, shift) in [(0xc0, 32, 6), (0xe0, 16, 12), (0xf0, 5, 18)] {
