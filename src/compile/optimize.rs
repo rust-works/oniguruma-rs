@@ -563,8 +563,8 @@ pub(super) fn skip_table(enc: Encoding, s: &[u8]) -> ([u8; CHAR_MAP_SIZE], i32) 
 }
 
 impl Compiler<'_, '_> {
-    /// `node_max_byte_len`.
-    #[inline(always)]
+    /// `node_max_byte_len`. Inlined as `node_min_byte_len` is.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn node_max_byte_len(&mut self, node: NodeId) -> OnigLen {
         match &self.env.tree[node].kind {
             NodeKind::String(s) => s.s.len() as OnigLen,
@@ -704,6 +704,37 @@ impl Compiler<'_, '_> {
 
         match &self.env.tree[node].kind {
             NodeKind::List(_) => self.optimize_list(node, opt, mm),
+            NodeKind::Ctype(_) => {
+                self.optimize_ctype(node, opt);
+                Ok(())
+            }
+            NodeKind::Anchor(_) => self.optimize_anchor(node, opt, mm),
+            NodeKind::String(_) | NodeKind::CClass(_) | NodeKind::BackRef(_) => {
+                self.optimize_plain(node, opt);
+                Ok(())
+            }
+            NodeKind::Call(c) => {
+                if self.env.tree[node].has_status(ND_ST_RECURSION) {
+                    opt.len = MinMaxLen {
+                        min: 0,
+                        max: INFINITE_LEN,
+                    };
+                    Ok(())
+                } else {
+                    let body = c.body.ok_or(ONIGERR_PARSER_BUG)?;
+                    self.optimize_nodes(body, opt, mm)
+                }
+            }
+            NodeKind::Gimmick(_) => Ok(()),
+            NodeKind::Alt(_) | NodeKind::Quant(_) | NodeKind::Bag(_) => Err(ONIGERR_PARSER_BUG),
+        }
+    }
+
+    /// `optimize_nodes` for what has nothing below it. On its own, as its locals would add to the
+    /// native stack for each level in a build without optimization.
+    #[inline]
+    fn optimize_plain(&mut self, node: NodeId, opt: &mut OptNode) {
+        match &self.env.tree[node].kind {
             NodeKind::String(s) => {
                 concat_opt_exact_str(&mut opt.sb, &s.s, self.reg.enc);
                 if let Some(&c) = s.s.first() {
@@ -711,7 +742,6 @@ impl Compiler<'_, '_> {
                 }
                 let len = s.s.len() as OnigLen;
                 opt.len = MinMaxLen { min: len, max: len };
-                Ok(())
             }
             NodeKind::CClass(cc) => {
                 // no need to check ignore case (set in tune_tree())
@@ -730,35 +760,13 @@ impl Compiler<'_, '_> {
                     }
                     opt.len = MinMaxLen { min: 1, max: 1 };
                 }
-                Ok(())
             }
-            NodeKind::Ctype(_) => {
-                self.optimize_ctype(node, opt);
-                Ok(())
+            NodeKind::BackRef(_) if !self.env.tree[node].has_status(ND_ST_CHECKER) => {
+                let min = self.node_min_byte_len(node);
+                let max = self.node_max_byte_len(node);
+                opt.len = MinMaxLen { min, max };
             }
-            NodeKind::Anchor(_) => self.optimize_anchor(node, opt, mm),
-            NodeKind::BackRef(_) => {
-                if !self.env.tree[node].has_status(ND_ST_CHECKER) {
-                    let min = self.node_min_byte_len(node);
-                    let max = self.node_max_byte_len(node);
-                    opt.len = MinMaxLen { min, max };
-                }
-                Ok(())
-            }
-            NodeKind::Call(c) => {
-                if self.env.tree[node].has_status(ND_ST_RECURSION) {
-                    opt.len = MinMaxLen {
-                        min: 0,
-                        max: INFINITE_LEN,
-                    };
-                    Ok(())
-                } else {
-                    let body = c.body.ok_or(ONIGERR_PARSER_BUG)?;
-                    self.optimize_nodes(body, opt, mm)
-                }
-            }
-            NodeKind::Gimmick(_) => Ok(()),
-            NodeKind::Alt(_) | NodeKind::Quant(_) | NodeKind::Bag(_) => Err(ONIGERR_PARSER_BUG),
+            _ => {}
         }
     }
 

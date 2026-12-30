@@ -633,11 +633,17 @@ impl Compiler<'_, '_> {
         }
 
         self.compile_tree(body)?;
+        self.add_empty_check_end(node, mem);
+        Ok(())
+    }
 
+    /// What ends the check of `compile_quant_body_with_empty_check`, if there is one.
+    #[inline(never)]
+    fn add_empty_check_end(&mut self, node: NodeId, mem: i32) {
         let n = &self.env.tree[node];
         let empty_status_mem = n.quant().empty_status_mem;
-        let op = match emptiness {
-            BodyEmptyType::IsNotEmpty => return Ok(()),
+        let op = match n.quant().emptiness {
+            BodyEmptyType::IsNotEmpty => return,
             BodyEmptyType::MayBeEmpty => Op::EmptyCheckEnd { mem },
             BodyEmptyType::MayBeEmptyMem => {
                 if n.has_status(ND_ST_EMPTY_STATUS_CHECK) && empty_status_mem != 0 {
@@ -655,7 +661,6 @@ impl Compiler<'_, '_> {
             },
         };
         self.add_op(|| op);
-        Ok(())
     }
 
     /// The first byte of a head literal.

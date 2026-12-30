@@ -350,8 +350,8 @@ impl Compiler<'_, '_> {
         Ok(r)
     }
 
-    /// `node_min_byte_len`.
-    #[inline(always)]
+    /// `node_min_byte_len`. Inlined only where that does not add to the native stack for each level.
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub(super) fn node_min_byte_len(&mut self, node: NodeId) -> OnigLen {
         match &self.env.tree[node].kind {
             NodeKind::String(s) => s.s.len() as OnigLen,
