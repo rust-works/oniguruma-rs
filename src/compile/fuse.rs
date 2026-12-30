@@ -2,7 +2,6 @@
 //! `verify` checks what the matcher relies on.
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 
 use super::{AltTable, Follow, Lazy, Next, Op, Program, Repeated};
 use crate::enc::Encoding;
@@ -176,19 +175,23 @@ impl Program {
                     let is_loop = matches!(op, Op::PushLoop { .. } | Op::PushPopLoop { .. });
                     // the table is made from pushes that are not yet anything else
                     let table = if is_loop { None } else { self.alt_table(i) };
-                    let Some((table, branches)) = table else {
+                    let Some(table) = table else {
                         self.ops[i] = op;
                         continue;
                     };
-                    self.ops[i] = Op::PushTable { addr, table };
                     // once for an alternation: the other branches get none
-                    for b in branches {
-                        if let Op::Push { addr } = self.ops[b] {
+                    if let [_, others @ .., _] = &table.branches[..] {
+                        for b in others {
+                            let b = i.wrapping_add_signed(b.steps());
+                            let Some(&Op::Push { addr }) = self.ops.get(b) else {
+                                continue;
+                            };
                             if let Some(op) = self.push_and_more(b, addr, has_pop) {
                                 self.ops[b] = op;
                             }
                         }
                     }
+                    self.ops[i] = Op::PushTable { addr, table };
                 }
                 Op::Repeat { id, addr } => {
                     if let Some(op) = self.repeat_one(i, id, addr) {
@@ -472,6 +475,10 @@ impl Program {
         /// Jumps can go round in a circle.
         const MOST: usize = 4;
 
+        // without one, it goes on to the next operation, as it was made
+        if !matches!(self.ops.get(i + 1), Some(Op::Jump { .. })) {
+            return;
+        }
         let mut to = i + 1;
         for _ in 0..MOST {
             match self.ops.get(to) {
@@ -671,8 +678,8 @@ impl Program {
     }
 
     /// The table for the alternation, or the like, that starts at `i`, if it has more than two
-    /// branches, and where its other pushes are.
-    fn alt_table(&self, i: usize) -> Option<(Box<AltTable>, Vec<usize>)> {
+    /// branches.
+    fn alt_table(&self, i: usize) -> Option<Box<AltTable>> {
         const MOST: usize = 250;
 
         // most pushes are no alternation
@@ -682,42 +689,44 @@ impl Program {
         };
         another(another(i)?)?;
 
-        let mut sets = Vec::new();
+        let mut branches = [Next(0); MOST];
+        let mut last = 0;
         let mut at = i;
-        let mut branches = Vec::new();
-        let mut pushes = Vec::new();
         loop {
-            branches.push(Next::by(i32::try_from(at.checked_sub(i)?).ok()?)?);
+            *branches.get_mut(last)? = Next::by(i32::try_from(at.checked_sub(i)?).ok()?)?;
             // the pushes further on are not yet anything else
             let Some(&Op::Push { addr }) = self.ops.get(at) else {
                 break;
             };
-            let Some(set) = self.ops.get(at + 1).and_then(first_bytes) else {
-                break;
-            };
-            if addr <= 0 || branches.len() == MOST {
+            if addr <= 0 || last + 1 == MOST || self.ops.get(at + 1).and_then(first_bytes).is_none()
+            {
                 break;
             }
-            sets.push(set);
-            if at != i {
-                pushes.push(at);
-            }
+            last += 1;
             at = target(at, addr, self.ops.len())?;
         }
-        if sets.len() < 2 {
+        if last < 2 {
             return None;
         }
-        let mut by_byte = [sets.len() as u8; CHAR_MAP_SIZE];
-        for (j, set) in sets.iter().enumerate().rev() {
-            for (w, &bits) in set.iter().enumerate() {
-                let mut bits = bits;
+        let mut table = Box::new(AltTable {
+            by_byte: [last as u8; CHAR_MAP_SIZE],
+            branches: branches[..=last].to_vec(),
+        });
+        // the first branch that has a byte gets it
+        let mut left = [!0; BITSET_REAL_SIZE];
+        for (j, b) in branches[..last].iter().enumerate() {
+            let body = self.ops.get(i.wrapping_add_signed(b.steps() + 1));
+            let set = body.and_then(first_bytes)?;
+            for (w, (left, bits)) in left.iter_mut().zip(set).enumerate() {
+                let mut bits = bits & *left;
+                *left &= !bits;
                 while bits != 0 {
-                    by_byte[w * 32 + bits.trailing_zeros() as usize] = j as u8;
+                    table.by_byte[w * 32 + bits.trailing_zeros() as usize] = j as u8;
                     bits &= bits - 1;
                 }
             }
         }
-        Some((Box::new(AltTable { by_byte, branches }), pushes))
+        Some(table)
     }
 
     /// What the matcher's unchecked accesses rest on: every operation it can go to from
