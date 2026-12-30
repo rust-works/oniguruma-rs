@@ -15,9 +15,9 @@ use core::cell::Cell;
 
 use super::vm::{
     ascii_of, ascii_pair, ascii_word, byte, can_go_on, char_before, chars, few_enough,
-    goes_on_here, last_char, last_place, lazy_run, same_bytes, second, skip_ascii, skip_byte, step,
-    step_byte, step_cclass, step_cclass_not, step_mb, step_mix, step_other, step_word,
-    string_cmp_ic, Ascii, ASCII_ALL, ASCII_NOT_NEWLINE, MAX_NEST_LEVEL,
+    goes_on_here, last_char, last_place, last_place_apart, lazy_run, same_bytes, second,
+    skip_ascii, skip_byte, step, step_byte, step_cclass, step_cclass_not, step_mb, step_mix,
+    step_other, step_word, string_cmp_ic, Ascii, ASCII_ALL, ASCII_NOT_NEWLINE, MAX_NEST_LEVEL,
 };
 use super::{fill, stack::INVALID, Region};
 use crate::compile::{
@@ -1973,6 +1973,10 @@ fn go_back<const MODE: u8>(
     back: &mut [Back],
     at: &mut Way,
 ) -> Option<(usize, usize)> {
+    // Measured on x86-64, where there are half as many registers: this only moves what is in memory.
+    if cfg!(not(target_arch = "aarch64")) {
+        return go_back_to::<MODE>(reg, str, mem, counts, calls, back, at);
+    }
     loop {
         let k = at.n_back.checked_sub(1)?;
         let e = *back.get(k)?;
@@ -1998,7 +2002,7 @@ fn go_back<const MODE: u8>(
                 }
                 at.n_back = k;
                 let Some(p) = place else {
-                    // what the last failure leaves
+                    // what the last failure leaves, as in `run` of `vm`
                     if follow.mem_end != 0 {
                         mem[follow.mem_end as usize][1] = lo;
                     }
@@ -2107,7 +2111,7 @@ fn go_back_to<const MODE: u8>(
                 let (addr, follow, each) = loop_at(reg, e.a)?;
                 let (lo, hi) = (e.b, e.c);
                 let (place, passed) = if e.kind == RUN {
-                    let place = last_place(reg, follow, str, lo, hi, str.len());
+                    let place = last_place_apart(reg, follow, str, lo, hi, str.len());
                     (place, place.map_or(hi - lo + 1, |p| hi - p))
                 } else {
                     last_char(reg, follow, str, lo, hi, str.len())

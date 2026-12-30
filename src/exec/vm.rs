@@ -1515,6 +1515,11 @@ fn run<const UTF8: bool>(
                             }
                         }
                     }
+                    // The end of a group that the last failure leaves in C. Nothing can tell whether it is
+                    // there: back references and conditions push the ends of their groups, and those are
+                    // not `mem_end`. A match reads it only after the group has ended again: where there
+                    // is another way, a round of a loop or a call around the group, its start is pushed,
+                    // and as that comes off the stack it puts back the end from before.
                     if first.mem_end != 0 {
                         set_end!(first.mem_end as usize, s);
                     }
@@ -2900,7 +2905,7 @@ pub(super) fn last_place(
 
 /// `last_place` for `run`, which would have too few registers with it in there.
 #[inline(never)]
-fn last_place_apart(
+pub(super) fn last_place_apart(
     reg: &Regex,
     follow: &Follow,
     str: &[u8],
