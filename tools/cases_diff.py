@@ -6,7 +6,8 @@ too seldom, and one after so many searches that a number of 16 bits starts again
 
 Each line of a file is one for search_dump: encoding, compile and search options, the limits for the retries of a match and of a
 search and for the stack, mode, and the pattern and the subject in hexadecimal. The cases of a file are run in one process, and
-in their order, as some need what the ones before have left. Exits 1 on a difference.
+in their order, as some need what the ones before have left; and once with a new match parameter for each start, as a stack that
+is too small shows only where none before has left a larger one. Exits 1 on a difference.
 """
 import glob
 import os
@@ -51,7 +52,7 @@ def main():
     for name in files:
         with open(name) as f:
             lines = [x for x in f if x.strip() and not x.startswith('#')]
-        sets.append((os.path.basename(name), lines, ([], ['shared'], ['shared', 'state'])))
+        sets.append((os.path.basename(name), lines, ([], ['state'], ['shared'], ['shared', 'state'])))
     if not sys.argv[1:]:
         sets.append(('a number that starts again', number_wrap(), (['shared'],)))
 
