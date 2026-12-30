@@ -1392,7 +1392,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 least += (e - s) as u64 * least_fails;
                             }
                             if MODE == Mode::ALL {
-                                light.passed += e - s;
+                                light.passed = light.passed.saturating_add(e - s);
                             }
                             lazy_limit!();
                             s = e;
@@ -1455,7 +1455,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 before = usize::MAX;
                             }
                         } else if MODE == Mode::ALL {
-                            light.passed += passed * CHARACTER_PASSED;
+                            let bytes = passed.saturating_mul(CHARACTER_PASSED);
+                            light.passed = light.passed.saturating_add(bytes);
                         }
                         lazy_limit!();
                         s = e;
@@ -1939,7 +1940,7 @@ fn skip_to_two(reg: &Regex, lazy: &Lazy, str: &[u8], mut s: usize) -> usize {
         if pair.is_some() {
             return s;
         }
-        len *= 2;
+        len = len.saturating_mul(2);
     }
     s
 }

@@ -770,7 +770,7 @@ pub fn onig_search_with_param(
     // Where something is needed that is not there, C makes no attempt either.
     if has_optimize {
         // what `find_near` has found is the first from here as well
-        let first = start + reg.dist_min as usize;
+        let first = start.saturating_add(reg.dist_min as usize);
         if (first..search_range(reg, str, range)).contains(&near)
             && reg.sub_anchor == 0
             && str[start..first].is_ascii()

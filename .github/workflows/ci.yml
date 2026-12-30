@@ -74,6 +74,7 @@ jobs:
           python3 tools/lazy_diff.py --count 3000
           python3 tools/ends_diff.py --count 3000
           python3 tools/near_diff.py --count 3000
+          python3 tools/never_diff.py --count 3000
         env:
           PORT_TARGET: i686-unknown-linux-musl
 
