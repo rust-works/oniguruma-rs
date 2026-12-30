@@ -59,6 +59,21 @@ fn fill_ends<T: Copy, const N: usize>(x: &mut [T], v: T) {
     }
 }
 
+/// Makes `list` as long as `n` if it is shorter. False if there is no memory for that, and then it is as
+/// it was.
+#[cold]
+#[inline(never)]
+fn lengthen<T: Clone + Default>(list: &mut Vec<T>, n: usize) -> bool {
+    let more = n.saturating_sub(list.len());
+    if list.try_reserve(more).is_err() {
+        return false;
+    }
+    if more != 0 {
+        list.resize(n, T::default());
+    }
+    true
+}
+
 /// `OnigRegion`: the spans of the last match. An entry that took no part is
 /// `ONIG_REGION_NOTPOS`.
 #[derive(Debug, Clone, Default)]
@@ -78,13 +93,26 @@ impl Region {
     }
 
     /// `onig_region_resize_clear`.
+    ///
+    /// Without memory C leaves `num_regs` entries that are not there, or are those of before. Here
+    /// there are none then.
     #[inline]
-    pub(crate) fn resize_clear(&mut self, n: usize) {
+    pub(crate) fn resize_clear(&mut self, n: usize) -> Result<(), i32> {
         if self.beg.len() != n || self.end.len() != n {
-            self.beg.resize(n, 0);
-            self.end.resize(n, 0);
+            self.resize(n)?;
         }
         self.clear();
+        Ok(())
+    }
+
+    fn resize(&mut self, n: usize) -> Result<(), i32> {
+        self.beg.clear();
+        self.end.clear();
+        if lengthen(&mut self.beg, n) && lengthen(&mut self.end, n) {
+            return Ok(());
+        }
+        self.beg.clear();
+        Err(ONIGERR_MEMORY)
     }
 
     /// `onig_region_clear`.
@@ -214,12 +242,15 @@ impl MatchParam {
     }
 
     /// `adjust_match_param`: the callout data starts each search empty.
-    pub(crate) fn adjust(&mut self, reg: &Regex) {
+    pub(crate) fn adjust(&mut self, reg: &Regex) -> Result<(), i32> {
         if !self.callout_data.is_empty() || reg.extra.has_callouts() {
+            let n = reg.extra.callouts.len();
             self.callout_data.clear();
-            self.callout_data
-                .resize(reg.extra.callouts.len(), CalloutData::default());
+            if !lengthen(&mut self.callout_data, n) {
+                return Err(ONIGERR_MEMORY);
+            }
         }
+        Ok(())
     }
 }
 

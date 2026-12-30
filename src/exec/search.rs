@@ -4,7 +4,7 @@
 use super::one_pass::{self, Bounds, Light, More};
 use super::stack::INVALID;
 use super::vm::{match_at, ptr_num, MatchArg, Now};
-use super::{MatchParam, Region};
+use super::{lengthen, MatchParam, Region};
 use crate::compile::{First, Literal, Mode, OnePass, OptimizeType, Regex, MOST_BEFORE, SHORT};
 use crate::enc::{
     onigenc_get_prev_char_head, onigenc_get_right_adjust_char_head, onigenc_step_back, Encoding,
@@ -439,14 +439,14 @@ pub fn onig_search_with_param(
     option: OnigOptionType,
     mp: &mut MatchParam,
 ) -> Result<Option<usize>, i32> {
-    mp.adjust(reg);
+    mp.adjust(reg)?;
 
     const CHECKS: OnigOptionType = ONIG_OPTION_POSIX_REGION | ONIG_OPTION_CHECK_VALIDITY_OF_STRING;
     if option & ONIG_OPTION_POSIX_REGION != 0 {
         return Err(ONIGERR_INVALID_ARGUMENT);
     }
     if let Some(region) = region.as_deref_mut() {
-        region.resize_clear(reg.num_mem as usize + 1);
+        region.resize_clear(reg.num_mem as usize + 1)?;
     }
     if start > str.len() || range > str.len() {
         return Ok(None);
@@ -467,9 +467,9 @@ pub fn onig_search_with_param(
         } else {
             find_at_end(reg, str, start)
         };
-        debug_assert_eq!(
-            Ok(found),
-            search_by_attempts(reg, str, start, range),
+        debug_assert!(
+            // which can be without memory
+            [Ok(found), Err(ONIGERR_MEMORY)].contains(&search_by_attempts(reg, str, start, range)),
             "from {start}"
         );
         if let Some(s) = found {
@@ -1064,7 +1064,9 @@ fn light_first(
     let first_cap = mp.stack.first_cap(ptr_num);
     let bounds = Bounds::new(way, first_cap, mp.retry_limit_in_match, area.from);
     let n = reg.num_mem as usize + 1;
-    make_room(&mut mp.mem, n);
+    if !has_room_for(&mut mp.mem, n) {
+        return Err(0);
+    }
     let mut light = Light::new(reg, str, &mut mp.mem[..n], &mut mp.light, bounds);
     let run = light.attempt(way);
     let mut any = at.is_some();
@@ -1133,12 +1135,10 @@ fn put_match(region: &mut Region, mem: &[[usize; 2]], keep: usize, s: usize, r: 
     }
 }
 
-/// `match_at` initializes these; they only have to be long enough.
+/// `match_at` initializes these; they only have to be long enough. False if there is no memory.
 #[inline(always)]
-fn make_room(mem: &mut Vec<[usize; 2]>, n: usize) {
-    if mem.len() < n {
-        mem.resize(n, [0; 2]);
-    }
+fn has_room_for(mem: &mut Vec<[usize; 2]>, n: usize) -> bool {
+    mem.len() >= n || lengthen(mem, n)
 }
 
 /// Both limits have to be far from what attempts that fail at once need, as C makes them.
@@ -1179,10 +1179,13 @@ fn general_search(
     // can: the first time that the stack grows is not checked, and the next time makes it as small
     // as the limit. Then a later attempt can meet the limit that needs less than those before it.
     let stack_limit = mp.match_stack_limit;
+    // C's are on the stack, or in one piece with its own, which it gets with the first attempt
+    let num_regs = reg.num_mem as usize + 1;
+    let has_mem = has_room_for(&mut mp.mem, num_regs);
     let can_skip = is_plain
+        && has_mem
         && has_room_for_first(mp.retry_limit_in_match, first_cap)
         && (stack_limit == 0 || stack_limit > MOST_BEFORE);
-    make_room(&mut mp.mem, reg.num_mem as usize + 1);
     let mut msa = MatchArg {
         reg,
         str,
@@ -1198,14 +1201,25 @@ fn general_search(
         retry_limit_in_search_counter: 0,
         best_len: ONIG_MISMATCH as isize,
         best_s: 0,
-        mem: &mut mp.mem[..reg.num_mem as usize + 1],
+        mem: if has_mem {
+            &mut mp.mem[..num_regs]
+        } else {
+            &mut []
+        },
         now: Now::default(),
     };
 
     msa.stack.search_start(ptr_num(reg));
+    let attempt = |msa: &mut MatchArg<'_>, upper, s| {
+        if has_mem {
+            match_at(msa, upper, s)
+        } else {
+            ONIGERR_MEMORY as isize
+        }
+    };
     let found = if str.is_empty() {
         msa.start = 0;
-        let r = match_at(&mut msa, 0, 0);
+        let r = attempt(&mut msa, 0, 0);
         finish(&mut msa, r, 0)
     } else {
         // an attempt leaves its stack for the next one
@@ -1224,14 +1238,14 @@ fn general_search(
             to
         };
         let (r, s) = search_loop(reg, str, area, next, |upper, s, _| {
-            if s < left_at {
+            if s < left_at && has_mem {
                 msa.stack.match_without_growing();
                 return (ONIG_MISMATCH as isize, s);
             }
             if has_skipped.take() {
                 msa.stack.match_without_growing();
             }
-            (match_at(&mut msa, upper, s), s)
+            (attempt(&mut msa, upper, s), s)
         });
         if has_skipped.get() {
             msa.stack.match_without_growing();

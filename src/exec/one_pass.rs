@@ -19,7 +19,7 @@ use super::vm::{
     skip_ascii, skip_byte, step, step_byte, step_cclass, step_cclass_not, step_mb, step_mix,
     step_other, step_word, string_cmp_ic, Ascii, ASCII_ALL, ASCII_NOT_NEWLINE, MAX_NEST_LEVEL,
 };
-use super::{fill, stack::INVALID, Region};
+use super::{fill, lengthen, stack::INVALID, Region};
 use crate::compile::{
     First, Follow, Lazy, Mode, Next, OnePass, Op, Regex, TextSegmentBoundaryType, MOST_LOOKED_AT,
     MOST_REPEATS, MOST_TRIED, MOST_TRIED_OPS,
@@ -373,7 +373,8 @@ const LAZY_MARKS: usize = 16;
 const MOST_BACK_KNOWN: usize = 1024;
 
 impl Known {
-    /// Before the first attempt of a search. False if the program or the text is not one for this.
+    /// Before the first attempt of a search. False if the program or the text is not one for this, or
+    /// there is no memory for it.
     #[cold]
     #[inline(never)]
     fn start(&mut self, reg: &Regex, str: &[u8], back: &mut Vec<Back>) -> bool {
@@ -391,13 +392,7 @@ impl Known {
             self.failed.clear();
             self.search = 1;
         }
-        if self.failed.len() < n {
-            self.failed.resize(n, Failed::default());
-        }
-        if back.len() < MOST_BACK_KNOWN {
-            back.resize(MOST_BACK_KNOWN, Back::default());
-        }
-        true
+        lengthen(&mut self.failed, n) && lengthen(back, MOST_BACK_KNOWN)
     }
 
     fn slot(&mut self, ops: usize, i: usize, s: usize) -> (u64, &mut Failed) {
@@ -405,6 +400,13 @@ impl Known {
         let key = u64::from(self.search) << 48 | (i as u64) << 32 | s as u64;
         (key, &mut self.failed[k])
     }
+}
+
+/// Makes room for one more in `list`, which is full. False if there is no memory for it.
+#[cold]
+#[inline(never)]
+fn has_grown<T>(list: &mut Vec<T>) -> bool {
+    list.try_reserve(1).is_ok()
 }
 
 #[inline]
@@ -512,8 +514,9 @@ impl<'a> Light<'a> {
     fn attempt_with_all(&mut self, way: OnePass) -> Attempt {
         let enc = self.reg.enc;
         let room = self.bounds.stack.max(MIN_BACK);
-        if self.work.back.len() < room {
-            self.work.back.resize(room, Back::default());
+        if self.work.back.len() < room && !lengthen(&mut self.work.back, room) {
+            // `match_at` needs less, or has the error that C has
+            return |_, _, _| LEFT;
         }
         if self.reg.options & ONIG_OPTION_FIND_LONGEST != 0 {
             if way.most() != 0
@@ -897,6 +900,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         least,
                         most: others,
                     };
+                    if known.open.len() == known.open.capacity() && !has_grown(&mut known.open) {
+                        return LEFT;
+                    }
                     known.open.push((count, high));
                     high = height;
                     back!(FAILED, i, s, 0, 0);
