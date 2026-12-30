@@ -70,6 +70,13 @@ def greedy(r):
 
 
 def cases(count, seed):
+    """Every other one with `(?s:` around all of it: only then is `.*` one operation that goes over the ends of lines, which
+    `(?s:.)*` is not."""
+    for k, (p, s) in enumerate(plain_cases(count, seed)):
+        yield (b'(?s:' + p + b')' if k % 2 else p), s
+
+
+def plain_cases(count, seed):
     r = random.Random(seed)
     for k in range(count):
         if k % 4 == 3:
