@@ -187,3 +187,25 @@ fn the_longest_match_with_groups() {
         assert_eq!(scratch.span(0), Some((0, subject.len())), "{p}");
     }
 }
+
+/// Steps of more than one operation, in the light matcher and past lazy loops: the size of an
+/// operation is no power of two on 32 bits.
+#[test]
+fn steps_over_operations() {
+    let mut scratch = Scratch::new();
+    for (p, subject, end) in [
+        ("[ab]".repeat(30), "ab".repeat(15), 30),
+        (
+            String::from("x.*?a") + &"[bc][cd]".repeat(9),
+            String::from("x--aa--a") + &"bd".repeat(10),
+            26,
+        ),
+    ] {
+        let re = Regex::new(p.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        // not every matcher is tried in the first search
+        for _ in 0..4 {
+            assert_eq!(re.search_in(&mut scratch, subject.as_bytes(), 0), Ok(true));
+            assert_eq!(scratch.span(0), Some((0, end)), "{p}");
+        }
+    }
+}

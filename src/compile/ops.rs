@@ -74,8 +74,13 @@ impl Next {
     /// By how many operations.
     #[inline]
     pub(crate) fn steps(self) -> isize {
-        // always a multiple, so that no more than a shift is needed
-        (self.0 >> Self::STEP.trailing_zeros()) as isize
+        // It is always a multiple. A shift is less work, but on 32 bits the size is no power of two.
+        const IS_SHIFT: bool = Next::STEP.count_ones() == 1;
+        if IS_SHIFT {
+            (self.0 >> Self::STEP.trailing_zeros()) as isize
+        } else {
+            (self.0 / Self::STEP) as isize
+        }
     }
 }
 
