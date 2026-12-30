@@ -54,6 +54,10 @@
 //! groups that call each other (`(?<a>\g<b>)(?<b>\g<c>)...`), which recurse once per link. Compile
 //! patterns you do not trust on a thread with stack to spare, and limit their length.
 //!
+//! A search that runs out of memory ends with the error
+//! [`ONIGERR_MEMORY`](codes::ONIGERR_MEMORY), as in C. Compiling a pattern does not: it aborts, as is
+//! usual in Rust.
+//!
 //! # Stability
 //!
 //! The modules that are not documented here are the port itself. They are public only for the

@@ -112,6 +112,13 @@ On Linux, with gcc:
 
 What any of them finds becomes a test in `tests/`.
 
+## Memory
+
+Nothing that a search allocates may abort: it asks with `try_reserve`, and returns `ONIGERR_MEMORY` where C needs memory for the
+same (callout data, region, groups and stack). The lists of the light matcher are its own, so without memory for one it leaves the
+attempt to `match_at`, which needs less. `tests/no_memory.rs` refuses each allocation of its searches in turn. Compiling aborts, where C returns
+`ONIGERR_MEMORY`.
+
 ## Stack
 
 Parsing and compiling recurse with the nesting of the pattern. `tests/stack_depth.rs` holds that a parse depth limit of 1024 fits a
