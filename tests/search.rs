@@ -160,6 +160,94 @@ fn one_regex_serves_several_threads() {
     });
 }
 
+/// Patterns for which a search looks for more than the compiler has: how the light matcher can make
+/// an attempt, and later what one has to start with.
+const LOOKED_INTO: [&str; 9] = [
+    "[ab]0",
+    "(a|0)$",
+    "^\\w+x",
+    "\\d+\\w",
+    "q.*?k",
+    "(a+)+b",
+    "[é0]a|あ",
+    "(?<!a)b+",
+    "\\Ab?c",
+];
+
+/// Short texts and long ones, with a match where the search starts, further on, and none.
+fn texts() -> [String; 6] {
+    [
+        "a0 qk aab éa".into(),
+        ". . 0a bc\n0 xx\nabx".into(),
+        String::new(),
+        format!("{}a0b", "- ".repeat(200)),
+        format!("{}\nab1x qék あ", "é.".repeat(150)),
+        "~".repeat(300),
+    ]
+}
+
+/// What a search finds that is the first one of its `Regex`.
+fn first_search(pattern: &str, text: &str, start: usize) -> Option<Vec<Span>> {
+    compile(pattern).search(text.as_bytes(), start).unwrap()
+}
+
+/// The searches of several threads look into one new `Regex` at the same time.
+#[test]
+fn a_new_regex_serves_several_threads() {
+    let texts = texts();
+    for pattern in LOOKED_INTO {
+        let want: Vec<_> = texts.iter().map(|t| first_search(pattern, t, 0)).collect();
+        for round in 0..if cfg!(miri) { 1 } else { 50 } {
+            let re = compile(pattern);
+            let barrier = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for thread in 0..4 {
+                    let (re, barrier, texts, want) = (&re, &barrier, &texts, &want);
+                    scope.spawn(move || {
+                        let mut scratch = Scratch::new();
+                        barrier.wait();
+                        for i in 0..2 * texts.len() {
+                            // some start with the same text, and some with another
+                            let i = (i + round * (thread / 2)) % texts.len();
+                            let found = re.search_in(&mut scratch, texts[i].as_bytes(), 0);
+                            let found = found.unwrap().then(|| spans(&scratch));
+                            assert_eq!(found, want[i], "{pattern} {:?}", texts[i]);
+                        }
+                    });
+                }
+            });
+        }
+    }
+}
+
+/// One `Scratch` for each `Regex` in turn, of which some are dropped, so that others may take their
+/// place in memory, and some searches end with an error.
+#[test]
+fn a_scratch_goes_from_one_regex_to_another() {
+    let kept = LOOKED_INTO.map(compile);
+    let slow = compile("(?:a|a)*c");
+    let long = "a".repeat(40) + "-c";
+    let mut scratch = Scratch::new();
+    for round in 0..3 {
+        for text in &texts() {
+            for (i, pattern) in LOOKED_INTO.into_iter().enumerate() {
+                let want = first_search(pattern, text, 0);
+                for re in [&kept[i], &compile(pattern), &kept[i]] {
+                    let found = re.search_in(&mut scratch, text.as_bytes(), 0).unwrap();
+                    assert_eq!(found.then(|| spans(&scratch)), want, "{pattern} {text:?}");
+                }
+            }
+            scratch.set_retry_limit_in_match(100);
+            let code = slow
+                .search_in(&mut scratch, long.as_bytes(), 0)
+                .unwrap_err()
+                .code;
+            assert_eq!(code, -17, "{round}");
+            scratch.set_retry_limit_in_match(10_000_000);
+        }
+    }
+}
+
 /// `DEFAULT_SUBEXP_CALL_MAX_NEST_LEVEL`: past 20 calls inside each other a call fails, as a
 /// mismatch and not an error. The answers are the C library's.
 #[test]
