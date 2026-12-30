@@ -263,7 +263,7 @@ fn lead_bytes_are_those_of_members() {
     }
 }
 
-/// Whatever ranges there are, and in whatever order: the same as from one lead byte at a time.
+/// Whatever ranges there are, in order: the same as from one lead byte at a time.
 #[test]
 fn lead_bytes_are_those_found_one_by_one() {
     let one_by_one = |ranges: &[OnigCodePoint]| {
@@ -293,7 +293,7 @@ fn lead_bytes_are_those_found_one_by_one() {
         .collect();
     let step = if cfg!(miri) { 17 } else { 1 };
     for a in all.iter().step_by(step) {
-        for b in all.iter().step_by(step) {
+        for b in all.iter().filter(|b| a[1] < b[0]).step_by(step) {
             let list = [2, a[0], a[1], b[0], b[1]];
             assert_eq!(
                 Ranges::from(&list[..]).lead_bytes(),
@@ -301,5 +301,29 @@ fn lead_bytes_are_those_found_one_by_one() {
                 "{list:x?}"
             );
         }
+    }
+    // more of them, many with the same lead bytes
+    let mut x = 1u32;
+    let mut random = |n: u32| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        (x >> 4) % n
+    };
+    for i in 0..if cfg!(miri) { 20 } else { 50_000 } {
+        let most = [3, 40, 700, 5000, 70_000][i % 5];
+        let mut list = [0].to_vec();
+        let mut from = [0, 0x700, 0xe000, 0x3_f000][random(4) as usize] + random(most);
+        for _ in 0..random(60) {
+            let to = from + random(most);
+            list.extend([from, to]);
+            from = to + 1 + random(most);
+        }
+        list[0] = list.len() as u32 / 2;
+        assert_eq!(
+            Ranges::from(&list[..]).lead_bytes(),
+            one_by_one(&list),
+            "{list:x?}"
+        );
     }
 }

@@ -413,15 +413,19 @@ impl Ranges {
     /// The bytes from 0x80 on that a character of these can start with in UTF-8, as the upper half
     /// of a `BitSet`: also in a form that is longer than it has to be.
     pub(crate) fn lead_bytes(&self) -> [u32; 4] {
-        let mut bytes = 0u128;
-        // the characters that a lead byte of three stands for: one of four stands for many times
-        // that, so that another range in the same ones adds nothing
-        let mut done = u32::MAX;
-        for r in self.ranges[1..].as_chunks::<2>().0 {
-            if r[1] >> 12 == done && r[0] >> 12 == done && r[0] >= 0x800 {
-                continue;
+        /// Characters with the same of these start with the same bytes in all forms, except that
+        /// not all of them have the shorter ones. It does not go down from one to the next.
+        fn block(code: OnigCodePoint) -> u32 {
+            match code {
+                0..0x800 => code >> 6,
+                0x800..0x1_0000 => 0x20 + (code >> 12),
+                _ => 0x40 + (code >> 18),
             }
-            done = r[1] >> 12;
+        }
+
+        let mut bytes = 0u128;
+        let (mut ranges, _) = self.ranges[1..].as_chunks::<2>();
+        while let [r, rest @ ..] = ranges {
             // the first of those for 2, 3 and 4 bytes, how many there are, and what each stands for
             for (first, n, shift) in [(0xc0, 32, 6), (0xe0, 16, 12), (0xf0, 5, 18)] {
                 let [from, to] = r.map(|code| code >> shift);
@@ -429,6 +433,15 @@ impl Ranges {
                 if from <= to {
                     bytes |= u128::from((2u64 << to) - (1 << from)) << (first - 0x80);
                 }
+            }
+            // those that end in the same block add nothing
+            let done = block(r[1]);
+            ranges = rest;
+            while ranges.get(7).is_some_and(|r| block(r[1]) == done) {
+                ranges = &ranges[8..];
+            }
+            while ranges.first().is_some_and(|r| block(r[1]) == done) {
+                ranges = &ranges[1..];
             }
         }
         [0, 32, 64, 96].map(|shift| (bytes >> shift) as u32)
