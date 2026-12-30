@@ -14,8 +14,8 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use super::vm::{
-    ascii_of, ascii_pair, ascii_word, byte, can_go_on, char_before, chars, last_char, last_place,
-    lazy_run, same_bytes, second, skip_ascii, skip_byte, step, step_byte, step_cclass,
+    ascii_of, ascii_pair, ascii_word, byte, can_go_on, char_before, chars, goes_on_here, last_char,
+    last_place, lazy_run, same_bytes, second, skip_ascii, skip_byte, step, step_byte, step_cclass,
     step_cclass_not, step_mb, step_mix, step_other, step_word, string_cmp_ic, Ascii, ASCII_ALL,
     ASCII_NOT_NEWLINE, MAX_NEST_LEVEL,
 };
@@ -1357,7 +1357,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         Mode::KNOWN => (s | (LAZY_MARKS - 1)) + 1,
                         _ => usize::MAX,
                     };
-                    if lazy.after.steps() == 0 {
+                    let is_here = goes_on_here(reg, first, str, s, end);
+                    if !is_here && lazy.after.steps() == 0 {
                         let near = &str[..end.min(mark)];
                         let mut e = skip_to(&lazy.stop, near, s);
                         if first.then != 0 {
@@ -1387,8 +1388,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     }
                     let (goes_on, takes) = match str.get(s) {
                         Some(&c) => (
-                            bitset_at(&first.set, u32::from(c))
-                                && (first.then == 0 || can_go_on_from(reg, first, str, s)),
+                            is_here
+                                || bitset_at(&first.set, u32::from(c))
+                                    && (first.then == 0 || can_go_on_from(reg, first, str, s)),
                             bitset_at(&lazy.takes, u32::from(c)),
                         ),
                         None => (first.at_end, false),

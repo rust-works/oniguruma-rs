@@ -1456,9 +1456,26 @@ fn run<const UTF8: bool>(
                     let to = rel(pc, *addr);
                     let first = &lazy.first;
                     if !lazy.is_exact
+                        || goes_on_here(reg, first, str, s, right_range)
                         || can_start!(first) && can_go_on(reg, first, str, s, right_range)
                         || lacks_room!(usize::from(first.room))
                     {
+                        push_alt!(to.addr(), s);
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+                    if lazy.after.steps() == 0
+                        && str
+                            .get(s)
+                            .is_some_and(|&c| c < 0x80 && bitset_at(&lazy.takes, u32::from(c)))
+                        && goes_on_here(reg, first, str, s + 1, right_range)
+                    {
+                        // `lazy_run` would come to that, and this to the same again
+                        s += 1;
+                        if first.mem_end != 0 {
+                            set_end!(first.mem_end as usize, s);
+                        }
+                        backtracks!(u64::from(first.fails));
                         push_alt!(to.addr(), s);
                         pc = pc.wrapping_add(1);
                         continue 'vm;
@@ -2933,6 +2950,26 @@ pub(super) fn lazy_run<const HAS_MARK: bool>(
         n += 1;
     }
     (s, n, false)
+}
+
+/// Whether there is an ASCII character at `s` that `follow` can start with, and after it one that it
+/// can go on with. If not, that says nothing.
+#[inline(always)]
+pub(super) fn goes_on_here(
+    reg: &Regex,
+    follow: &Follow,
+    str: &[u8],
+    s: usize,
+    right_range: usize,
+) -> bool {
+    let (Some(&c), Some(&d)) = (str.get(s), str.get(s + 1)) else {
+        return false;
+    };
+    s + 1 < right_range
+        && c < 0x80
+        && bitset_at(&follow.set, u32::from(c))
+        && (follow.then == 0
+            || second(reg, follow).is_none_or(|then| bitset_at(then, u32::from(d))))
 }
 
 /// Whether what `follow` is of can go on after the character at `s`, as far as that is known.

@@ -217,12 +217,12 @@ impl Program {
         const MOST: usize = 50;
 
         for i in 0..self.ops.len() {
-            let addr = match self.ops[i] {
+            let (addr, body) = match self.ops[i] {
                 Op::PushLoop { addr, .. }
                 | Op::PushOrJumpLoop { addr, .. }
-                | Op::RepeatOne { addr, .. } => addr,
-                Op::AnyCharStar { .. } | Op::AnyCharMlStar { .. } => 1,
-                Op::PushLazy { next, .. } => next.steps() as i32,
+                | Op::RepeatOne { addr, .. } => (addr, 1),
+                Op::AnyCharStar { .. } | Op::AnyCharMlStar { .. } => (1, 0),
+                Op::PushLazy { addr, next, .. } => (next.steps() as i32, addr),
                 _ => continue,
             };
             let Some((mut first, set)) =
@@ -230,6 +230,13 @@ impl Program {
             else {
                 continue;
             };
+            // Not worth it if all that the loop takes can come second, as in a*aa: it is left to tell
+            // at the end of the loop only.
+            let body = target(i, body, self.ops.len()).and_then(|at| first_bytes(&self.ops[at]));
+            let is_of_use = body.is_none_or(|b| b.iter().zip(set).any(|(b, s)| b & !s != 0));
+            if !is_of_use && !matches!(self.ops[i], Op::PushLazy { .. }) {
+                continue;
+            }
             let n = self.seconds.iter().position(|s| *s == set);
             let n = n.unwrap_or(self.seconds.len());
             if n == MOST {
@@ -248,7 +255,7 @@ impl Program {
                 *follow = first;
             } else if let Op::PushLazy { lazy, .. } = &mut self.ops[i] {
                 // one is enough where the loop does not take what comes after it
-                if (0..4).all(|w| lazy.takes[w] & first.set[w] == 0) {
+                if !is_of_use || (0..4).all(|w| lazy.takes[w] & first.set[w] == 0) {
                     first.then = 0;
                 }
                 lazy.is_exact = true;
