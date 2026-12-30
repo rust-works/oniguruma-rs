@@ -1,7 +1,7 @@
 //! What `exec::one_pass` has to know of a program: `Program::one_pass`.
 
 use core::sync::atomic::{
-    AtomicU32,
+    AtomicBool, AtomicU32,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -108,10 +108,27 @@ impl Mode {
 /// What `Program::only_one_pass` says, if it has been asked: it is only worth it for a program that
 /// has much to do. That is a hint: any thread finds the same, whether it sees what another found or
 /// not.
+///
+/// Several threads can be at it at the same time, and each can be held up between a load and a
+/// store. So each word goes from 0 to one other value, which depends on the program alone, and
+/// nothing else is ever stored there: a late store repeats what is there, and takes nothing back.
+///
+/// * `is_used`: false -> true, by a search in a short text that has seen neither this nor `how`.
+/// * `how`: `NEW` -> `NO`, or -> `YES` with all that belongs to it, by a later search or one in a
+///   longer text, whether that sees `is_used` or not.
+/// * `start`: `NEW` -> `LOOKED`, or -> `LOOKED | FIRST` with all that belongs to it, by a thread that
+///   has seen or found `how`. Before that it stores the words of `first`, each of which has one value
+///   too.
+///
+/// A thread that does not see a store yet does the same work again, or goes without the light
+/// matcher for one more search.
 #[derive(Debug, Default)]
 pub(crate) struct Found {
+    is_used: AtomicBool,
     how: AtomicU32,
-    /// The sets of `First`, if `how` has `FIRST`: written before that.
+    /// What is known of `First`.
+    start: AtomicU32,
+    /// The sets of `First`, if `start` has `FIRST`: written before that.
     first: [AtomicSet; 2],
 }
 
@@ -155,19 +172,16 @@ impl First<'_> {
 }
 
 impl Found {
+    /// Nothing has been looked for: of `how` and `start`.
     const NEW: u32 = 0;
-    const USED: u32 = 1;
+
+    // of `how`
     const NO: u32 = 2;
     const YES: u32 = 4;
     const MODE: u32 = 8;
-    /// There is a `First`, and its `at_end`.
-    const FIRST: u32 = 32;
-    const AT_END: [u32; 2] = [64, 128];
     const ROOM: u32 = 1 << 8;
     const MOST: u32 = 1 << 16;
     const CAN_LACK: u32 = 1 << 24;
-    /// `First::of_line`.
-    const LINE: u32 = 1 << 25;
     /// `OnePass::is_simple`.
     const SIMPLE: u32 = 1 << 26;
     /// `OnePass::is_one_char`.
@@ -178,8 +192,14 @@ impl Found {
     const TO_END: u32 = 1 << 29;
     /// `OnePass::is_nested`.
     const NESTED: u32 = 1 << 30;
+
+    // of `start`
     /// It has been looked whether there is a `First`.
-    const LOOKED: u32 = 1 << 31;
+    const LOOKED: u32 = 1;
+    /// There is one, and its `at_end` and `of_line`.
+    const FIRST: u32 = 2;
+    const AT_END: [u32; 2] = [4, 8];
+    const LINE: u32 = 16;
 }
 
 impl Clone for Found {
@@ -349,8 +369,8 @@ impl Program {
     #[inline(always)]
     pub(crate) fn one_pass(&self, len: usize) -> Option<OnePass> {
         let mut found = self.one_pass.how.load(Acquire);
-        if found < Found::NO {
-            found = self.look_for_one_pass(found, len);
+        if found == Found::NEW {
+            found = self.look_for_one_pass(len);
         }
         (found & Found::YES != 0).then_some(OnePass(found))
     }
@@ -375,11 +395,14 @@ impl Program {
 
     #[cold]
     #[inline(never)]
-    fn look_for_one_pass(&self, found: u32, len: usize) -> u32 {
+    fn look_for_one_pass(&self, len: usize) -> u32 {
         let found = if self.literal != Literal::No {
             Found::NO
-        } else if found == Found::NEW && len <= SHORT {
-            Found::USED
+        } else if len <= SHORT && !self.one_pass.is_used.load(Relaxed) {
+            #[cfg(test)]
+            tests::hold_up();
+            self.one_pass.is_used.store(true, Relaxed);
+            return Found::NEW;
         } else {
             match self.only_one_pass().or_else(|| self.only_light()) {
                 None => Found::NO,
@@ -410,6 +433,8 @@ impl Program {
                 }
             }
         };
+        #[cfg(test)]
+        tests::hold_up();
         self.one_pass.how.store(found, Release);
         found
     }
@@ -526,10 +551,12 @@ impl Program {
     /// `look_for_first`, noted.
     #[cold]
     #[inline(never)]
-    fn note_first(&self, found: u32) -> u32 {
-        let first = Found::LOOKED | self.look_for_first();
-        self.one_pass.how.fetch_or(first, Release);
-        found | first
+    fn note_first(&self) -> u32 {
+        let start = Found::LOOKED | self.look_for_first();
+        #[cfg(test)]
+        tests::hold_up();
+        self.one_pass.start.store(start, Release);
+        start
     }
 
     /// Finds what `first_of_attempts` has, and what is to be noted for it.
@@ -623,12 +650,12 @@ impl Program {
     /// is looked for the first time that it is of use, as many searches never need it.
     #[inline(always)]
     pub(crate) fn first_of_attempts(&self) -> Option<First<'_>> {
-        let mut found = self.one_pass.how.load(Acquire);
-        if found & Found::LOOKED == 0 {
-            if found < Found::NO {
+        let mut found = self.one_pass.start.load(Acquire);
+        if found == Found::NEW {
+            if self.one_pass.how.load(Relaxed) == Found::NEW {
                 return None;
             }
-            found = self.note_first(found);
+            found = self.note_first();
         }
         (found & Found::FIRST != 0).then(|| First {
             sets: &self.one_pass.first,
@@ -640,13 +667,13 @@ impl Program {
     /// Whether `first_of_attempts` has been asked before.
     #[inline(always)]
     pub(crate) fn has_looked_for_first(&self) -> bool {
-        self.one_pass.how.load(Relaxed) & Found::LOOKED != 0
+        self.one_pass.start.load(Relaxed) != Found::NEW
     }
 
     /// `First::of_line`, if `first_of_attempts` has been asked.
     #[inline(always)]
     pub(crate) fn is_of_line(&self) -> bool {
-        self.one_pass.how.load(Relaxed) & Found::LINE != 0
+        self.one_pass.start.load(Relaxed) & Found::LINE != 0
     }
 
     /// Whether at each choice it can be told which way can match, if any does. What C comes back
@@ -1581,5 +1608,133 @@ fn takes_code(op: &Op, code: OnigCodePoint) -> bool {
         Op::Word { .. } => Encoding::Utf8.is_code_word(code),
         Op::NoWord => !Encoding::Utf8.is_code_word(code),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::compile::{onig_new, Regex};
+    use crate::exec::{onig_search_with_param, MatchParam};
+    use crate::syntax::ONIG_SYNTAX_PERL_NG;
+
+    const LONG: usize = SHORT + 1;
+
+    std::thread_local! {
+        /// How long the next `hold_up` is, or 0 for never.
+        static DELAY: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    }
+
+    /// Before each store of what has been found: here a thread can be held up, for up to 30 us.
+    pub(super) fn hold_up() {
+        let x = DELAY.get();
+        if x != 0 {
+            DELAY.set(x.wrapping_mul(1_103_515_245).wrapping_add(12345) | 1);
+            let start = std::time::Instant::now();
+            while start.elapsed().as_nanos() < u128::from((x >> 16) % 30_000) {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    fn regex(pattern: &str) -> Regex {
+        let syntax = &ONIG_SYNTAX_PERL_NG;
+        onig_new(pattern.as_bytes(), 0, Encoding::Utf8, syntax, 0).unwrap()
+    }
+
+    /// All that threads can have left there but for `is_used`, which is only a hint.
+    fn found(re: &Regex) -> (u32, u32, [BitSet; 2]) {
+        let Found {
+            how, start, first, ..
+        } = &re.one_pass;
+        let sets = first
+            .each_ref()
+            .map(|set| set.each_ref().map(|w| w.load(Relaxed)));
+        (how.load(Relaxed), start.load(Relaxed), sets)
+    }
+
+    /// The work of threads that were held up, one after they have seen that nothing was there, in
+    /// each order, with that of others in between.
+    #[test]
+    fn a_late_store_takes_nothing_back() {
+        // with a `First` and without, of a line, and one without the light matcher
+        for pattern in ["[ab]0", "\\d+\\w", "^a", "a*", "(?i:k)|.", "abc"] {
+            let steps: [fn(&Regex); 4] = [
+                |re| re.one_pass.is_used.store(true, Relaxed),
+                |re| {
+                    re.look_for_one_pass(LONG);
+                },
+                |re| {
+                    re.note_first();
+                },
+                |re| {
+                    re.one_pass(1);
+                    re.first_of_attempts();
+                },
+            ];
+            let done = regex(pattern);
+            done.one_pass(LONG);
+            done.first_of_attempts();
+            let want = found(&done);
+            assert!(want.0 != Found::NEW && want.1 != Found::NEW);
+            for order in 0..steps.len().pow(5) {
+                let re = regex(pattern);
+                let mut rest = order;
+                for _ in 0..5 {
+                    let before = found(&re);
+                    steps[rest % steps.len()](&re);
+                    rest /= steps.len();
+                    let now = found(&re);
+                    // each goes from nothing to the one value, and stays there
+                    assert!(before.0 == Found::NEW || before.0 == now.0);
+                    assert!(before.1 == Found::NEW || before.1 == now.1);
+                }
+                re.one_pass(LONG);
+                re.first_of_attempts();
+                assert_eq!(found(&re), want, "{pattern} {order}");
+            }
+        }
+    }
+
+    /// After several threads have been at a new one, a program that is for the light matcher has it.
+    #[test]
+    fn threads_leave_the_light_matcher_on() {
+        let short = "- ".repeat(20);
+        let long = "- ".repeat(200) + "1a";
+        for threads in [2, 4, 8] {
+            for round in 0..if cfg!(miri) { 4 } else { 1000 } {
+                // the optimization has nothing for it, so that a long text needs its `First`
+                let re = regex("\\d+\\w");
+                let waiting = AtomicU32::new(threads as u32);
+                std::thread::scope(|scope| {
+                    for thread in 0..threads {
+                        let texts = [&short, &long, &long];
+                        let (re, waiting) = (&re, &waiting);
+                        scope.spawn(move || {
+                            let mut mp = MatchParam::new();
+                            DELAY.set(
+                                ((round * 8 + thread + 1) as u32).wrapping_mul(2_654_435_761) | 1,
+                            );
+                            // all at once, which a `Barrier` does not do
+                            waiting.fetch_sub(1, Release);
+                            while waiting.load(Acquire) != 0 {
+                                core::hint::spin_loop();
+                            }
+                            for i in 0..3 {
+                                let text = texts[(i + round + thread) % 3].as_bytes();
+                                let end = text.len();
+                                onig_search_with_param(re, text, 0, end, None, 0, &mut mp).unwrap();
+                            }
+                        });
+                    }
+                });
+                let (how, start, _) = found(&re);
+                assert!(how & Found::YES != 0, "{threads} {round} {how:x}");
+                assert!(start == Found::NEW || start & Found::FIRST != 0);
+                assert!(re.one_pass(1).is_some() && re.first_of_attempts().is_some());
+            }
+        }
     }
 }
