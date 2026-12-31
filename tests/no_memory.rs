@@ -175,7 +175,8 @@ fn try_all(
             if r == Err(ONIGERR_MEMORY) {
                 errors += 1;
                 // no span is told that is not of this search, but where C has not come to the region
-                let is_untouched = !search.reg.callouts.is_empty() && spans(&region) == untouched;
+                let is_untouched =
+                    !search.reg.extra.callouts.is_empty() && spans(&region) == untouched;
                 let n = region.num_regs();
                 assert!(n == 0 || n == all.0.len() || is_untouched, "{}", what());
                 assert_eq!(region.end.len(), n, "{}", what());
