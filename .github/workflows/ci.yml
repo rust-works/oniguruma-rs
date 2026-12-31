@@ -9,7 +9,7 @@ on:
   pull_request:
     paths-ignore: ['**.md', 'LICENSE']
   schedule:
-    - cron: '17 3 * * 1' # weekly: the comparison with new random cases
+    - cron: '17 3 * * 1' # weekly: the comparison with new random cases, and the rest of Miri
   workflow_dispatch:
 
 permissions:
@@ -92,10 +92,11 @@ jobs:
       - name: Comparison with the C reference, of what NEON does
         run: python3 tools/scan_diff.py --count 20000
 
+  # The other two ways to run it are in weekly_miri: each takes 10 to 16 minutes.
   miri:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -103,14 +104,6 @@ jobs:
       - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
       - name: The matcher under Miri
         run: cargo "+$NIGHTLY" miri test --test vm_ops
-        env:
-          MIRIFLAGS: -Zmiri-strict-provenance
-      - name: The same with the other model of what pointers may do
-        run: cargo "+$NIGHTLY" miri test --test vm_ops
-        env:
-          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-tree-borrows
-      - name: The same where addresses have 32 bits
-        run: cargo "+$NIGHTLY" miri test --test vm_ops --target i686-unknown-linux-gnu
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
 
@@ -137,3 +130,21 @@ jobs:
           python3 tools/nested_diff.py --count 200000 --seed "$SEED"
           tools/loops_diff.sh 15000 "$SEED"
           python3 tools/scan_diff.py --count 50000 --seed "$SEED" --shared
+
+  weekly_miri:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
+      - name: The matcher under Miri, with the other model of what pointers may do
+        run: cargo "+$NIGHTLY" miri test --test vm_ops
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-tree-borrows
+      - name: The same where addresses have 32 bits
+        run: cargo "+$NIGHTLY" miri test --test vm_ops --target i686-unknown-linux-gnu
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance

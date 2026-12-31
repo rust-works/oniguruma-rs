@@ -79,7 +79,8 @@ runs patterns both ways and compares.
 
 - Commit straight to `main` and push after each piece that compiles. CI (`.github/workflows/ci.yml`) then runs the tests on
   x86_64 and aarch64, clippy, rustfmt, the MSRV, a `no_std` target, Miri and the comparisons below with fixed seeds;
-  once a week it runs the comparisons with a new seed.
+  once a week it runs the comparisons with a new seed, and Miri with tree borrows and with 32-bit addresses. Run those
+  two by hand before a push that changes the matcher.
 - The public API is what `src/lib.rs` documents. The other modules are `#[doc(hidden)]`: public for the tools, and free to change.
 - No AI attribution in commit messages.
 - Keep files under about 3,000 lines.
