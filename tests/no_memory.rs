@@ -345,3 +345,85 @@ fn the_interface_for_rust_tells_that_there_is_no_memory() {
         found.map(|f| f.is_some())
     );
 }
+
+/// The stack that is left when it could not grow is that of before, and a limit counts from there.
+#[test]
+fn the_stack_that_is_left_is_not_the_one_that_was_refused() {
+    let reg = &compile(br"(?:a|b)*c\z", ONIG_OPTION_NONE);
+    let text = |n: usize| [&b"a".repeat(n)[..], b"c"].concat();
+    // How long the text is, how many allocations are granted, and how many refused after that. Then
+    // what C keeps, if anything, and finds in the next search, with a limit for the stack.
+    let limited: Found = Err(ONIGERR_MATCH_STACK_LIMIT_OVER);
+    let cases = [
+        // the stack of the first size, and that with room for more
+        (170, 1, 1, Some(160), limited),
+        // C has no memory to save it either
+        (170, 1, usize::MAX, None, Ok(Some(0))),
+        // the second time it is not a copy
+        (330, 2, 1, Some(320), Ok(Some(0))),
+        (330, 2, usize::MAX, Some(320), Ok(Some(0))),
+        // what C asks for first is the copy after the attempt
+        (170, 0, 1, None, Ok(Some(0))),
+    ];
+    for (len, granted, refused, keeps, then) in cases {
+        let run = |mp: &mut MatchParam, len: usize| {
+            let str = &text(len)[..];
+            onig_search_with_param(reg, str, 0, str.len(), None, ONIG_OPTION_NONE, mp)
+        };
+        let mut mp = MatchParam::new();
+        let str = text(len);
+        // and one for the groups, which C has on the stack
+        let (r, n) = with_refusals(granted + 1, refused, || {
+            onig_search_with_param(reg, &str, 0, str.len(), None, ONIG_OPTION_NONE, &mut mp)
+        });
+        let what = format!("{len} {granted} {refused}");
+        assert!(n != 0, "{what}");
+        assert_eq!(r, Err(ONIGERR_MEMORY), "{what}");
+        assert_eq!(mp.kept().map(|kept| kept.0), keeps, "{what}");
+        mp.match_stack_limit = 200;
+        assert_eq!(run(&mut mp, 230), then, "then {what}");
+    }
+}
+
+/// C has the groups on its stack, which it gets with the first attempt.
+#[test]
+fn a_search_without_an_attempt_needs_no_memory_for_the_groups() {
+    let reg = &compile(b"(a)bc", ONIG_OPTION_NONE);
+    let run = |str: &[u8]| {
+        let mut mp = MatchParam::new();
+        with_refusals(0, usize::MAX, || {
+            onig_search_with_param(reg, str, str.len(), 0, None, ONIG_OPTION_NONE, &mut mp)
+        })
+    };
+    assert_eq!(run(b"xxxxxx"), (Ok(None), 1));
+    assert_eq!(run(b"xxabcx"), (Err(ONIGERR_MEMORY), 1));
+}
+
+/// The light matcher is not C's: without memory for it the search goes on as in C.
+#[test]
+fn only_the_light_matcher_is_without_memory() {
+    let reg = &compile(b"(a)(b)", ONIG_OPTION_NONE);
+    let run = |mp: &mut MatchParam| {
+        onig_search_with_param(reg, b"xxab", 0, 4, None, ONIG_OPTION_NONE, mp)
+    };
+    // which does not come before the second search
+    for _ in 0..2 {
+        assert_eq!(run(&mut MatchParam::new()), Ok(Some(2)));
+    }
+    let mut mp = MatchParam::new();
+    assert_eq!(with_refusals(0, 1, || run(&mut mp)), (Ok(Some(2)), 1));
+    let mut mp = MatchParam::new();
+    let all = with_refusals(0, usize::MAX, || run(&mut mp));
+    assert_eq!(all, (Err(ONIGERR_MEMORY), 2));
+}
+
+/// What callouts have counted is of one search.
+#[test]
+fn callouts_count_from_the_start_in_each_search() {
+    let reg = &compile(b"(?:a(*MAX{3}))*b", ONIG_OPTION_NONE);
+    let mut mp = MatchParam::new();
+    for _ in 0..3 {
+        let r = onig_search_with_param(reg, b"aaab", 0, 4, None, ONIG_OPTION_NONE, &mut mp);
+        assert_eq!(r, Ok(Some(0)));
+    }
+}

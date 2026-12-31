@@ -24,7 +24,9 @@ pub struct Error {
     pub code: i32,
     /// The message `onig_error_code_to_str` writes. It is bytes because a message that quotes a
     /// name can cut it inside a multibyte character; `Display` replaces what is not UTF-8. It is
-    /// empty if there was no memory for it, and `Display` then writes what the code stands for.
+    /// empty if there was no memory for it, and `Display` then writes what the code stands for. In the
+    /// seven messages of the compiler that quote a name (-215 to -220 and -223), there is a `%n` in its
+    /// place then.
     pub message: Vec<u8>,
 }
 

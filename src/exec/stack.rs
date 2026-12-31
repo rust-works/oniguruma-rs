@@ -141,7 +141,7 @@ impl Stack {
 
     /// `MATCH_ARG_FREE`.
     pub(super) fn search_end(&mut self, ptr_num: usize) {
-        if self.saved && self.kept.is_none() {
+        if self.saved && self.kept.is_none() && self.cap != 0 {
             self.kept = Some((self.cap, ptr_num));
         }
     }
@@ -202,6 +202,7 @@ impl Stack {
     #[cold]
     #[inline(never)]
     pub(super) fn grow(&mut self, n: usize, limit: u32) -> Result<(), i32> {
+        let before = (self.cap, self.is_alloca);
         let mut at = self.top + self.extra;
         // not more than there can be, which `double` refuses
         let end = at.saturating_add(n);
@@ -217,13 +218,35 @@ impl Stack {
         if self.top >= self.buf.len() {
             let n = self.cap.clamp(self.top + 1, next_fill(self.top));
             if self.buf.try_reserve(n - self.buf.len()).is_err() {
-                self.match_end();
+                self.without_memory(before);
                 return Err(ONIGERR_MEMORY);
             }
             self.buf.resize(n, Entry::default());
         }
         self.lim = self.room(self.extra);
         Ok(())
+    }
+
+    /// What C leaves of a stack that had `cap` entries when the memory for more was refused: that one. If
+    /// it was the `alloca` one, it is copied to where it can stay, and nothing is left if there is no
+    /// memory for that either.
+    fn without_memory(&mut self, (cap, was_alloca): (usize, bool)) {
+        let has_doubled = self.cap != cap;
+        let is_left = if was_alloca {
+            // else it is the copy after an attempt that was refused, as the stack itself needs none
+            let mut copy = Vec::<Entry>::new();
+            // which the compiler would leave out, and take for granted
+            has_doubled
+                && core::hint::black_box(&mut copy)
+                    .try_reserve_exact(cap)
+                    .is_ok()
+        } else {
+            // else it is the first one
+            has_doubled || !self.buf.is_empty()
+        };
+        // `search_end` keeps none of 0 entries
+        self.cap = if is_left { cap } else { 0 };
+        self.match_end();
     }
 
     /// `stack_double`. Where the limit cuts the new size below what is in use, C has still
