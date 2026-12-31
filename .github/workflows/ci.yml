@@ -148,3 +148,7 @@ jobs:
         run: cargo "+$NIGHTLY" miri test --test vm_ops --target i686-unknown-linux-gnu
         env:
           MIRIFLAGS: -Zmiri-strict-provenance
+      - name: What threads find about a program, in the orders the memory model allows
+        run: cargo "+$NIGHTLY" miri test --lib compile::one_pass
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-address-reuse-cross-thread-rate=0
