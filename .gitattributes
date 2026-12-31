@@ -1,0 +1,4 @@
+# The answers and the C sources are compared byte by byte, so git must not change their line ends.
+* text=auto eol=lf
+tests/golden.txt -text
+reference/** -text
