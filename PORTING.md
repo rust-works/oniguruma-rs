@@ -64,53 +64,14 @@ What is done in another way than in C, and where it is argued that nobody can te
 A search with a limit for all its retries (`retry_limit_in_search`) uses neither the light matcher nor the skipping. `tests/light.rs`
 runs patterns both ways and compares.
 
-## Modules
-
-| Rust                       | C                                             |
-|----------------------------|-----------------------------------------------|
-| `src/enc/`                 | `regenc.[ch]`, `utf8.c`, `ascii.c`, `unicode.c`, `unicode_*` |
-| `src/error.rs`             | `regerror.c`, the codes in `oniguruma.h`      |
-| `src/syntax.rs`, `types.rs`| `regsyntax.c`, `oniguruma.h`, `regint.h`      |
-| `src/parse/`               | `regparse.[ch]`                               |
-| `src/compile/`             | `regcomp.c`, `regtrav.c`                      |
-| `src/exec/`                | `regexec.c`                                   |
-
 ## Working
 
-- Commit straight to `main` and push after each piece that compiles. CI (`.github/workflows/ci.yml`) then runs the tests on
-  x86_64 and aarch64, clippy, rustfmt, the MSRV, a `no_std` target, Miri and the comparisons below with fixed seeds;
-  once a week it runs the comparisons with a new seed, and Miri with tree borrows and with 32-bit addresses. Run those
-  two by hand before a push that changes the matcher.
-- The public API is what `src/lib.rs` documents. The other modules are `#[doc(hidden)]`: public for the tools, and free to change.
+- CI (`.github/workflows/ci.yml`) runs the tests on x86_64 and aarch64, clippy, rustfmt, the MSRV, a `no_std` target, Miri and the
+  comparisons with fixed seeds; once a week it runs the comparisons with a new seed, and the slower runs of Miri. Run those by
+  hand before a push that changes the matcher. [docs/guides/testing.md](docs/guides/testing.md) says how.
+- [docs/architecture.md](docs/architecture.md) has the modules and what they are in the C.
 - No AI attribution in commit messages.
 - Keep files under about 3,000 lines.
-
-## Comparing with the C
-
-On Linux, with gcc:
-
-- `tools/parse_diff.py`: the parse tree or the error; with `--compile`, the byte code and the search hints.
-- `tools/search_diff.py`: the result and spans from every start; with `--shared`, one match parameter for all the cases.
-- `tools/scan_diff.py` and `tools/stack_diff.py`: the same for what looks at many bytes at a time, and for stack limits around the
-  sizes at which the stack grows. Run them after a change to `src/simd.rs`, to a loop or to what is pushed.
-- `tools/option_diff.py`: the same with every option, given to the compilation, to the search and to both.
-- `tools/nested_diff.py`: the same for all small patterns of a loop in a group in a loop; `--count` takes some of them.
-- `tools/{ways,state,count,known,many,run,rounds,behind,edge,fold,call,near,wild,full,often,never,second,lazy,ends,hand,open_count,round}_diff.py`: the same, each aimed at one thing that a faster matcher can get
-  wrong; the first lines of each say what. `tools/loops_diff.sh` runs them all. A new way through the matcher wants a generator that
-  is seen to fail when the way is broken.
-- `tools/cases_diff.py`: the cases of `tools/cases/`, which no generator makes or too seldom. Each is there for a guard whose loss
-  nothing else noticed, or for a place that nothing else reached. A case that is found by hand goes there.
-- `--primed` with any of those: each match parameter has the stack of a search before. A light matcher is tried in some places only then.
-- `--state` with any of those: also what a search leaves in the match parameter for the next one, the size of the stack that is kept.
-  A search that answers without an attempt where C makes one, or makes one where C does not, differs in nothing else.
-- `PORT_TARGET=i686-unknown-linux-musl` before any of those: the port with addresses of 32 bits, against the same C. An operation is 60
-  bytes there and not 64, and only what is on 32 bits shows a step that counts on the latter. CI runs the case files and some of the
-  generators so.
-- `cargo +nightly fuzz run diff`: port and C in one process, on inputs that coverage of the port guides (`fuzz/src/lib.rs` has
-  how bytes become patterns). `cargo +nightly fuzz run search` is the port alone under AddressSanitizer.
-- `tools/bench.py`: the speed of both. A change to `src/exec/vm.rs` wants a run before and after.
-
-What any of them finds becomes a test in `tests/`.
 
 ## Memory
 
