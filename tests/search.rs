@@ -56,6 +56,25 @@ fn errors_carry_the_code_and_oniguruma_s_words() {
     assert_eq!(e.to_string(), "parse depth limit over");
 }
 
+/// The encoder of UTF-8 makes four bytes of a code up to `0x1fffff`, but no character starts with
+/// `0xf5` or more: the string that the parser makes of such a code is refused only when the strings
+/// of the pattern are looked at. The answers are the C library's.
+#[test]
+fn a_code_point_that_is_no_character_is_refused() {
+    for code in [0x14_0000, 0x14_001a, 0x17_ffff, 0x1f_ffff] {
+        for (before, after) in [("", ""), ("(", ")"), (".", ""), ("a|", ""), ("", "*")] {
+            let p = format!("{before}\\x{{{code:x}}}{after}");
+            let e = Regex::new(p.as_bytes(), 0).map(drop).unwrap_err();
+            assert_eq!(e.code, -400, "{p}");
+        }
+        let class = format!("[\\x{{{code:x}}}]");
+        assert!(Regex::new(class.as_bytes(), 0).is_ok(), "{class}");
+    }
+    for p in [r"\x{13ffff}", r"\x{10ffff}", r"\x{d800}"] {
+        assert!(Regex::new(p.as_bytes(), 0).is_ok(), "{p}");
+    }
+}
+
 #[test]
 fn limits_stop_a_search() {
     let re = compile(r"(a+)+b");

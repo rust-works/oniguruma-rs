@@ -444,6 +444,7 @@ impl Parser<'_, '_> {
                     .env
                     .tree
                     .node_new_str_with_options(&buf[..len.max(0) as usize], options);
+                // The bytes may be no character, as those for 0x140000 to 0x1fffff in UTF-8 are.
                 self.env.tree.may_reduce = true;
             }
 
