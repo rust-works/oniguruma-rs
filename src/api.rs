@@ -120,6 +120,24 @@ impl Regex {
     /// the whole match and of each group, or `None` when nothing matches or `start` is past the end.
     /// `\K` can move the start of the whole match, and look-behind sees what is before `start`.
     ///
+    /// # Text that is not valid UTF-8
+    ///
+    /// The end of a span can be past the end of `subject` when `subject` ends inside a character.
+    /// The C library reports the same: it takes the length of a character from its first byte.
+    /// Nothing outside `subject` is read, but `&subject[start..end]` would panic. So check the
+    /// text with [`str::from_utf8`](core::str::from_utf8) first, or take the match with
+    /// `subject.get(start..end)`:
+    ///
+    /// ```
+    /// use oniguruma_rs::{options::ONIG_OPTION_NONE, Regex};
+    ///
+    /// let subject = b"\xe3\x81"; // the first two bytes of a character of three
+    /// let spans = Regex::new(br"\w", ONIG_OPTION_NONE)?.search(subject, 0)?.expect("a match");
+    /// assert_eq!(spans, [Some((0, 3))]);
+    /// assert_eq!(subject.get(0..3), None);
+    /// # Ok::<(), oniguruma_rs::Error>(())
+    /// ```
+    ///
     /// # Errors
     ///
     /// A limit that was reached (see [`Scratch`]), or a `(*ERROR)` in the pattern.
@@ -226,6 +244,9 @@ impl Scratch {
 
     /// Span `i` of the last match: entry 0 is the whole match, and a group that took no part (or
     /// a number past the last) is `None`.
+    ///
+    /// The end can be past the end of the subject when that ends inside a character: see
+    /// [`Regex::search`].
     pub fn span(&self, i: usize) -> Span {
         let b = *self.region.beg.get(i)?;
         let e = *self.region.end.get(i)?;
