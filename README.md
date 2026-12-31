@@ -32,8 +32,12 @@ This is a backtracking engine; read [Untrusted patterns](https://docs.rs/oniguru
 The port and the C are run side by side on generated patterns and subjects, and have to agree on every byte code operation, error, message and span:
 in CI by the scripts in `tools/`, and by a fuzzer (`fuzz/`) that calls both in one process.
 
-The matcher reads its program, stack and captures without bounds checks, which is the crate's only `unsafe` code.
-It relies on a check of the program that every compilation ends with, and runs under Miri in CI and under AddressSanitizer in the fuzzer.
+There is `unsafe` code in two places, and the compiler refuses it everywhere else:
+
+- The matcher reads its program, stack and captures without bounds checks. It relies on a check of the program that every compilation ends with, and runs under Miri in CI.
+- The searches for where a match can start read a block of bytes at a time, with the vector instructions of x86-64 and AArch64.
+
+The fuzzer runs both under AddressSanitizer.
 
 ## Development
 
