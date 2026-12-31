@@ -69,7 +69,10 @@ What any of them finds becomes a test in `tests/`.
 |-----------------|---------------------------|---------------------------------------------------------------------------------------------------|
 | `ci.yml`        | Each push and pull request | Tests on x86-64 and ARM, lints, Rust 1.89, `no_std`, coverage, Miri, comparisons with the C        |
 | `ci.yml`        | Weekly                    | More comparisons with new random cases, the other ways to run Miri                                |
-| `platforms.yml` | As `ci.yml`, once public  | Tests on macOS and Windows; by hand until then                                                    |
+| `platforms.yml` | Each push and pull request | Tests on macOS and Windows                                                                        |
 | `security.yml`  | Each push, and weekly     | Advisories, licences of dependencies, secrets in the history                                      |
 | `links.yml`     | Changed documents, monthly | Links in the documents                                                                            |
 | `release.yml`   | A tag `v*`                | [Publishing](release.md)                                                                          |
+
+`main` takes changes only by pull request, with `x86_64`, `aarch64`, `coverage`, `miri`, `security` and both platforms passing.
+The comparisons run in the `x86_64` job.

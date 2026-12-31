@@ -21,9 +21,9 @@ It needs the repository secret `CARGO_REGISTRY_TOKEN`, a crates.io token that ma
 2. Since the last release that changed the matcher, both [fuzz targets](../../fuzz/README.md) have run for some hours without a find.
 3. `tools/bench.py` on x86-64 and ARM shows nothing slower than in the last release that is not explained in the changelog.
 4. If the release changes figures or limits, [performance](../performance.md) and [limitations](../limitations.md) say so.
-5. Set `version` in `Cargo.toml`, move `[Unreleased]` in `CHANGELOG.md` to `[X.Y.Z] - YYYY-MM-DD`, and commit as `release: X.Y.Z`.
+5. Set `version` in `Cargo.toml`, move `[Unreleased]` in `CHANGELOG.md` to `[X.Y.Z] - YYYY-MM-DD`, and merge that by pull request as `release: X.Y.Z`.
 6. `cargo publish --dry-run`
-7. Tag that commit and push the tag:
+7. Tag the commit on `main` and push the tag:
 
    ```bash
    git tag vX.Y.Z && git push origin vX.Y.Z
