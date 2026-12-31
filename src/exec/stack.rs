@@ -241,8 +241,8 @@ impl Stack {
                     .try_reserve_exact(cap)
                     .is_ok()
         } else {
-            // else it is the first one
-            has_doubled || !self.buf.is_empty()
+            // else it is the first one of the search, and has not been doubled yet
+            has_doubled || self.saved || cap != INIT_MATCH_STACK_SIZE
         };
         // `search_end` keeps none of 0 entries
         self.cap = if is_left { cap } else { 0 };

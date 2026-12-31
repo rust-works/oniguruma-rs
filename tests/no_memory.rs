@@ -349,39 +349,67 @@ fn the_interface_for_rust_tells_that_there_is_no_memory() {
 /// The stack that is left when it could not grow is that of before, and a limit counts from there.
 #[test]
 fn the_stack_that_is_left_is_not_the_one_that_was_refused() {
-    let reg = &compile(br"(?:a|b)*c\z", ONIG_OPTION_NONE);
+    let short = &compile(br"(?:a|b)*c\z", ONIG_OPTION_NONE);
+    // more than fit in the stack that needs no allocation in C
+    let groups = [&b"(a)?".repeat(30)[..], br"\30?(?:a|b)*c"].concat();
+    let long = &compile(&groups, ONIG_OPTION_NONE);
+    let one = &compile(b"c", ONIG_OPTION_NONE);
     let text = |n: usize| [&b"a".repeat(n)[..], b"c"].concat();
-    // How long the text is, how many allocations are granted, and how many refused after that. Then
-    // what C keeps, if anything, and finds in the next search, with a limit for the stack.
-    let limited: Found = Err(ONIGERR_MATCH_STACK_LIMIT_OVER);
+    let run = |reg: &Regex, mp: &mut MatchParam, str: &[u8]| {
+        onig_search_with_param(reg, str, 0, str.len(), None, ONIG_OPTION_NONE, mp)
+    };
+    // Whether there is a stack from a search before, how long the text is, and how many allocations are
+    // refused. Then what is left of the stack, after the more allocations the more were granted; how many
+    // that takes cannot be told, as the stack is filled in steps of its own.
     let cases = [
-        // the stack of the first size, and that with room for more
-        (170, 1, 1, Some(160), limited),
-        // C has no memory to save it either
-        (170, 1, usize::MAX, None, Ok(Some(0))),
-        // the second time it is not a copy
-        (330, 2, 1, Some(320), Ok(Some(0))),
-        (330, 2, usize::MAX, Some(320), Ok(Some(0))),
-        // what C asks for first is the copy after the attempt
-        (170, 0, 1, None, Ok(Some(0))),
+        // C asks for nothing before this one grows, so there is no answer of C's when that is refused.
+        // That nothing is left then is a choice.
+        (short, false, 170, 1, &[None, Some(160)][..]),
+        (short, false, 330, 1, &[None, Some(160), Some(320)]),
+        // Here C has no memory to save the first one either. The second is not a copy.
+        (short, false, 330, usize::MAX, &[None, Some(320)]),
+        // One that was kept stays, also if this search has filled nothing of it.
+        (short, true, 20, usize::MAX, &[Some(160)]),
+        (short, true, 170, usize::MAX, &[Some(160)]),
+        (short, true, 330, usize::MAX, &[Some(160), Some(320)]),
+        // C asks for the first one, and there is none if that is refused.
+        (long, false, 20, 1, &[None]),
+        (long, false, 20, usize::MAX, &[None]),
+        (long, false, 170, usize::MAX, &[None, Some(160)]),
     ];
-    for (len, granted, refused, keeps, then) in cases {
-        let run = |mp: &mut MatchParam, len: usize| {
-            let str = &text(len)[..];
-            onig_search_with_param(reg, str, 0, str.len(), None, ONIG_OPTION_NONE, mp)
-        };
-        let mut mp = MatchParam::new();
-        let str = text(len);
-        // and one for the groups, which C has on the stack
-        let (r, n) = with_refusals(granted + 1, refused, || {
-            onig_search_with_param(reg, &str, 0, str.len(), None, ONIG_OPTION_NONE, &mut mp)
-        });
-        let what = format!("{len} {granted} {refused}");
-        assert!(n != 0, "{what}");
-        assert_eq!(r, Err(ONIGERR_MEMORY), "{what}");
-        assert_eq!(mp.kept().map(|kept| kept.0), keeps, "{what}");
-        mp.match_stack_limit = 200;
-        assert_eq!(run(&mut mp, 230), then, "then {what}");
+    for (i, (reg, used, len, refused, sizes)) in cases.into_iter().enumerate() {
+        let str = &text(len)[..];
+        let mut left = Vec::new();
+        for granted in 0.. {
+            let mut mp = MatchParam::new();
+            if used {
+                assert_eq!(run(one, &mut mp, &text(20)), Ok(Some(20)));
+                assert_eq!(mp.kept().map(|kept| kept.0), Some(160));
+            }
+            let (r, n) = with_refusals(granted, refused, || run(reg, &mut mp, str));
+            if n == 0 {
+                break;
+            }
+            let what = format!("case {i}, {granted} granted");
+            if r == Ok(Some(0)) {
+                // The light matcher had none, and the search went on without it.
+                continue;
+            }
+            assert_eq!(r, Err(ONIGERR_MEMORY), "{what}");
+            let size = mp.kept().map(|kept| kept.0);
+            // what C finds next with that size: only the stack that is no allocation grows past the limit
+            mp.match_stack_limit = 200;
+            let found = if size == Some(320) || size.is_none() && core::ptr::eq(reg, short) {
+                Ok(Some(0))
+            } else {
+                Err(ONIGERR_MATCH_STACK_LIMIT_OVER)
+            };
+            assert_eq!(run(reg, &mut mp, &text(230)), found, "{what}, then");
+            if left.last() != Some(&size) {
+                left.push(size);
+            }
+        }
+        assert!(left.starts_with(sizes), "case {i}: {left:?}");
     }
 }
 
