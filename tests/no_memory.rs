@@ -3,6 +3,8 @@
 //!
 //! The allocator of this program refuses what it is told to, in the thread that asks for it.
 
+#![allow(unsafe_code)] // an allocator is unsafe to write
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 

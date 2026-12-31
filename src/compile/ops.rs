@@ -67,7 +67,7 @@ impl Next {
     pub(crate) const STEP: i32 = core::mem::size_of::<Op>() as i32;
 
     /// `n` operations on.
-    pub(crate) fn by(n: i32) -> Option<Next> {
+    pub(crate) fn by(n: i32) -> Option<Self> {
         n.checked_mul(Self::STEP).map(Next)
     }
 
@@ -86,7 +86,7 @@ impl Next {
 
 impl Default for Next {
     fn default() -> Self {
-        Next(Self::STEP)
+        Self(Self::STEP)
     }
 }
 
@@ -112,7 +112,7 @@ pub struct Follow {
 
 impl Default for Follow {
     fn default() -> Self {
-        Follow {
+        Self {
             set: [!0; BITSET_REAL_SIZE],
             at_end: true,
             then: 0,

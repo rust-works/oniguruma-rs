@@ -35,7 +35,7 @@ fn mb(out: &mut String, m: &[u32]) {
 
 fn list(out: &mut String, ns: &[i32]) {
     out.push(' ');
-    let ns: Vec<String> = ns.iter().map(|n| n.to_string()).collect();
+    let ns: Vec<String> = ns.iter().map(std::string::ToString::to_string).collect();
     out.push_str(&ns.join(","));
 }
 
@@ -158,7 +158,7 @@ fn op(out: &mut String, op: &Op) {
         Op::PushOrJumpExact1 { addr, c }
         | Op::PushOrJumpLoop { addr, c, .. }
         | Op::PushOrJumpMem { addr, c, .. } => {
-            p!("push-or-jump {addr} {c}")
+            p!("push-or-jump {addr} {c}");
         }
         Op::PushIfPeekNext { addr, c } => p!("push-if-peek {addr} {c}"),
         Op::Repeat { id, addr } | Op::RepeatOne { id, addr, .. } => p!("repeat {id} {addr}"),
@@ -262,7 +262,11 @@ fn run(out: &mut String, enc: Encoding, options: u32, depth: u32, pattern: &[u8]
         out.push(' ');
         hex(out, &e.name);
         out.push('=');
-        let groups: Vec<String> = e.back_refs.iter().map(|n| n.to_string()).collect();
+        let groups: Vec<String> = e
+            .back_refs
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         out.push_str(&groups.join(","));
     }
 
@@ -330,7 +334,7 @@ fn dump() {
                 options.parse().unwrap(),
                 depth.parse().unwrap(),
                 &pattern,
-            )
+            );
         }));
         if result.is_err() {
             out = String::from("PANIC\n");

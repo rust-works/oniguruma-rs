@@ -656,9 +656,9 @@ mod ssse3 {
     impl Set {
         #[inline]
         #[target_feature(enable = "ssse3")]
-        fn new(set: &BitSet) -> Set {
+        fn new(set: &BitSet) -> Self {
             let w = set.map(|w| w as i32);
-            Set {
+            Self {
                 ascii: _mm_setr_epi32(w[0], w[1], w[2], w[3]),
                 other: _mm_setr_epi32(w[4], w[5], w[6], w[7]),
             }
@@ -731,9 +731,9 @@ mod avx2 {
     impl Set {
         #[inline]
         #[target_feature(enable = "avx2")]
-        fn new(set: &BitSet) -> Set {
+        fn new(set: &BitSet) -> Self {
             let w = set.map(|w| w as i32);
-            Set {
+            Self {
                 ascii: _mm256_broadcastsi128_si256(_mm_setr_epi32(w[0], w[1], w[2], w[3])),
                 other: _mm256_broadcastsi128_si256(_mm_setr_epi32(w[4], w[5], w[6], w[7])),
             }

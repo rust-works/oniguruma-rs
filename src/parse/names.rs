@@ -83,8 +83,8 @@ pub struct NameTable {
 const NONE: u32 = u32::MAX;
 
 impl NameTable {
-    pub(super) const fn new() -> NameTable {
-        NameTable {
+    pub(super) const fn new() -> Self {
+        Self {
             entries: Vec::new(),
             bins: Vec::new(),
         }

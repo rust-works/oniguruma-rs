@@ -661,26 +661,25 @@ impl Parser<'_, '_> {
         let mut r = 0;
         if self.pend(p) {
             return Err(ONIGERR_EMPTY_GROUP_NAME);
-        } else {
-            c = self.fetch(&mut p);
-            if c == end_code {
-                return Err(ONIGERR_EMPTY_GROUP_NAME);
-            }
+        }
+        c = self.fetch(&mut p);
+        if c == end_code {
+            return Err(ONIGERR_EMPTY_GROUP_NAME);
+        }
 
-            if self.is_code_digit_ascii(c) {
-                num_type = RefNum::IsAbsNum;
-                digit_count += 1;
-            } else if c == u(b'-') {
-                num_type = RefNum::IsRelNum;
-                sign = -1;
-                pnum_head = p;
-            } else if c == u(b'+') {
-                num_type = RefNum::IsRelNum;
-                sign = 1;
-                pnum_head = p;
-            } else if !self.is_code_word(c) {
-                r = ONIGERR_INVALID_CHAR_IN_GROUP_NAME;
-            }
+        if self.is_code_digit_ascii(c) {
+            num_type = RefNum::IsAbsNum;
+            digit_count += 1;
+        } else if c == u(b'-') {
+            num_type = RefNum::IsRelNum;
+            sign = -1;
+            pnum_head = p;
+        } else if c == u(b'+') {
+            num_type = RefNum::IsRelNum;
+            sign = 1;
+            pnum_head = p;
+        } else if !self.is_code_word(c) {
+            r = ONIGERR_INVALID_CHAR_IN_GROUP_NAME;
         }
 
         while !self.pend(p) {
@@ -783,37 +782,36 @@ impl Parser<'_, '_> {
         let mut sign = 1;
         if self.pend(p) {
             return Err(ONIGERR_EMPTY_GROUP_NAME);
-        } else {
-            c = self.fetch(&mut p);
-            if c == end_code {
-                return Err(ONIGERR_EMPTY_GROUP_NAME);
-            }
+        }
+        c = self.fetch(&mut p);
+        if c == end_code {
+            return Err(ONIGERR_EMPTY_GROUP_NAME);
+        }
 
-            if self.is_code_digit_ascii(c) {
-                if is_ref {
-                    num_type = RefNum::IsAbsNum;
-                } else {
-                    r = ONIGERR_INVALID_GROUP_NAME;
-                }
-            } else if c == u(b'-') {
-                if is_ref {
-                    num_type = RefNum::IsRelNum;
-                    sign = -1;
-                    pnum_head = p;
-                } else {
-                    r = ONIGERR_INVALID_GROUP_NAME;
-                }
-            } else if c == u(b'+') {
-                if is_ref {
-                    num_type = RefNum::IsRelNum;
-                    sign = 1;
-                    pnum_head = p;
-                } else {
-                    r = ONIGERR_INVALID_GROUP_NAME;
-                }
-            } else if !self.is_code_word(c) {
-                r = ONIGERR_INVALID_CHAR_IN_GROUP_NAME;
+        if self.is_code_digit_ascii(c) {
+            if is_ref {
+                num_type = RefNum::IsAbsNum;
+            } else {
+                r = ONIGERR_INVALID_GROUP_NAME;
             }
+        } else if c == u(b'-') {
+            if is_ref {
+                num_type = RefNum::IsRelNum;
+                sign = -1;
+                pnum_head = p;
+            } else {
+                r = ONIGERR_INVALID_GROUP_NAME;
+            }
+        } else if c == u(b'+') {
+            if is_ref {
+                num_type = RefNum::IsRelNum;
+                sign = 1;
+                pnum_head = p;
+            } else {
+                r = ONIGERR_INVALID_GROUP_NAME;
+            }
+        } else if !self.is_code_word(c) {
+            r = ONIGERR_INVALID_CHAR_IN_GROUP_NAME;
         }
 
         if r == 0 {

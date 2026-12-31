@@ -67,6 +67,11 @@
 #![warn(missing_docs)]
 extern crate alloc;
 
+/// So that `cargo test` runs the example in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 mod api;
 mod bytes;
 #[doc(hidden)]

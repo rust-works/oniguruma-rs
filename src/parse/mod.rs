@@ -63,8 +63,8 @@ pub struct Extras {
 }
 
 impl Extras {
-    const fn new() -> Extras {
-        Extras {
+    const fn new() -> Self {
+        Self {
             names: NameTable::new(),
             callouts: Vec::new(),
             callout_tags: Vec::new(),
@@ -182,7 +182,7 @@ pub struct ParseEnv<'p> {
 
 impl<'p> ParseEnv<'p> {
     /// A limit of 0 means the default, as with `onig_set_parse_depth_limit`.
-    pub fn new(pattern: &'p [u8], parse_depth_limit: u32) -> ParseEnv<'p> {
+    pub fn new(pattern: &'p [u8], parse_depth_limit: u32) -> Self {
         ParseEnv {
             options: ONIG_OPTION_NONE,
             case_fold_flag: ONIGENC_CASE_FOLD_DEFAULT,

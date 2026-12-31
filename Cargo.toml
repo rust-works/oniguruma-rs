@@ -11,7 +11,7 @@ readme = "README.md"
 keywords = ["regex", "oniguruma", "jq", "backtracking", "no_std"]
 categories = ["text-processing", "no-std"]
 # The examples are the tools' and need tools/ and reference/, which are not in the package.
-include = ["/src/**/*", "/Cargo.toml", "/LICENSE", "/LICENSE-UNICODE", "/README.md"]
+include = ["/src/**/*", "/Cargo.toml", "/CHANGELOG.md", "/LICENSE", "/LICENSE-UNICODE", "/README.md"]
 
 [dependencies]
 
@@ -44,3 +44,66 @@ path = "tools/bench.rs"
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+[lints.rust]
+# Allowed in two places only, each with its reason: the matcher (`exec::vm::run`) and `simd`.
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+
+# What C does with its integers has to be done here too, so conversions are deliberate.
+cast_lossless = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+
+# The names, the order and the length of functions follow the C, so that the two can be read side by side.
+branches_sharing_code = "allow"
+if_not_else = "allow"
+items_after_statements = "allow"
+many_single_char_names = "allow"
+match_same_arms = "allow"
+needless_continue = "allow"
+needless_pass_by_ref_mut = "allow"
+nonminimal_bool = "allow"
+redundant_else = "allow"
+similar_names = "allow"
+single_match_else = "allow"
+too_many_lines = "allow"
+
+# The Unicode tables are generated, with the numbers as C has them.
+unreadable_literal = "allow"
+
+# Chosen for speed and measured.
+inline_always = "allow"
+manual_midpoint = "allow"
+naive_bytecount = "allow"
+needless_pass_by_value = "allow"
+trivially_copy_pass_by_ref = "allow"
+
+# Matters of taste, or with too many false alarms.
+debug_assert_with_mut_call = "allow"
+doc_markdown = "allow"
+enum_glob_use = "allow"
+explicit_iter_loop = "allow"
+equatable_if_let = "allow"
+format_push_string = "allow"
+manual_let_else = "allow"
+missing_const_for_fn = "allow"
+must_use_candidate = "allow"
+option_if_let_else = "allow"
+large_stack_arrays = "allow"
+range_plus_one = "allow"
+redundant_pub_crate = "allow"
+suspicious_operation_groupings = "allow"
+too_long_first_doc_paragraph = "allow"
+tuple_array_conversions = "allow"
+unnecessary_wraps = "allow"
+useless_let_if_seq = "allow"
+wildcard_imports = "allow"

@@ -68,16 +68,16 @@ pub enum Encoding {
 impl Encoding {
     pub fn name(self) -> &'static str {
         match self {
-            Encoding::Ascii => "US-ASCII",
-            Encoding::Utf8 => "UTF-8",
+            Self::Ascii => "US-ASCII",
+            Self::Utf8 => "UTF-8",
         }
     }
 
     #[inline]
     pub fn max_enc_len(self) -> usize {
         match self {
-            Encoding::Ascii => 1,
-            Encoding::Utf8 => 4,
+            Self::Ascii => 1,
+            Self::Utf8 => 4,
         }
     }
 
@@ -88,8 +88,8 @@ impl Encoding {
 
     pub fn flag(self) -> u32 {
         match self {
-            Encoding::Ascii => ENC_FLAG_ASCII_COMPATIBLE | ENC_FLAG_SKIP_OFFSET_1,
-            Encoding::Utf8 => {
+            Self::Ascii => ENC_FLAG_ASCII_COMPATIBLE | ENC_FLAG_SKIP_OFFSET_1,
+            Self::Utf8 => {
                 ENC_FLAG_ASCII_COMPATIBLE | ENC_FLAG_UNICODE | ENC_FLAG_SKIP_OFFSET_1_OR_0
             }
         }
@@ -103,7 +103,7 @@ impl Encoding {
     /// `ONIGENC_IS_UNICODE_ENCODING`.
     #[inline]
     pub fn is_unicode_encoding(self) -> bool {
-        self == Encoding::Utf8
+        self == Self::Utf8
     }
 
     /// `ONIGENC_IS_SINGLEBYTE`.
@@ -116,8 +116,8 @@ impl Encoding {
     #[inline]
     pub fn mbc_enc_len(self, s: &[u8], p: usize) -> usize {
         match self {
-            Encoding::Ascii => 1,
-            Encoding::Utf8 => utf8::mbc_enc_len(byte_at(s, p)),
+            Self::Ascii => 1,
+            Self::Utf8 => utf8::mbc_enc_len(byte_at(s, p)),
         }
     }
 
@@ -135,33 +135,33 @@ impl Encoding {
     #[inline]
     pub fn mbc_to_code(self, s: &[u8], p: usize, end: usize) -> OnigCodePoint {
         match self {
-            Encoding::Ascii => OnigCodePoint::from(byte_at(s, p)),
-            Encoding::Utf8 => utf8::mbc_to_code(s, p, end),
+            Self::Ascii => OnigCodePoint::from(byte_at(s, p)),
+            Self::Utf8 => utf8::mbc_to_code(s, p, end),
         }
     }
 
     /// The encoded length of `code`, or a negative error code.
     pub fn code_to_mbclen(self, code: OnigCodePoint) -> i32 {
         match self {
-            Encoding::Ascii => {
+            Self::Ascii => {
                 if code < 0x100 {
                     1
                 } else {
                     ONIGERR_INVALID_CODE_POINT_VALUE
                 }
             }
-            Encoding::Utf8 => utf8::code_to_mbclen(code),
+            Self::Utf8 => utf8::code_to_mbclen(code),
         }
     }
 
     /// Writes `code` to `buf` and returns its length, or a negative error code.
     pub fn code_to_mbc(self, code: OnigCodePoint, buf: &mut [u8]) -> i32 {
         match self {
-            Encoding::Ascii => {
+            Self::Ascii => {
                 buf[0] = (code & 0xff) as u8;
                 1
             }
-            Encoding::Utf8 => utf8::code_to_mbc(code, buf),
+            Self::Utf8 => utf8::code_to_mbc(code, buf),
         }
     }
 
@@ -176,8 +176,8 @@ impl Encoding {
         fold: &mut [u8],
     ) -> usize {
         match self {
-            Encoding::Ascii => ascii::mbc_case_fold(s, pp, fold),
-            Encoding::Utf8 => utf8::mbc_case_fold(flag, s, pp, end, fold),
+            Self::Ascii => ascii::mbc_case_fold(s, pp, fold),
+            Self::Utf8 => utf8::mbc_case_fold(flag, s, pp, end, fold),
         }
     }
 
@@ -187,8 +187,8 @@ impl Encoding {
         f: &mut ApplyAllCaseFoldFunc<'_>,
     ) -> i32 {
         match self {
-            Encoding::Ascii => ascii::onigenc_ascii_apply_all_case_fold(f),
-            Encoding::Utf8 => unicode::onigenc_unicode_apply_all_case_fold(flag, f),
+            Self::Ascii => ascii::onigenc_ascii_apply_all_case_fold(f),
+            Self::Utf8 => unicode::onigenc_unicode_apply_all_case_fold(flag, f),
         }
     }
 
@@ -202,8 +202,8 @@ impl Encoding {
         items: &mut CaseFoldCodeItems,
     ) -> usize {
         match self {
-            Encoding::Ascii => ascii::onigenc_ascii_get_case_fold_codes_by_str(s, p, items),
-            Encoding::Utf8 => {
+            Self::Ascii => ascii::onigenc_ascii_get_case_fold_codes_by_str(s, p, items),
+            Self::Utf8 => {
                 unicode::onigenc_unicode_get_case_fold_codes_by_str(self, flag, s, p, end, items)
             }
         }
@@ -212,16 +212,16 @@ impl Encoding {
     /// The ctype of the property named by `s[p..end]`, or a negative error code.
     pub fn property_name_to_ctype(self, s: &[u8], p: usize, end: usize) -> i32 {
         match self {
-            Encoding::Ascii => ascii::onigenc_minimum_property_name_to_ctype(self, s, p, end),
-            Encoding::Utf8 => unicode::onigenc_unicode_property_name_to_ctype(self, s, p, end),
+            Self::Ascii => ascii::onigenc_minimum_property_name_to_ctype(self, s, p, end),
+            Self::Utf8 => unicode::onigenc_unicode_property_name_to_ctype(self, s, p, end),
         }
     }
 
     #[inline]
     pub fn is_code_ctype(self, code: OnigCodePoint, ctype: OnigCtype) -> bool {
         match self {
-            Encoding::Ascii => code < 128 && is_ascii_code_ctype(code, ctype),
-            Encoding::Utf8 => unicode::onigenc_unicode_is_code_ctype(code, ctype),
+            Self::Ascii => code < 128 && is_ascii_code_ctype(code, ctype),
+            Self::Utf8 => unicode::onigenc_unicode_is_code_ctype(code, ctype),
         }
     }
 
@@ -229,8 +229,8 @@ impl Encoding {
     #[inline]
     pub fn is_code_word(self, code: OnigCodePoint) -> bool {
         match self {
-            Encoding::Ascii => self.is_code_ctype(code, ONIGENC_CTYPE_WORD),
-            Encoding::Utf8 => unicode::is_code_word(code),
+            Self::Ascii => self.is_code_ctype(code, ONIGENC_CTYPE_WORD),
+            Self::Utf8 => unicode::is_code_word(code),
         }
     }
 
@@ -240,8 +240,8 @@ impl Encoding {
         ctype: OnigCtype,
     ) -> Result<(OnigCodePoint, &'static [OnigCodePoint]), i32> {
         match self {
-            Encoding::Ascii => Err(ONIG_NO_SUPPORT_CONFIG),
-            Encoding::Utf8 => Ok((0x80, unicode::onigenc_unicode_ctype_code_range(ctype)?)),
+            Self::Ascii => Err(ONIG_NO_SUPPORT_CONFIG),
+            Self::Utf8 => Ok((0x80, unicode::onigenc_unicode_ctype_code_range(ctype)?)),
         }
     }
 
@@ -249,8 +249,8 @@ impl Encoding {
     #[inline]
     pub fn left_adjust_char_head(self, s: &[u8], start: usize, p: usize) -> usize {
         match self {
-            Encoding::Ascii => p,
-            Encoding::Utf8 => utf8::left_adjust_char_head(s, start, p),
+            Self::Ascii => p,
+            Self::Utf8 => utf8::left_adjust_char_head(s, start, p),
         }
     }
 
@@ -261,8 +261,8 @@ impl Encoding {
 
     pub fn is_valid_mbc_string(self, s: &[u8], p: usize, end: usize) -> bool {
         match self {
-            Encoding::Ascii => true,
-            Encoding::Utf8 => utf8::is_valid_mbc_string(s, p, end),
+            Self::Ascii => true,
+            Self::Utf8 => utf8::is_valid_mbc_string(s, p, end),
         }
     }
 

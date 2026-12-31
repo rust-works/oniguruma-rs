@@ -21,8 +21,8 @@ pub struct NodeId(
 
 impl NodeId {
     #[inline]
-    pub(super) fn new(index: usize) -> NodeId {
-        NodeId(NonZeroU32::MIN.saturating_add(index as u32))
+    pub(super) fn new(index: usize) -> Self {
+        Self(NonZeroU32::MIN.saturating_add(index as u32))
     }
 
     #[inline]

@@ -50,13 +50,13 @@ impl Bytes {
 
 impl Default for Bytes {
     fn default() -> Self {
-        Bytes(Repr::Short(0, [0; SHORT]))
+        Self(Repr::Short(0, [0; SHORT]))
     }
 }
 
 impl From<&[u8]> for Bytes {
     fn from(s: &[u8]) -> Self {
-        let mut b = Bytes::default();
+        let mut b = Self::default();
         b.extend_from_slice(s);
         b
     }
@@ -130,20 +130,22 @@ impl Groups {
 
 impl Default for Groups {
     fn default() -> Self {
-        Groups(Numbers::Few(0, [0; FEW]))
+        Self(Numbers::Few(0, [0; FEW]))
     }
 }
 
 impl From<i32> for Groups {
     fn from(num: i32) -> Self {
-        Groups(Numbers::Few(1, [num, 0, 0]))
+        Self(Numbers::Few(1, [num, 0, 0]))
     }
 }
 
 impl From<&[i32]> for Groups {
     fn from(nums: &[i32]) -> Self {
-        let mut g = Groups::default();
-        nums.iter().for_each(|&n| g.push(n));
+        let mut g = Self::default();
+        for &n in nums {
+            g.push(n);
+        }
         g
     }
 }

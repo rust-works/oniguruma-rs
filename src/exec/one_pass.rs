@@ -46,16 +46,16 @@ pub(super) struct Bounds {
 }
 
 impl Bounds {
-    pub(super) fn new(one_pass: OnePass, stack: usize, backtracks: u64, from: usize) -> Bounds {
+    pub(super) fn new(one_pass: OnePass, stack: usize, backtracks: u64, from: usize) -> Self {
         let choices = backtracks / u64::from(MOST_LOOKED_AT);
         match stack.checked_sub(usize::from(one_pass.room())) {
-            Some(stack) => Bounds {
+            Some(stack) => Self {
                 stack,
                 choices,
                 backtracks,
                 from,
             },
-            None => Bounds {
+            None => Self {
                 stack: 0,
                 choices: 0,
                 backtracks,

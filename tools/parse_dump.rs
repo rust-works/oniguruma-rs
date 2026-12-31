@@ -62,7 +62,11 @@ fn node(out: &mut String, env: &ParseEnv, id: NodeId) {
         .unwrap(),
         NodeKind::BackRef(b) => {
             write!(out, "(br {st} {} ", b.nest_level).unwrap();
-            let backs: Vec<String> = b.backs.iter().map(|n| n.to_string()).collect();
+            let backs: Vec<String> = b
+                .backs
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect();
             write!(out, "{})", backs.join(",")).unwrap();
         }
         NodeKind::Quant(q) => {
@@ -244,7 +248,11 @@ fn run(out: &mut String, enc: Encoding, options: u32, depth: u32, pattern: &[u8]
         out.push(' ');
         hex(out, &e.name);
         out.push('=');
-        let groups: Vec<String> = e.back_refs.iter().map(|n| n.to_string()).collect();
+        let groups: Vec<String> = e
+            .back_refs
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         out.push_str(&groups.join(","));
     }
     out.push_str(" callouts:");
@@ -295,7 +303,7 @@ fn dump() {
                 options.parse().unwrap(),
                 depth.parse().unwrap(),
                 &pattern,
-            )
+            );
         }));
         if result.is_err() {
             out = String::from("PANIC\n");

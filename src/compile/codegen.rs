@@ -32,10 +32,8 @@ fn len_multiply_cmp(x: OnigLen, y: i32, v: OnigLen) -> i32 {
             core::cmp::Ordering::Equal => 0,
             core::cmp::Ordering::Less => -1,
         }
-    } else if v == INFINITE_LEN {
-        0
     } else {
-        1
+        i32::from(v != INFINITE_LEN)
     }
 }
 

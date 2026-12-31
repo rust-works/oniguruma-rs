@@ -112,6 +112,11 @@ impl Regex {
 
     /// The group `name` stands for after the match `scratch` holds, as a back reference reads it
     /// (`onig_name_to_backref_number`).
+    ///
+    /// # Errors
+    ///
+    /// [`ONIGERR_UNDEFINED_NAME_REFERENCE`](crate::codes::ONIGERR_UNDEFINED_NAME_REFERENCE) for a name
+    /// that the pattern does not have.
     pub fn name_to_backref_number(
         &self,
         name: &[u8],
@@ -163,6 +168,10 @@ impl Regex {
 
     /// [`search`](Self::search) into `scratch`, which a loop of searches reuses: `true` when it
     /// matched, and the spans are then `scratch`'s.
+    ///
+    /// # Errors
+    ///
+    /// As [`search`](Self::search).
     pub fn search_in(
         &self,
         scratch: &mut Scratch,
@@ -184,6 +193,10 @@ impl Regex {
 
     /// Whether a search from byte `start` finds a match, with no region: the C library then
     /// records no spans. `scratch` keeps those of its last [`search_in`](Self::search_in).
+    ///
+    /// # Errors
+    ///
+    /// As [`search`](Self::search).
     pub fn matches_in(
         &self,
         scratch: &mut Scratch,

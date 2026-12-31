@@ -18,8 +18,8 @@ use crate::types::*;
 pub struct OnePass(u32);
 
 impl OnePass {
-    fn of(room: u8, mode: u8, most: u8) -> OnePass {
-        OnePass(
+    fn of(room: u8, mode: u8, most: u8) -> Self {
+        Self(
             Found::YES
                 | (u32::from(mode) * Found::MODE)
                 | (u32::from(room) * Found::ROOM)
@@ -205,7 +205,7 @@ impl Found {
 impl Clone for Found {
     fn clone(&self) -> Self {
         // it finds the same again
-        Found::default()
+        Self::default()
     }
 }
 
@@ -322,8 +322,8 @@ struct Left {
 }
 
 impl Left {
-    fn new(known: Option<usize>) -> Left {
-        Left {
+    fn new(known: Option<usize>) -> Self {
+        Self {
             ops: MOST_LOOKED_AT,
             known,
         }
@@ -331,8 +331,8 @@ impl Left {
 }
 
 impl Look {
-    fn new() -> Look {
-        Look {
+    fn new() -> Self {
+        Self {
             left: MOST_LOOKED_AT,
             depth: 0,
             room: 0,
@@ -345,7 +345,7 @@ impl Look {
 
     /// For the operation before the one looked at: all but `last` is as it was at first.
     fn start_again(&mut self) {
-        let Look {
+        let Self {
             left,
             depth,
             room,
@@ -1754,7 +1754,7 @@ mod tests {
                 let x = Rc::new(Watched {
                     re: regex(pattern),
                     want,
-                    so_far: Default::default(),
+                    so_far: core::cell::Cell::default(),
                 });
                 go(&x, order, n);
                 x.re.one_pass(LONG);

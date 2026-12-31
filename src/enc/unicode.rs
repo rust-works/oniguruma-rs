@@ -462,7 +462,7 @@ impl Ranges {
 
 impl From<&[OnigCodePoint]> for Ranges {
     fn from(ranges: &[OnigCodePoint]) -> Self {
-        Ranges {
+        Self {
             ranges: ranges.into(),
             last: AtomicU32::new(0),
         }
@@ -479,7 +479,7 @@ impl Deref for Ranges {
 
 impl Clone for Ranges {
     fn clone(&self) -> Self {
-        Ranges::from(&self.ranges[..])
+        Self::from(&self.ranges[..])
     }
 }
 

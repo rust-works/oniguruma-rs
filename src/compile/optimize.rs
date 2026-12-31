@@ -92,12 +92,12 @@ struct MinMaxLen {
 }
 
 impl MinMaxLen {
-    fn add(&mut self, add: &MinMaxLen) {
+    fn add(&mut self, add: &Self) {
         self.min = distance_add(self.min, add.min);
         self.max = distance_add(self.max, add.max);
     }
 
-    fn alt_merge(&mut self, alt: &MinMaxLen) {
+    fn alt_merge(&mut self, alt: &Self) {
         self.min = self.min.min(alt.min);
         self.max = self.max.max(alt.max);
     }
@@ -120,8 +120,8 @@ fn is_left(a: u32) -> bool {
 }
 
 impl OptAnc {
-    fn concat(left: OptAnc, right: OptAnc, left_len: OnigLen, right_len: OnigLen) -> OptAnc {
-        let mut to = OptAnc {
+    fn concat(left: Self, right: Self, left_len: OnigLen, right_len: OnigLen) -> Self {
+        let mut to = Self {
             left: left.left,
             right: right.right,
         };
@@ -156,7 +156,7 @@ impl OptAnc {
         }
     }
 
-    fn alt_merge(&mut self, add: &OptAnc) {
+    fn alt_merge(&mut self, add: &Self) {
         self.left &= add.left;
         self.right &= add.right;
     }
@@ -203,14 +203,14 @@ pub(super) struct OptNode {
 #[derive(Debug, Default)]
 pub(super) struct Spare {
     opt: OptNode,
-    next: Option<Box<Spare>>,
+    next: Option<Box<Self>>,
 }
 
 impl OptNode {
     /// `clear_node_opt_info` and `set_bound_node_opt_info`.
     #[inline(never)]
     fn reset(&mut self, mm: MinMaxLen) {
-        *self = OptNode::default();
+        *self = Self::default();
         self.sb.mm = mm;
         self.spr.mm = mm;
         self.map.mm = mm;

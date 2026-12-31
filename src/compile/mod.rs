@@ -51,11 +51,11 @@ impl Regex {
     #[inline(always)]
     fn verified<R, E>(
         program: Program,
-        ok: impl FnOnce(Regex) -> R,
+        ok: impl FnOnce(Self) -> R,
         err: impl FnOnce() -> E,
     ) -> Result<R, E> {
         if program.verify() {
-            Ok(ok(Regex(program)))
+            Ok(ok(Self(program)))
         } else {
             Err(err())
         }
@@ -138,7 +138,7 @@ impl OnigError {
     /// One that names nothing of the pattern.
     fn new(code: i32, enc: Encoding) -> Self {
         let par = Vec::new();
-        OnigError {
+        Self {
             code,
             info: OnigErrorInfo { enc, par },
         }
@@ -309,8 +309,8 @@ impl Program {
         }
     }
 
-    fn empty(reg: &ParseReg) -> Program {
-        Program {
+    fn empty(reg: &ParseReg) -> Self {
+        Self {
             ops: Vec::new(),
             num_mem: 0,
             literal: Literal::No,

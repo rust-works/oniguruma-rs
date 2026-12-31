@@ -71,7 +71,7 @@ impl MinMaxCharLen {
     }
 
     fn set(&mut self, len: OnigLen) {
-        *self = MinMaxCharLen {
+        *self = Self {
             min: len,
             max: len,
             min_is_sure: true,
@@ -79,14 +79,14 @@ impl MinMaxCharLen {
     }
 
     fn set_min_max(&mut self, min: OnigLen, max: OnigLen, min_is_sure: bool) {
-        *self = MinMaxCharLen {
+        *self = Self {
             min,
             max,
             min_is_sure,
         };
     }
 
-    fn add(&mut self, add: &MinMaxCharLen) {
+    fn add(&mut self, add: &Self) {
         self.min = distance_add(self.min, add.min);
         self.max = distance_add(self.max, add.max);
         self.min_is_sure = add.min_is_sure && self.min_is_sure;
@@ -106,7 +106,7 @@ impl MinMaxCharLen {
         };
     }
 
-    fn alt_merge(&mut self, alt: &MinMaxCharLen) {
+    fn alt_merge(&mut self, alt: &Self) {
         if self.min > alt.min {
             self.min = alt.min;
             self.min_is_sure = alt.min_is_sure;
