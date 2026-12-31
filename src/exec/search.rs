@@ -1179,11 +1179,11 @@ fn general_search(
     // can: the first time that the stack grows is not checked, and the next time makes it as small
     // as the limit. Then a later attempt can meet the limit that needs less than those before it.
     let stack_limit = mp.match_stack_limit;
-    // C's are on the stack, or in one piece with its own, which it gets with the first attempt
     let num_regs = reg.num_mem as usize + 1;
-    let has_mem = has_room_for(&mut mp.mem, num_regs);
+    if !has_room_for(&mut mp.mem, num_regs) {
+        return search_without_memory(reg, str, area, region);
+    }
     let can_skip = is_plain
-        && has_mem
         && has_room_for_first(mp.retry_limit_in_match, first_cap)
         && (stack_limit == 0 || stack_limit > MOST_BEFORE);
     let mut msa = MatchArg {
@@ -1201,25 +1201,14 @@ fn general_search(
         retry_limit_in_search_counter: 0,
         best_len: ONIG_MISMATCH as isize,
         best_s: 0,
-        mem: if has_mem {
-            &mut mp.mem[..num_regs]
-        } else {
-            &mut []
-        },
+        mem: &mut mp.mem[..num_regs],
         now: Now::default(),
     };
 
     msa.stack.search_start(ptr_num(reg));
-    let attempt = |msa: &mut MatchArg<'_>, upper, s| {
-        if has_mem {
-            match_at(msa, upper, s)
-        } else {
-            ONIGERR_MEMORY as isize
-        }
-    };
     let found = if str.is_empty() {
         msa.start = 0;
-        let r = attempt(&mut msa, 0, 0);
+        let r = match_at(&mut msa, 0, 0);
         finish(&mut msa, r, 0)
     } else {
         // an attempt leaves its stack for the next one
@@ -1238,14 +1227,14 @@ fn general_search(
             to
         };
         let (r, s) = search_loop(reg, str, area, next, |upper, s, _| {
-            if s < left_at && has_mem {
+            if s < left_at {
                 msa.stack.match_without_growing();
                 return (ONIG_MISMATCH as isize, s);
             }
             if has_skipped.take() {
                 msa.stack.match_without_growing();
             }
-            (attempt(&mut msa, upper, s), s)
+            (match_at(&mut msa, upper, s), s)
         });
         if has_skipped.get() {
             msa.stack.match_without_growing();
@@ -1265,6 +1254,30 @@ fn general_search(
             }
             other
         }
+    }
+}
+
+/// `general_search` without memory for the groups. C's are on the stack, or in one piece with its own,
+/// which it gets with the first attempt: so it is an error if there is one. Nothing else is changed.
+#[cold]
+#[inline(never)]
+fn search_without_memory(
+    reg: &Regex,
+    str: &[u8],
+    area: &Area,
+    region: Option<&mut Region>,
+) -> Result<Option<usize>, i32> {
+    let is_attempted = str.is_empty() || {
+        let attempt = |_, s, _| (ONIGERR_MEMORY as isize, s);
+        search_loop(reg, str, area, |s, _| s, attempt).0 != ONIG_MISMATCH as isize
+    };
+    if let (true, Some(region)) = (reg.options & ONIG_OPTION_FIND_NOT_EMPTY != 0, region) {
+        region.clear();
+    }
+    if is_attempted {
+        Err(ONIGERR_MEMORY)
+    } else {
+        Ok(None)
     }
 }
 
