@@ -1,0 +1,14 @@
+# Links in the documents. Run: lychee '**/*.md'
+include_fragments = "anchor-only"
+no_progress = true
+max_retries = 3
+retry_wait_time = 2
+exclude_path = ['(^|/)target/']
+exclude = [
+  '^https://crates\.io/crates/',
+  '^https://docs\.rs/',
+  '^https://img\.shields\.io/',
+  # Pages of this repository, which answer 404 without a login while it is private,
+  # and forms that always want one.
+  '^https://github\.com/rust-works/oniguruma-rs(/|$)',
+]

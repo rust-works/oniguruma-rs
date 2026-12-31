@@ -1,0 +1,57 @@
+name: Bug report
+description: A different answer from the C library's, a panic, or something else that is wrong
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a security problem, please see [SECURITY.md](https://github.com/rust-works/oniguruma-rs/blob/main/SECURITY.md) instead.
+        Behaviour that looks odd but is the same in Oniguruma is kept on purpose.
+
+  - type: input
+    id: pattern
+    attributes:
+      label: Pattern
+      placeholder: '(?<year>\d{4})-(\d\d)'
+    validations:
+      required: true
+
+  - type: textarea
+    id: text
+    attributes:
+      label: Text, options and limits
+      description: The text that is searched, the options given to `Regex::new`, and any limits set on the `Scratch`.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: What oniguruma-rs does
+      description: The spans, the error, or the panic with its backtrace.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What the C library does
+      description: Say how you ran it, for example with `jq` 1.7.1. If you have not, say what you expected and why.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version and platform
+      placeholder: oniguruma-rs 0.1.0, Rust 1.89, aarch64 macOS
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Code of Conduct
+      options:
+        - label: I agree to follow this project's [Code of Conduct](https://github.com/rust-works/oniguruma-rs/blob/main/CODE_OF_CONDUCT.md)
+          required: true

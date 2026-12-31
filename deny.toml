@@ -1,0 +1,27 @@
+# cargo-deny, for the crate and for fuzz/. Run: cargo deny check all
+#                                               cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml check all
+
+[advisories]
+unmaintained = "workspace"
+yanked = "deny"
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "MIT",
+    "NCSA", # libFuzzer, in fuzz/ only
+    "Unicode-3.0",
+]
+# fuzz/ and the crate have different licences, so one of the list is always unused.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true # fuzz/ takes the crate by its path
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

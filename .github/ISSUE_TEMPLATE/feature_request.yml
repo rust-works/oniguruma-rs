@@ -1,0 +1,28 @@
+name: Feature request
+description: Something that is missing from the API, the documentation or the tools
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The language of patterns and the answers are Oniguruma's, and stay so. [docs/limitations.md](https://github.com/rust-works/oniguruma-rs/blob/main/docs/limitations.md) lists what is left out.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to do that you cannot do now?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: What would solve it?
+      description: If Oniguruma's C API has it, name the function.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What have you considered instead?

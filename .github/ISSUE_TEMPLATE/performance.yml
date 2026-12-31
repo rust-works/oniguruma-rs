@@ -1,0 +1,27 @@
+name: Performance
+description: A search or a compilation that is slower than it should be
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: case
+    attributes:
+      label: Pattern and text
+      description: Something that we can run. Say how long the text is and how many matches it has.
+    validations:
+      required: true
+
+  - type: textarea
+    id: numbers
+    attributes:
+      label: What you measured
+      description: The times, how you took them, and what you compare with (the C library, an earlier version).
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: Version, processor and build profile
+      placeholder: oniguruma-rs 0.1.0, Ryzen 9 7950X, release with fat LTO
+    validations:
+      required: true

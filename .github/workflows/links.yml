@@ -1,0 +1,36 @@
+name: Links
+
+on:
+  push:
+    branches: [main]
+    paths: ['**.md', lychee.toml, .github/workflows/links.yml]
+  pull_request:
+    paths: ['**.md', lychee.toml, .github/workflows/links.yml]
+  schedule:
+    - cron: '41 4 1 * *' # monthly, for pages that have gone
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  links:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install lychee
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: lychee-v0.25.0
+        run: |
+          gh release download "$VERSION" -R lycheeverse/lychee -p lychee-x86_64-unknown-linux-gnu.tar.gz -O "$RUNNER_TEMP/lychee.tgz"
+          mkdir "$RUNNER_TEMP/lychee"
+          tar xzf "$RUNNER_TEMP/lychee.tgz" -C "$RUNNER_TEMP/lychee"
+          sudo install "$(find "$RUNNER_TEMP/lychee" -name lychee -type f | head -n 1)" /usr/local/bin/lychee
+      - name: Check the links, twice if need be
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: lychee '**/*.md' || { sleep 30; lychee '**/*.md'; }

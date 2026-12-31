@@ -52,6 +52,12 @@ jobs:
         run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: The fuzzer builds, from its own lock file
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml
+      - name: The C reference and its answers are as recorded
+        run: |
+          (cd reference && sha256sum --quiet -c SHA256SUMS)
+          python3 tools/golden.py --check
       - name: Comparison with the C reference
         run: |
           python3 tools/parse_diff.py --count 200000
@@ -91,6 +97,22 @@ jobs:
       - run: cargo test --release
       - name: Comparison with the C reference, of what NEON does
         run: python3 tools/scan_diff.py --count 20000
+
+  coverage:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools && rustup default stable
+      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
+        with:
+          tool: cargo-llvm-cov
+      # It was 89.0% when this was set. Most of the rest is for syntaxes that the public API does not offer.
+      - name: Lines that the tests reach
+        run: cargo llvm-cov --summary-only --fail-under-lines 88
 
   # The other two ways to run it are in weekly_miri: each takes 10 to 16 minutes.
   miri:
