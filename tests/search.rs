@@ -267,6 +267,47 @@ fn a_scratch_goes_from_one_regex_to_another() {
     }
 }
 
+/// A copy finds the same, whatever searches have found out about the one it was made of.
+#[test]
+fn a_clone_of_a_used_regex_searches_as_a_new_one() {
+    let texts = texts();
+    for pattern in LOOKED_INTO {
+        let want: Vec<_> = texts.iter().map(|t| first_search(pattern, t, 0)).collect();
+        let re = compile(pattern);
+        for used in &texts {
+            re.search(used.as_bytes(), 0).unwrap();
+            for (text, want) in texts.iter().zip(&want) {
+                let copy = re.clone();
+                for _ in 0..2 {
+                    let found = copy.search(text.as_bytes(), 0).unwrap();
+                    assert_eq!(found, *want, "{pattern} {text:?} after {used:?}");
+                }
+            }
+        }
+    }
+}
+
+/// What the callouts have counted is of one search: the next with the same `Scratch` starts anew.
+/// The answers are the C library's.
+#[test]
+fn callouts_count_from_nothing_in_each_search() {
+    let mut scratch = Scratch::new();
+    for pattern in [
+        "a(*MAX{1})",
+        "a(*MAX{1})b",
+        "(*COUNT[x]{X})a(*CMP{x,==,1})",
+        "(*TOTAL_COUNT[x]{X})a(*CMP{x,==,1})",
+    ] {
+        let re = compile(pattern);
+        for search in 0..3 {
+            assert!(
+                re.search_in(&mut scratch, b"ab", 0).unwrap(),
+                "{pattern} {search}"
+            );
+        }
+    }
+}
+
 /// `DEFAULT_SUBEXP_CALL_MAX_NEST_LEVEL`: past 20 calls inside each other a call fails, as a
 /// mismatch and not an error. The answers are the C library's.
 #[test]
