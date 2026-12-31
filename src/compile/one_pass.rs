@@ -1831,8 +1831,15 @@ mod tests {
                             );
                             // all at once, which a `Barrier` does not do
                             waiting.fetch_sub(1, Release);
+                            let mut spins = 0;
                             while waiting.load(Acquire) != 0 {
-                                core::hint::spin_loop();
+                                spins += 1;
+                                if spins < 10_000 {
+                                    core::hint::spin_loop();
+                                } else {
+                                    // there may be fewer processors than threads
+                                    std::thread::yield_now();
+                                }
                             }
                             for i in 0..3 {
                                 let text = texts[(i + round + thread) % 3].as_bytes();

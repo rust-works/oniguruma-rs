@@ -406,8 +406,8 @@ mod neon {
     impl Set {
         #[inline]
         #[target_feature(enable = "neon")]
-        fn new(set: &BitSet) -> Set {
-            Set(uint8x16x2_t(
+        fn new(set: &BitSet) -> Self {
+            Self(uint8x16x2_t(
                 vreinterpretq_u8_u32(load_words(&[set[0], set[1], set[2], set[3]])),
                 vreinterpretq_u8_u32(load_words(&[set[4], set[5], set[6], set[7]])),
             ))
