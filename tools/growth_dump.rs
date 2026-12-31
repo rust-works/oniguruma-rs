@@ -14,6 +14,7 @@ const LONG: u128 = 100_000_000;
 
 /// The instructions of this process so far, or its nanoseconds where they are not to be had.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)] // for a call of the system
 fn now() -> u64 {
     extern "C" {
         fn getpid() -> i32;

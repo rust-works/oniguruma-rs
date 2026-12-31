@@ -106,8 +106,10 @@ fn limits_stop_a_search() {
 /// The matcher's stack is on the heap: no subject overflows the native one.
 #[test]
 fn a_long_backtracking_match_fits_a_small_thread() {
+    // A quarter of a byte for each of the subject. Unoptimized code on Windows needs more than 64 KiB
+    // for the calls alone.
     std::thread::Builder::new()
-        .stack_size(64 << 10)
+        .stack_size(256 << 10)
         .spawn(|| {
             let subject = vec![b'a'; 1 << 20];
             let mut scratch = Scratch::new();
