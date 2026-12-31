@@ -8,7 +8,9 @@ A change to an answer that brings it closer to the C library's is a fix, not a b
 
 ## [Unreleased]
 
-The first release, 0.1.0.
+## [0.1.0] - 2027-01-01
+
+The first release.
 
 ### Added
 
@@ -19,6 +21,7 @@ The first release, 0.1.0.
 
 ### Known differences from the C library
 
-- Running out of memory while a pattern is compiled aborts the process. See [docs/limitations.md](docs/limitations.md).
+- Running out of memory while a pattern is compiled aborts the process. See [docs/limitations.md](https://github.com/rust-works/oniguruma-rs/blob/v0.1.0/docs/limitations.md).
 
-[Unreleased]: https://github.com/rust-works/oniguruma-rs/commits/main
+[Unreleased]: https://github.com/rust-works/oniguruma-rs/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/rust-works/oniguruma-rs/releases/tag/v0.1.0
