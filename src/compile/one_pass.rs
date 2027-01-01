@@ -280,6 +280,9 @@ const MOST_TRIED_OPS: usize = 40;
 /// How deep `Repeat`s can be: `exec::one_pass` counts for as many ids.
 pub(crate) const MOST_REPEATS: usize = 4;
 
+/// Maximum number of capture groups tracked by `all_groups_set` (4 × 64-bit words).
+const MAX_ALL_GROUPS: usize = 256;
+
 /// What a way through the program can start with.
 #[derive(Clone, Copy)]
 struct Start<'a> {
@@ -448,6 +451,17 @@ impl Program {
     #[inline(always)]
     pub(crate) fn is_one_pass_new(&self) -> bool {
         self.one_pass.how.load(Relaxed) == Found::NEW
+    }
+
+    /// Whether `one_pass` has `all_groups_set()`, or has not been analysed yet (so it might).
+    #[inline(always)]
+    pub(crate) fn might_set_all_groups(&self) -> bool {
+        if self.num_mem <= 0 || self.num_mem > MAX_ALL_GROUPS as i32 || self.literal != Literal::No
+        {
+            return false;
+        }
+        let how = self.one_pass.how.load(Relaxed);
+        how == Found::NEW || how & Found::ALL_GROUPS_SET != 0
     }
 
     /// Marks the program warm so the next search runs `look_for_one_pass` immediately.
@@ -860,17 +874,23 @@ impl Program {
     /// Whether a `Mode::NONE` program has `num_mem > 0`, reads no groups, and unconditionally sets
     /// both ends of every group `1..=num_mem` on the straight-line path to `Op::End`.
     fn all_groups_set(&self) -> bool {
-        let num_mem = self.num_mem as usize;
-        if num_mem == 0 || num_mem > 64 {
+        let Ok(num_mem) = usize::try_from(self.num_mem) else {
+            return false;
+        };
+        if num_mem == 0 || num_mem > MAX_ALL_GROUPS {
             return false;
         }
-        let want = if num_mem == 64 {
-            u64::MAX
-        } else {
-            (1u64 << num_mem) - 1
-        };
-        let mut started = 0u64;
-        let mut ended = 0u64;
+        let mut want = [0u64; 4];
+        let full_words = num_mem / 64;
+        let rem_bits = num_mem % 64;
+        for w in &mut want[..full_words] {
+            *w = u64::MAX;
+        }
+        if rem_bits != 0 {
+            want[full_words] = (1u64 << rem_bits) - 1;
+        }
+        let mut started = [0u64; 4];
+        let mut ended = [0u64; 4];
         let ops = self.code();
         let len = ops.len();
         let mut i = 0;
@@ -881,26 +901,26 @@ impl Program {
             match *op {
                 Op::End => return started == want && ended == want,
                 Op::MemStart { num } => {
-                    if let Some(bit) = (num as usize).checked_sub(1) {
+                    if let Some(bit) = usize::try_from(num).ok().and_then(|n| n.checked_sub(1)) {
                         if bit < num_mem {
-                            started |= 1u64 << bit;
+                            started[bit >> 6] |= 1u64 << (bit & 63);
                         }
                     }
                     i += 1;
                 }
                 Op::MemStartPush { num } => {
-                    if let Some(bit) = (num as usize).checked_sub(1) {
+                    if let Some(bit) = usize::try_from(num).ok().and_then(|n| n.checked_sub(1)) {
                         if bit < num_mem {
-                            started |= 1u64 << bit;
-                            ended &= !(1u64 << bit);
+                            started[bit >> 6] |= 1u64 << (bit & 63);
+                            ended[bit >> 6] &= !(1u64 << (bit & 63));
                         }
                     }
                     i += 1;
                 }
                 Op::MemEnd { num, next } | Op::MemEndPush { num, next } => {
-                    if let Some(bit) = (num as usize).checked_sub(1) {
+                    if let Some(bit) = usize::try_from(num).ok().and_then(|n| n.checked_sub(1)) {
                         if bit < num_mem {
-                            ended |= 1u64 << bit;
+                            ended[bit >> 6] |= 1u64 << (bit & 63);
                         }
                     }
                     let Some(to) = next.target(i, len) else {
@@ -2251,6 +2271,19 @@ mod tests {
                 assert!(!way.all_groups_set(), "{pattern}");
             }
         }
+        // Boundary checks across word boundaries (64, 65, 160, 256) and > 256 fallback.
+        for n in [1, 63, 64, 65, 128, 160, 255, 256] {
+            let pat = alloc::format!("{}a{}", "(".repeat(n), ")".repeat(n));
+            let re = regex(&pat);
+            let way = re.one_pass(LONG).expect("nested pattern");
+            assert_eq!(way.mode(), Mode::NONE, "n={n}");
+            assert!(way.all_groups_set(), "n={n}");
+        }
+        let pat257 = alloc::format!("{}a{}", "(".repeat(257), ")".repeat(257));
+        let re257 = regex(&pat257);
+        let way257 = re257.one_pass(LONG).expect("257 groups");
+        assert_eq!(way257.mode(), Mode::NONE);
+        assert!(!way257.all_groups_set());
     }
 
     /// After several threads have been at a new one, a program that is for the light matcher has it.

@@ -550,6 +550,121 @@ fn backward_search(
     Some(r)
 }
 
+/// Minimum number of capture groups to defer `Region::clear()` into `search_deferred`.
+/// Below this threshold, eager clearing is cheaper than the deferred-clear dispatch and guard,
+/// keeping `onig_search_with_param` free of `DeferredRegion` / `Drop` and atomic loads.
+const DEFER_CLEAR_MIN_GROUPS: i32 = 8;
+
+/// Abstraction over an eagerly cleared `Region` (`ClearedRegion`, no `Drop`) and a deferred-clear
+/// `Region` (`DeferredRegion`, cleared on drop or fallback if `one_pass` did not overwrite every
+/// slot). Monomorphizing `search_body` over this trait keeps `onig_search_with_param` completely
+/// free of `Drop` glue and `needs_clear` branches when `reg.num_mem < DEFER_CLEAR_MIN_GROUPS`.
+trait SearchRegion<'a> {
+    const DEFERRED: bool;
+
+    fn clear_and_get(&mut self) -> Option<&mut Region>;
+    fn get_unchecked(&mut self) -> Option<&mut Region>;
+    fn mark_all_written(&mut self);
+    fn into_cleared(self) -> Option<&'a mut Region>;
+}
+
+#[repr(transparent)]
+struct ClearedRegion<'a>(Option<&'a mut Region>);
+
+impl<'a> SearchRegion<'a> for ClearedRegion<'a> {
+    const DEFERRED: bool = false;
+
+    #[inline(always)]
+    fn clear_and_get(&mut self) -> Option<&mut Region> {
+        self.0.as_deref_mut()
+    }
+
+    #[inline(always)]
+    fn get_unchecked(&mut self) -> Option<&mut Region> {
+        self.0.as_deref_mut()
+    }
+
+    #[inline(always)]
+    fn mark_all_written(&mut self) {}
+
+    #[inline(always)]
+    fn into_cleared(self) -> Option<&'a mut Region> {
+        self.0
+    }
+}
+
+/// A `Region` whose `clear()` was deferred because `one_pass` with `all_groups_set()` may
+/// overwrite every slot `0..=num_mem` on match. Dropping while still deferred clears it, so no
+/// early return, mismatch, error, or fallback path can ever expose stale spans.
+struct DeferredRegion<'a> {
+    region: Option<&'a mut Region>,
+    needs_clear: bool,
+}
+
+impl<'a> DeferredRegion<'a> {
+    #[inline(always)]
+    fn new(region: &'a mut Region) -> Self {
+        Self {
+            region: Some(region),
+            needs_clear: true,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_slow(&mut self) {
+        if let Some(r) = self.region.as_deref_mut() {
+            r.clear();
+        }
+        self.needs_clear = false;
+    }
+}
+
+impl<'a> SearchRegion<'a> for DeferredRegion<'a> {
+    const DEFERRED: bool = true;
+
+    /// Ensures the region is cleared to `ONIG_REGION_NOTPOS` before returning it.
+    #[inline(always)]
+    fn clear_and_get(&mut self) -> Option<&mut Region> {
+        if self.needs_clear {
+            self.clear_slow();
+            self.needs_clear = false;
+        }
+        self.region.as_deref_mut()
+    }
+
+    /// Returns the region without clearing (caller must overwrite all `0..=num_mem` slots and call
+    /// `mark_all_written`).
+    #[inline(always)]
+    fn get_unchecked(&mut self) -> Option<&mut Region> {
+        self.region.as_deref_mut()
+    }
+
+    #[inline(always)]
+    fn mark_all_written(&mut self) {
+        self.needs_clear = false;
+    }
+
+    /// Ensures the region is cleared and moves it out for a handoff (`general_search` or retry).
+    #[inline(always)]
+    fn into_cleared(mut self) -> Option<&'a mut Region> {
+        if self.needs_clear {
+            self.clear_slow();
+            self.needs_clear = false;
+        }
+        self.region.take()
+    }
+}
+
+impl Drop for DeferredRegion<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.needs_clear {
+            self.clear_slow();
+        }
+    }
+}
+
 /// `onig_search_with_param`: searches `str` for a match starting at `start` or after it, up to
 /// `range`; or before it, if `range` is not above `start`. Returns where the match starts,
 /// `ONIG_MISMATCH` as `None`, or an error code.
@@ -570,8 +685,14 @@ pub fn onig_search_with_param(
     if option & ONIG_OPTION_POSIX_REGION != 0 {
         return Err(ONIGERR_INVALID_ARGUMENT);
     }
-    if let Some(region) = region.as_deref_mut() {
-        region.resize_clear(reg.num_mem as usize + 1)?;
+    if let Some(r) = region {
+        if reg.num_mem >= DEFER_CLEAR_MIN_GROUPS {
+            if let Some(res) = try_search_deferred(reg, str, start, range, r, option, mp) {
+                return res;
+            }
+        }
+        r.resize_clear(reg.num_mem as usize + 1)?;
+        region = Some(r);
     }
     if start > str.len() || range > str.len() {
         return Ok(None);
@@ -579,12 +700,63 @@ pub fn onig_search_with_param(
     if option & CHECKS != 0 && !reg.enc.is_valid_mbc_string(str, 0, str.len()) {
         return Err(ONIGERR_INVALID_WIDE_CHAR_VALUE);
     }
+    search_body(reg, str, start, range, ClearedRegion(region), option, mp)
+}
 
+/// Deferred-clear search path for patterns with at least `DEFER_CLEAR_MIN_GROUPS` capture groups
+/// that may satisfy `OnePass::all_groups_set()`. Kept out-of-line so `onig_search_with_param`
+/// only checks `reg.num_mem >= DEFER_CLEAR_MIN_GROUPS` and emits no `Drop` glue, `mp.guess` load,
+/// or atomic load for `< DEFER_CLEAR_MIN_GROUPS` patterns.
+#[inline(never)]
+fn try_search_deferred(
+    reg: &Regex,
+    str: &[u8],
+    start: usize,
+    range: usize,
+    region: &mut Region,
+    option: OnigOptionType,
+    mp: &mut MatchParam,
+) -> Option<Result<Option<usize>, i32>> {
+    if option != ONIG_OPTION_NONE
+        || start > str.len()
+        || range != str.len()
+        || mp.guess.is_disabled()
+        || !reg.might_set_all_groups()
+    {
+        return None;
+    }
+    if let Err(e) = region.ensure_len(reg.num_mem as usize + 1) {
+        return Some(Err(e));
+    }
+    let region = DeferredRegion::new(region);
+    Some(search_body(
+        reg,
+        str,
+        start,
+        range,
+        region,
+        ONIG_OPTION_NONE,
+        mp,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn search_body<'a, R: SearchRegion<'a>>(
+    reg: &Regex,
+    str: &[u8],
+    start: usize,
+    range: usize,
+    mut region: R,
+    option: OnigOptionType,
+    mp: &mut MatchParam,
+) -> Result<Option<usize>, i32> {
     // Before what is left of a character after a newline, C looks for the string as well, and can make
     // an attempt that fails, which leaves its stack.
     let is_cut =
         reg.literal == Literal::AtLastLine && str.last().is_some_and(|c| matches!(c, 0x80..=0xbf));
-    if reg.literal != Literal::No
+    if !R::DEFERRED
+        && reg.literal != Literal::No
         && option == ONIG_OPTION_NONE
         && range == str.len()
         && !is_cut
@@ -603,7 +775,7 @@ pub fn onig_search_with_param(
             "from {start}"
         );
         if let Some(s) = found {
-            if let Some(region) = region {
+            if let Some(region) = region.clear_and_get() {
                 region.beg[0] = s as isize;
                 region.end[0] = (s + reg.exact.len()) as isize;
             }
@@ -670,9 +842,8 @@ pub fn onig_search_with_param(
                 data_range,
                 places: None,
             };
-            let region = region.as_deref_mut();
             let at = Some(start);
-            if let Ok(found) = light_first(reg, str, &area, region, mp, way, at, Then::Stop) {
+            if let Ok(found) = light_first(reg, str, &area, &mut region, mp, way, at, Then::Stop) {
                 // Only return a limit error early if no optimization pre-check could rule out the
                 // attempt altogether (C would return `Ok(None)` without attempting).
                 if found.is_ok() || reg.optimize == OptimizeType::None {
@@ -692,12 +863,12 @@ pub fn onig_search_with_param(
     };
     if let Some(way) = simple {
         // most searches, and nothing of what follows is of use to them
-        if way.is_one_char() {
+        if !R::DEFERRED && way.is_one_char() {
             if let Ok(found) = find_one_char(reg, str, start, range) {
                 let Some((s, e)) = found else {
                     return Ok(None);
                 };
-                if let Some(region) = region {
+                if let Some(region) = region.clear_and_get() {
                     region.beg[0] = s as isize;
                     region.end[0] = e as isize;
                 }
@@ -743,19 +914,26 @@ pub fn onig_search_with_param(
             }
         };
         area.start = at;
-        let region_too = region.as_deref_mut();
-        return match light_first(reg, str, &area, region_too, mp, way, Some(at), then) {
+        return match light_first(reg, str, &area, &mut region, mp, way, Some(at), then) {
             Ok(found) => found,
             Err(left_at) => {
                 area.start = start;
-                general_search(reg, str, &area, region, option, mp, is_plain, left_at)
+                general_search(
+                    reg,
+                    str,
+                    &area,
+                    region.into_cleared(),
+                    option,
+                    mp,
+                    is_plain,
+                    left_at,
+                )
             }
         };
     }
     if let Some(way) = one_pass {
         if way.is_to_end() && start < range {
-            let region = region.as_deref_mut();
-            if let Some(found) = light_to_end(reg, str, start, region, mp, way) {
+            if let Some(found) = light_to_end(reg, str, start, &mut region, mp, way) {
                 return found;
             }
         }
@@ -786,9 +964,8 @@ pub fn onig_search_with_param(
                     data_range,
                     places: None,
                 };
-                let region = region.as_deref_mut();
                 let at = Some(start);
-                let found = light_first(reg, str, &area, region, mp, way, at, Then::Forget);
+                let found = light_first(reg, str, &area, &mut region, mp, way, at, Then::Forget);
                 mp.guess.was(found.is_ok());
                 if let Ok(found) = found {
                     debug_assert!(
@@ -831,12 +1008,18 @@ pub fn onig_search_with_param(
             };
             let at = start.max(places.low);
             let at = if at <= places.high { Some(at) } else { None };
-            let region_too = region.as_deref_mut();
-            return match light_first(reg, str, &area, region_too, mp, way, at, Then::Go) {
+            return match light_first(reg, str, &area, &mut region, mp, way, at, Then::Go) {
                 Ok(found) => found,
-                Err(left_at) => {
-                    general_search(reg, str, &area, region, option, mp, is_plain, left_at)
-                }
+                Err(left_at) => general_search(
+                    reg,
+                    str,
+                    &area,
+                    region.into_cleared(),
+                    option,
+                    mp,
+                    is_plain,
+                    left_at,
+                ),
             };
         }
     }
@@ -956,7 +1139,7 @@ pub fn onig_search_with_param(
                 reg,
                 str,
                 &area,
-                region.as_deref_mut(),
+                &mut region,
                 mp,
                 way,
                 at,
@@ -972,7 +1155,7 @@ pub fn onig_search_with_param(
         reg,
         str,
         &area,
-        region.as_deref_mut(),
+        region.clear_and_get(),
         option,
         mp,
         is_plain,
@@ -994,7 +1177,13 @@ pub fn onig_search_with_param(
                     || reg.known_from().is_some()
                 {
                     return onig_search_with_param(
-                        reg, str, orig_start, orig_range, region, option, mp,
+                        reg,
+                        str,
+                        orig_start,
+                        orig_range,
+                        region.into_cleared(),
+                        option,
+                        mp,
                     );
                 }
             }
@@ -1114,11 +1303,11 @@ fn find_near(reg: &Regex, str: &[u8], start: usize) -> usize {
 /// A search from `start` to the end, for `OnePass::is_to_end`: what `apply_anchor` and `first_places`
 /// make of it, but for `None` where that is not as simple as this.
 #[inline(never)]
-fn light_to_end(
+fn light_to_end<'a, R: SearchRegion<'a>>(
     reg: &Regex,
     str: &[u8],
     start: usize,
-    mut region: Option<&mut Region>,
+    region: &mut R,
     mp: &mut MatchParam,
     way: OnePass,
 ) -> Option<Result<Option<usize>, i32>> {
@@ -1177,21 +1366,19 @@ fn light_to_end(
         },
         "from {start}"
     );
-    let found = light_first(
-        reg,
-        str,
-        &area,
-        region.as_deref_mut(),
-        mp,
-        way,
-        Some(at),
-        then,
-    );
+    let found = light_first(reg, str, &area, region, mp, way, Some(at), then);
     Some(match found {
         Ok(found) => found,
-        Err(left_at) => {
-            general_search(reg, str, &area, region, ONIG_OPTION_NONE, mp, true, left_at)
-        }
+        Err(left_at) => general_search(
+            reg,
+            str,
+            &area,
+            region.clear_and_get(),
+            ONIG_OPTION_NONE,
+            mp,
+            true,
+            left_at,
+        ),
     })
 }
 
@@ -1214,11 +1401,11 @@ const NEAR: usize = 32;
 #[allow(clippy::too_many_arguments)]
 // a frame for each of its callers is too much without optimization
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn light_first(
+fn light_first<'a, R: SearchRegion<'a>>(
     reg: &Regex,
     str: &[u8],
     area: &Area,
-    region: Option<&mut Region>,
+    region: &mut R,
     mp: &mut MatchParam,
     way: OnePass,
     at: Option<usize>,
@@ -1277,8 +1464,13 @@ fn light_first(
     if r == ONIG_MISMATCH as isize {
         return Ok(Ok(None));
     }
-    if let Some(region) = region {
-        let keep = light.keep;
+    let keep = light.keep;
+    if R::DEFERRED && way.all_groups_set() {
+        if let Some(region) = region.get_unchecked() {
+            put_match_all(region, &mp.mem[..n], keep, s, r);
+        }
+        region.mark_all_written();
+    } else if let Some(region) = region.clear_and_get() {
         let mem = if is_longest && n > 1 {
             mp.light.best_mem(n)
         } else {
@@ -1297,6 +1489,16 @@ fn put_match(region: &mut Region, mem: &[[usize; 2]], keep: usize, s: usize, r: 
     if mem.len() > 1 {
         one_pass::put_groups(region, mem);
     }
+}
+
+/// A match of the light matcher at `s`, of `r` bytes, when `all_groups_set()` guarantees every
+/// group `1..=num_mem` was set in `mem`.
+#[inline(always)]
+fn put_match_all(region: &mut Region, mem: &[[usize; 2]], keep: usize, s: usize, r: isize) {
+    debug_assert_eq!(keep, INVALID);
+    region.beg[0] = if keep == INVALID { s } else { keep } as isize;
+    region.end[0] = s as isize + r;
+    one_pass::put_groups_all(region, mem);
 }
 
 /// `match_at` initializes these; they only have to be long enough. False if there is no memory.

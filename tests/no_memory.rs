@@ -554,3 +554,105 @@ fn find_longest_with_captures_oom() {
         "{total_errors} {total_answers}"
     );
 }
+
+/// Many-group `all_groups_set()` patterns (160, 256, and 257 > 256 fallback) preserve exact OOM
+/// behavior and clear deferred regions on OOM/fallback/mismatch.
+#[test]
+fn nested_many_groups_oom_and_deferred_clear() {
+    for n in [160usize, 256, 257] {
+        let pat = format!("{}a{}", "(".repeat(n), ")".repeat(n));
+        let reg = compile(pat.as_bytes(), ONIG_OPTION_NONE);
+        let before_reg = compile(pat.as_bytes(), ONIG_OPTION_NONE);
+        let before = Search {
+            reg: &before_reg,
+            str: b"xxa",
+            start: 0,
+            range: 3,
+            option: ONIG_OPTION_NONE,
+        };
+        let before_small_reg = compile(b"(a)", ONIG_OPTION_NONE);
+        let before_small = Search {
+            reg: &before_small_reg,
+            str: b"xxa",
+            start: 0,
+            range: 3,
+            option: ONIG_OPTION_NONE,
+        };
+        for text in [&b"xxa"[..], b"xxx"] {
+            let search = Search {
+                reg: &reg,
+                str: text,
+                start: 0,
+                range: text.len(),
+                option: ONIG_OPTION_NONE,
+            };
+            for (before, used) in [
+                (None, 0),
+                (None, 2),
+                (Some(&before_small), 2),
+                (Some(&before), 2),
+            ] {
+                let (errors, answers) = try_all(
+                    pat.as_bytes(),
+                    ONIG_OPTION_NONE,
+                    &search,
+                    [0, DEFAULT_RETRY_LIMIT_IN_MATCH, 0],
+                    before,
+                    used,
+                );
+                if before.is_none() {
+                    assert!(errors > 0, "n={n} text={text:?} used={used}");
+                } else {
+                    let _ = (errors, answers);
+                }
+            }
+        }
+
+        // Pre-populate `region` with match spans, then refuse `mp.mem` allocation on a fresh
+        // `MatchParam`: deferred clear MUST wipe every slot to `ONIG_REGION_NOTPOS`.
+        let mut warm_mp = MatchParam::new();
+        let long = [b'z'; 300];
+        let _ = onig_search_with_param(
+            &reg,
+            &long,
+            0,
+            long.len(),
+            None,
+            ONIG_OPTION_NONE,
+            &mut warm_mp,
+        );
+        let mut region = Region::new();
+        assert_eq!(
+            onig_search_with_param(
+                &reg,
+                b"xxa",
+                0,
+                3,
+                Some(&mut region),
+                ONIG_OPTION_NONE,
+                &mut warm_mp
+            ),
+            Ok(Some(2))
+        );
+        assert_eq!(region.beg[0], 2);
+        assert_eq!(region.beg[n], 2);
+
+        let mut fresh_mp = MatchParam::new();
+        let (r, refused) = with_refusals(0, usize::MAX, || {
+            onig_search_with_param(
+                &reg,
+                b"xxa",
+                0,
+                3,
+                Some(&mut region),
+                ONIG_OPTION_NONE,
+                &mut fresh_mp,
+            )
+        });
+        assert_eq!(r, Err(ONIGERR_MEMORY));
+        assert!(refused > 0);
+        assert_eq!(region.num_regs(), n + 1);
+        assert!(region.beg.iter().all(|&b| b == ONIG_REGION_NOTPOS as isize));
+        assert!(region.end.iter().all(|&e| e == ONIG_REGION_NOTPOS as isize));
+    }
+}
