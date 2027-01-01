@@ -30,7 +30,7 @@ fn answer(options: u32, depth: u32, pattern: &[u8], subject: &[u8]) -> String {
         Ok(re) => re,
         Err(e) => {
             write!(out, "E{}:", e.code).unwrap();
-            hex(&mut out, &e.message);
+            hex(&mut out, &e.message());
             return out;
         }
     };

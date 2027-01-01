@@ -324,7 +324,11 @@ fn the_interface_for_rust_tells_that_there_is_no_memory() {
                     Err(e) if e.code == ONIGERR_MEMORY => {
                         errors += 1;
                         assert_eq!(e.to_string(), "fail to memory allocation");
-                        assert_eq!(e.message.is_empty(), refused == usize::MAX);
+                        assert_eq!(e.message(), b"fail to memory allocation");
+                        if refused == usize::MAX {
+                            let (msg, _) = with_refusals(0, usize::MAX, || e.message());
+                            assert_eq!(msg, b"");
+                        }
                     }
                     r => assert!(r == found || n != 0 && r.is_err(), "{r:?}"),
                 }

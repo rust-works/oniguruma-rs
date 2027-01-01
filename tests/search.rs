@@ -49,8 +49,35 @@ fn group_names_map_to_their_numbers() {
 fn errors_carry_the_code_and_oniguruma_s_words() {
     let e = Regex::new(b"(", 0).unwrap_err();
     assert_eq!(e.to_string(), "end pattern with unmatched parenthesis");
+    assert_eq!(e.message(), b"end pattern with unmatched parenthesis");
     let e = Regex::new(br"\k<nope>", 0).unwrap_err();
-    assert_eq!(e.message, b"undefined name <nope> reference");
+    assert_eq!(e.message(), b"undefined name <nope> reference");
+    assert_eq!(e.to_string(), "undefined name <nope> reference");
+    assert!(format!("{e:?}").contains("undefined name <nope> reference"));
+
+    // Long names are cut at 27 bytes, which may split a UTF-8 character.
+    let mut pat = br"\p{".to_vec();
+    pat.extend_from_slice(&[b'a'; 26]);
+    pat.extend_from_slice("\u{e9}z}".as_bytes());
+    let e = Regex::new(&pat, 0).unwrap_err();
+    let mut want = b"invalid character property name {".to_vec();
+    want.extend_from_slice(&[b'a'; 26]);
+    want.extend_from_slice(b"\xc3...}");
+    assert_eq!(e.message(), want);
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "invalid character property name {{{}\u{fffd}...}}",
+            "a".repeat(26)
+        )
+    );
+
+    // Two names truncated to the same 27 bytes produce equal errors.
+    let mut pat2 = br"\p{".to_vec();
+    pat2.extend_from_slice(&[b'a'; 26]);
+    pat2.extend_from_slice("\u{e9}different}".as_bytes());
+    assert_eq!(e, Regex::new(&pat2, 0).unwrap_err());
+
     let nested = format!("{}a{}", "(".repeat(2000), ")".repeat(2000));
     let e = Regex::with_parse_depth_limit(nested.as_bytes(), 0, 1024).unwrap_err();
     assert_eq!(e.to_string(), "parse depth limit over");

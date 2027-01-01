@@ -184,6 +184,8 @@ pub use codes::*;
 pub const ONIG_MAX_ERROR_MESSAGE_LEN: usize = 90;
 /// The bytes of a name a message keeps room for.
 const MAX_ERROR_PAR_LEN: usize = 30;
+/// The maximum bytes of a quoted name copied before `...`.
+pub(crate) const ERROR_PAR_INLINE_LEN: usize = MAX_ERROR_PAR_LEN - 3;
 
 /// `OnigErrorInfo`: the name a message such as `undefined name <n> reference` quotes. The default
 /// is the empty name, as C's null `par` is.
@@ -320,11 +322,10 @@ pub fn onig_is_error_code_needs_param(code: i32) -> bool {
     )
 }
 
-/// The message of `code`, byte for byte as `onig_error_code_to_str` writes it: a long name is cut
-/// at 27 bytes, which may split a UTF-8 character, and marked with `...`. `einfo` is used only
-/// by the codes that quote a name. The result may hold NUL bytes from the name. It is empty if there
-/// is no memory for it.
-pub fn onig_error_code_to_str(code: i32, einfo: Option<&OnigErrorInfo>) -> Vec<u8> {
+/// Formats `code` with an inline/borrowed parameter `par` (already capped if `truncated` is true),
+/// byte for byte as `onig_error_code_to_str` writes it. Returns an empty `Vec` if there is no
+/// memory for it.
+pub(crate) fn format_error_message(code: i32, par: &[u8], truncated: bool) -> Vec<u8> {
     let format = onig_error_code_to_format(code).as_bytes();
     let mut out = Vec::new();
     if !onig_is_error_code_needs_param(code) {
@@ -334,8 +335,8 @@ pub fn onig_error_code_to_str(code: i32, einfo: Option<&OnigErrorInfo>) -> Vec<u
         return out;
     }
     // to_ascii, for an encoding whose minimum character length is one.
-    let par = einfo.map_or(&[][..], |e| &e.par[..]);
-    let len = par.len().min(MAX_ERROR_PAR_LEN - 3);
+    let len = par.len().min(ERROR_PAR_INLINE_LEN);
+    let ellip = truncated || len < par.len();
 
     if out.try_reserve_exact(ONIG_MAX_ERROR_MESSAGE_LEN).is_err() {
         return out;
@@ -346,7 +347,7 @@ pub fn onig_error_code_to_str(code: i32, einfo: Option<&OnigErrorInfo>) -> Vec<u
             i += 1;
             if format.get(i) == Some(&b'n') {
                 out.extend_from_slice(&par[..len]);
-                if len < par.len() {
+                if ellip {
                     out.extend_from_slice(b"...");
                 }
                 i += 1;
@@ -357,6 +358,42 @@ pub fn onig_error_code_to_str(code: i32, einfo: Option<&OnigErrorInfo>) -> Vec<u
         i += 1;
     }
     out
+}
+
+/// Writes the `Display` form of `code` and `par` directly to `f`, replacing invalid UTF-8 bytes
+/// with U+FFFD without allocating.
+pub(crate) fn write_error_display(
+    code: i32,
+    par: &[u8],
+    truncated: bool,
+    f: &mut core::fmt::Formatter<'_>,
+) -> core::fmt::Result {
+    let format = onig_error_code_to_format(code);
+    if let Some((before, after)) = format.split_once("%n") {
+        f.write_str(before)?;
+        let len = par.len().min(ERROR_PAR_INLINE_LEN);
+        for chunk in par[..len].utf8_chunks() {
+            f.write_str(chunk.valid())?;
+            if !chunk.invalid().is_empty() {
+                f.write_str("\u{fffd}")?;
+            }
+        }
+        if truncated || len < par.len() {
+            f.write_str("...")?;
+        }
+        f.write_str(after)
+    } else {
+        f.write_str(format)
+    }
+}
+
+/// The message of `code`, byte for byte as `onig_error_code_to_str` writes it: a long name is cut
+/// at 27 bytes, which may split a UTF-8 character, and marked with `...`. `einfo` is used only
+/// by the codes that quote a name. The result may hold NUL bytes from the name. It is empty if there
+/// is no memory for it.
+pub fn onig_error_code_to_str(code: i32, einfo: Option<&OnigErrorInfo>) -> Vec<u8> {
+    let par = einfo.map_or(&[][..], |e| &e.par[..]);
+    format_error_message(code, par, false)
 }
 
 #[cfg(test)]
