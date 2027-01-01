@@ -275,9 +275,10 @@ impl Regex {
 /// The spans, limits and match stack of a search, kept for the next one. It can serve any number
 /// of patterns in turn.
 ///
-/// The match stack that a search has grown is kept, and is not limited again until it
-/// has to grow further. So whether a search runs into [the stack
-/// limit](Self::set_match_stack_limit) can depend on the searches before it.
+/// The [retry](Self::set_retry_limit_in_match) and [stack](Self::set_match_stack_limit) limits act
+/// as safety caps: patterns that finish linearly or with less backtracking than C may succeed
+/// where C would hit a limit, and the stack limit may be no stricter than the stack kept from a
+/// previous search.
 #[derive(Debug, Clone, Default)]
 pub struct Scratch {
     region: Region,
@@ -304,6 +305,13 @@ impl Scratch {
     /// The backtracks one search may make; 0, the default, is unlimited.
     pub fn set_retry_limit_in_search(&mut self, retries: u64) {
         self.param.retry_limit_in_search = retries;
+    }
+
+    /// Forces searches on this `Scratch` to use the general matcher (`match_at`), bypassing
+    /// `one_pass` and first-byte skipping. For differential tests.
+    #[doc(hidden)]
+    pub fn force_full(&mut self) {
+        self.param.force_full();
     }
 
     /// The number of spans of the last [`Regex::search_in`]: the whole match and each group.

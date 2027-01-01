@@ -138,8 +138,11 @@ impl Stack {
             Some((n, kept_ptr_num)) if kept_ptr_num == ptr_num => {
                 self.kept = None;
                 self.saved = true;
-                self.is_alloca = false;
-                self.cap = n;
+                // Under ADR-0006, a kept stack must never be stricter than a fresh C search
+                // (which doubles an `alloca` stack from 160 to 320 without checking
+                // `match_stack_limit`).
+                self.is_alloca = ptr_num <= ALLOCA_PTR_NUM_LIMIT && n < 2 * INIT_MATCH_STACK_SIZE;
+                self.cap = n.max(INIT_MATCH_STACK_SIZE);
             }
             _ => {
                 self.saved = false;
@@ -164,15 +167,6 @@ impl Stack {
         }
     }
 
-    /// Whether the search starts on C's `alloca` stack (where the first `stack_double` is not
-    /// checked against `match_stack_limit`).
-    pub(super) fn first_is_alloca(&self, ptr_num: usize) -> bool {
-        match self.kept {
-            Some((_, kept_ptr_num)) if kept_ptr_num == ptr_num => false,
-            _ => ptr_num <= ALLOCA_PTR_NUM_LIMIT,
-        }
-    }
-
     /// What is kept for the next search: the size of the stack, and for which `ptr_num`.
     pub(super) fn kept(&self) -> Option<(usize, usize)> {
         self.kept
@@ -181,30 +175,6 @@ impl Stack {
     /// Whether there is the stack of a search before, which none after that takes the place of.
     pub(super) fn has_kept(&self) -> bool {
         self.kept.is_some()
-    }
-
-    /// What a search with one match leaves, if the stack never had to grow: `search_start`,
-    /// `match_start`, `match_end` and `search_end`.
-    pub(super) fn search_without_growing(&mut self, ptr_num: usize) {
-        self.kept.get_or_insert((INIT_MATCH_STACK_SIZE, ptr_num));
-    }
-
-    /// What a search leaves when its stack ended at `cap` entries: `search_start`, doubling to
-    /// `cap`, and `search_end`.
-    pub(super) fn search_with_cap(&mut self, ptr_num: usize, cap: usize) {
-        match self.kept {
-            None => self.kept = Some((cap, ptr_num)),
-            Some((_, kept_ptr_num)) if kept_ptr_num == ptr_num => {
-                self.kept = Some((cap, ptr_num));
-            }
-            Some(_) => {}
-        }
-    }
-
-    /// What an attempt leaves for which the stack never had to grow.
-    pub(super) fn match_without_growing(&mut self) {
-        self.match_start();
-        self.match_end();
     }
 
     /// `STACK_INIT`.
@@ -263,7 +233,7 @@ impl Stack {
     /// memory for that either.
     fn without_memory(&mut self, (cap, was_alloca): (usize, bool)) {
         let has_doubled = self.cap != cap;
-        let is_left = if was_alloca {
+        let is_left = if was_alloca && !self.saved {
             // else it is the copy after an attempt that was refused, as the stack itself needs none
             let mut copy = Vec::<Entry>::new();
             // which the compiler would leave out, and take for granted

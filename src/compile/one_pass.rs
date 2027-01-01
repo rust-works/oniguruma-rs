@@ -27,12 +27,6 @@ impl OnePass {
         )
     }
 
-    /// How many entries C's stack can have more, for a while, than what stays on it.
-    #[inline(always)]
-    pub(crate) fn room(self) -> u8 {
-        (self.0 / Found::ROOM) as u8
-    }
-
     /// One of `Mode`.
     #[inline(always)]
     pub(crate) fn mode(self) -> u8 {
@@ -196,7 +190,9 @@ pub(crate) struct First<'a> {
 }
 
 /// For the first character and the second.
-pub(crate) const MOST_BEFORE: u32 = 2 * MOST_LOOKED_AT;
+#[cfg(test)]
+#[allow(dead_code)]
+const MOST_BEFORE: u32 = 2 * MOST_LOOKED_AT;
 
 impl First<'_> {
     #[inline(always)]
@@ -275,11 +271,11 @@ pub(crate) const SHORT: usize = 256;
 
 /// The number of operations that are looked at to decide about one: C makes no more backtracks
 /// than that for a way that fails at its first character.
-pub(crate) const MOST_LOOKED_AT: u32 = 40;
+const MOST_LOOKED_AT: u32 = 40;
 
 /// For `Program::most_bytes`.
-pub(crate) const MOST_TRIED: u64 = 1000;
-pub(crate) const MOST_TRIED_OPS: usize = 40;
+const MOST_TRIED: u64 = 1000;
+const MOST_TRIED_OPS: usize = 40;
 
 /// How deep `Repeat`s can be: `exec::one_pass` counts for as many ids.
 pub(crate) const MOST_REPEATS: usize = 4;
@@ -1085,30 +1081,33 @@ impl Program {
         (ways * len as u64 <= MOST_TRIED).then(|| u8::try_from(most).ok())?
     }
 
-    /// Whether what comes of an operation, from this one on, only depends on the place in the text,
-    /// for a program of `Mode::ALL`: nothing looks at groups or counts, and nothing is taken off
-    /// the stack.
+    /// Whether what comes of an operation, from `from` on, only depends on the place in the text
+    /// (and, when `per_attempt` is true, on capture groups fixed before any choice in `0..from`),
+    /// for a program of `Mode::ALL`.
     ///
-    /// Then that it has failed can be remembered. What it does to the groups cannot, so it must
-    /// not be seen. For a group whose start is pushed, a failure restores both ends, or the match
-    /// goes on in the group and sets the end again. The others start before the first choice,
-    /// where every match comes through, and the operation is after that.
+    /// Returns `Some((from, per_attempt))` when `code[from..]` can be memoized in `Mode::KNOWN`.
     #[inline(always)]
-    pub(crate) fn known_from(&self) -> Option<usize> {
+    pub(crate) fn known_from(&self) -> Option<(usize, bool)> {
         let mut found = self.one_pass.known.load(Relaxed);
         if found == Found::NEW {
             found = self.note_known();
         }
-        (found >= Found::KNOWN_SOME).then(|| (found - Found::KNOWN_SOME) as usize)
+        if found >= Found::KNOWN_SOME {
+            let v = (found - Found::KNOWN_SOME) as usize;
+            Some((v >> 1, v & 1 != 0))
+        } else {
+            None
+        }
     }
 
     #[cold]
     #[inline(never)]
     fn note_known(&self) -> u32 {
         let found = match self.compute_known_from() {
-            Some(from) => u32::try_from(from)
-                .ok()
-                .and_then(|f| f.checked_add(Found::KNOWN_SOME))
+            Some((from, per_attempt)) => from
+                .checked_shl(1)
+                .and_then(|v| u32::try_from(v | usize::from(per_attempt)).ok())
+                .and_then(|v| v.checked_add(Found::KNOWN_SOME))
                 .unwrap_or(Found::KNOWN_NONE),
             None => Found::KNOWN_NONE,
         };
@@ -1118,21 +1117,83 @@ impl Program {
         found
     }
 
-    fn compute_known_from(&self) -> Option<usize> {
+    fn compute_known_from(&self) -> Option<(usize, bool)> {
         if self.options & ONIG_OPTION_FIND_LONGEST != 0 {
             return None;
         }
+        let ops = self.code();
+        let len = ops.len();
+        // `Mode::KNOWN` runs with `NEST = false`, so subexp calls are excluded.
+        let mut straight = true;
+        let mut straight_started = 0u64;
+        let mut straight_fixed = 0u64;
+        let mut mutated_after_straight = 0u64;
+        for op in ops {
+            match *op {
+                Op::Call { .. } | Op::Return | Op::MemEndRec { .. } | Op::MemEndPushRec { .. } => {
+                    return None
+                }
+                Op::MemStart { num } | Op::MemStartPush { num } => {
+                    if let Some(bit) = (num as usize).checked_sub(1).filter(|&b| b < 64) {
+                        if straight {
+                            straight_started |= 1u64 << bit;
+                        } else {
+                            mutated_after_straight |= 1u64 << bit;
+                        }
+                    }
+                }
+                Op::MemEnd { num, .. } | Op::MemEndPush { num, .. } => {
+                    if let Some(bit) = (num as usize).checked_sub(1).filter(|&b| b < 64) {
+                        if straight && (straight_started >> bit) & 1 != 0 {
+                            straight_fixed |= 1u64 << bit;
+                        } else {
+                            mutated_after_straight |= 1u64 << bit;
+                        }
+                    }
+                }
+                Op::Str1 { next, .. }
+                | Op::Str2 { next, .. }
+                | Op::Str { next, .. }
+                | Op::CClass { next, .. }
+                | Op::CClassNot { next, .. }
+                | Op::CClassMix { next, .. }
+                | Op::Word { next, .. }
+                    if next.steps() == 1 => {}
+                Op::CClassMb { .. }
+                | Op::CClassMbNot { .. }
+                | Op::CClassMixNot { .. }
+                | Op::AnyChar
+                | Op::AnyCharMl
+                | Op::WordAscii
+                | Op::NoWord
+                | Op::NoWordAscii
+                | Op::BeginBuf
+                | Op::EndBuf
+                | Op::BeginLine
+                | Op::EndLine
+                | Op::SemiEndBuf
+                | Op::WordBoundary { .. }
+                | Op::NoWordBoundary { .. }
+                | Op::WordBegin { .. }
+                | Op::WordEnd { .. }
+                | Op::TextSegmentBoundary { .. }
+                | Op::CheckPosition { .. } => {}
+                _ => straight = false,
+            }
+        }
+        // Groups set once in straight-line prefix and never modified again are constant per attempt.
+        let fixed_groups = straight_fixed & !mutated_after_straight;
+        let group_is_fixed = |num: i32| -> bool {
+            (num as usize)
+                .checked_sub(1)
+                .is_some_and(|b| b < 64 && (fixed_groups >> b) & 1 != 0)
+        };
+
+        // Find the earliest suffix `from..len` whose ops are all memo-safe.
         let mut from = 0;
-        let mut is_straight = true;
-        for (i, op) in self.code().iter().enumerate() {
-            match op {
-                Op::MemStart { .. } if is_straight => from = i + 1,
+        for (i, op) in ops.iter().enumerate() {
+            let ok = match op {
                 Op::MemStart { .. }
-                | Op::BackrefCheck { .. }
-                | Op::Backref1
-                | Op::Backref2
-                | Op::BackrefN { .. }
-                | Op::BackrefNIc { .. }
                 | Op::Pop
                 | Op::Repeat { .. }
                 | Op::RepeatInc { .. }
@@ -1143,14 +1204,97 @@ impl Program {
                 | Op::PopToMark { .. }
                 | Op::EmptyCheckStart { .. }
                 | Op::EmptyCheckEnd { .. }
-                | Op::SaveVal { .. }
-                | Op::UpdateVar { .. }
-                | Op::Call { .. } => return None,
-                Op::MemEnd { .. } | Op::MemStartPush { .. } | Op::MemEndPush { .. } => {}
-                op => is_straight &= is_test(op),
+                | Op::SaveVal { .. } => false,
+                Op::Backref1 => group_is_fixed(1),
+                Op::Backref2 => group_is_fixed(2),
+                Op::BackrefN { n } | Op::BackrefNIc { n } => group_is_fixed(*n),
+                Op::BackrefCheck { ns } => ns.iter().all(|&n| group_is_fixed(n)),
+                _ => true,
+            };
+            if !ok {
+                from = i + 1;
             }
         }
-        Some(from)
+        // Ensure no op in `from..len` can jump/push to a target `< from`.
+        loop {
+            if from >= len {
+                return None;
+            }
+            let mut next_from = from;
+            for (i, op) in ops.iter().enumerate().skip(from) {
+                let target_ok = |to: isize| to >= from as isize;
+                let addr_ok = |addr: i32| target_ok(i as isize + addr as isize);
+                let step_ok = |next: Next| target_ok(i as isize + next.steps());
+                let ok = match op {
+                    Op::Jump { addr }
+                    | Op::Push { addr }
+                    | Op::PushSet { addr, .. }
+                    | Op::PushMem { addr, .. }
+                    | Op::PushOrJumpExact1 { addr, .. }
+                    | Op::PushIfPeekNext { addr, .. }
+                    | Op::PushIfPeekNextLoop { addr, .. }
+                    | Op::PushLoop { addr, .. }
+                    | Op::PushPopLoop { addr }
+                    | Op::PushOrJumpLoop { addr, .. }
+                    | Op::RepeatOne { addr, .. } => addr_ok(*addr),
+                    Op::PushStr1 { addr, next, .. } | Op::PushOrJumpMem { addr, next, .. } => {
+                        addr_ok(*addr) && step_ok(*next)
+                    }
+                    Op::PushLazy { addr, next, lazy } => {
+                        addr_ok(*addr) && step_ok(*next) && step_ok(lazy.after)
+                    }
+                    Op::PushTable { table, .. } => table.branches.iter().all(|&n| step_ok(n)),
+                    Op::Str1 { next, .. }
+                    | Op::Str2 { next, .. }
+                    | Op::Str { next, .. }
+                    | Op::CClass { next, .. }
+                    | Op::CClassNot { next, .. }
+                    | Op::CClassMix { next, .. }
+                    | Op::Word { next, .. }
+                    | Op::MemEnd { next, .. }
+                    | Op::MemEndPush { next, .. } => step_ok(*next),
+                    _ => true,
+                };
+                if !ok {
+                    next_from = i + 1;
+                }
+            }
+            if next_from == from {
+                break;
+            }
+            from = next_from;
+        }
+        // Only worth memoizing if the suffix contains at least one choice/loop.
+        let mut has_choice = false;
+        let mut per_attempt = false;
+        for op in &ops[from..] {
+            match op {
+                Op::Push { .. }
+                | Op::PushSet { .. }
+                | Op::PushMem { .. }
+                | Op::PushStr1 { .. }
+                | Op::PushTable { .. }
+                | Op::PushOrJumpExact1 { .. }
+                | Op::PushOrJumpMem { .. }
+                | Op::PushIfPeekNext { .. }
+                | Op::PushIfPeekNextLoop { .. }
+                | Op::PushLazy { .. }
+                | Op::PushLoop { .. }
+                | Op::PushOrJumpLoop { .. }
+                | Op::AnyCharStar { .. }
+                | Op::AnyCharMlStar { .. }
+                | Op::AnyCharStarPeekNext { .. }
+                | Op::AnyCharMlStarPeekNext { .. }
+                | Op::RepeatOne { .. } => has_choice = true,
+                Op::Backref1
+                | Op::Backref2
+                | Op::BackrefN { .. }
+                | Op::BackrefNIc { .. }
+                | Op::BackrefCheck { .. } => per_attempt = true,
+                _ => {}
+            }
+        }
+        has_choice.then_some((from, per_attempt))
     }
 
     /// Whether the operation at `i` is one that `exec::one_pass` knows, and leaves no choice.

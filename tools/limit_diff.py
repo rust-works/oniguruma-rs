@@ -145,11 +145,15 @@ def main():
 
     tried = [(max(limit, 1), p, s) for _, n, p, s in found
              for limit in [n - 1, n, n + 1, n + 9, n + n // 50, n + n // 8, n + n // 2, 2 * n + 3]]
-    c = sd.run(reference, lines(tried), 300)
-    rs = sd.run(port, lines(tried), 300)
-    diffs = [(len(t[1]) + len(t[2]), t, a, b) for t, a, b in zip(tried, c, rs) if a != b]
-    print('%d searches of %d cases, %d of them with 1,000 backtracks or more and %d with 10,000, %d over the limit, %d differences'
-          % (len(tried), len(found), sum(f[1] >= 1000 for f in found), sum(f[1] >= 10000 for f in found), sum(map(is_over, c)), len(diffs)))
+    tlines = lines(tried)
+    c = sd.run(reference, tlines, 300)
+    rs = sd.run(port, tlines, 300)
+    _crashes, raw_diffs, verified, capped = sd.compare_results(tlines, c, rs, [], reference)
+    diffs = [(len(tried[i][1]) + len(tried[i][2]), tried[i], a, b) for i, a, b in raw_diffs]
+    print('%d searches of %d cases, %d of them with 1,000 backtracks or more and %d with 10,000, '
+          '%d over the limit, %d differences (%d relaxed verified, %d capped)'
+          % (len(tried), len(found), sum(f[1] >= 1000 for f in found), sum(f[1] >= 10000 for f in found),
+             sum(map(is_over, c)), len(diffs), verified, capped))
     for _, (limit, p, s), a, b in sorted(diffs)[:10]:
         print('--- retry=%d %r %r\n  C    %s\n  port %s' % (limit, p, s[:80], a[:160], b[:160]))
     sys.exit(1 if diffs else 0)

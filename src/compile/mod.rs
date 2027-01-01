@@ -24,9 +24,7 @@ use crate::syntax::*;
 use crate::types::*;
 
 pub(crate) use fuse::OTHER_ROOM;
-pub(crate) use one_pass::{
-    First, MOST_BEFORE, MOST_LOOKED_AT, MOST_REPEATS, MOST_TRIED, MOST_TRIED_OPS, SHORT,
-};
+pub(crate) use one_pass::{First, MOST_REPEATS, SHORT};
 pub use one_pass::{Mode, OnePass};
 pub use ops::*;
 pub use optimize::Exact;

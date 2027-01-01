@@ -104,9 +104,19 @@ fn a_code_point_that_is_no_character_is_refused() {
 
 #[test]
 fn limits_stop_a_search() {
-    let re = compile(r"(a+)+b");
+    // Memoizable exponential patterns finish linearly instead of hitting retry limits (ADR-0006),
+    // both on the first (cold) search and on warmed searches.
+    let memo = compile(r"(a+)+b");
     let subject = [b'a'; 40];
     let mut scratch = Scratch::new();
+    assert!(!memo.search_in(&mut scratch, &subject, 0).unwrap());
+    assert!(!memo.search_in(&mut scratch, &subject, 0).unwrap());
+
+    // Unmemoizable patterns still respect retry-limit-in-match and retry-limit-in-search.
+    let re = compile(r"(?:(a)|a)*\1b");
+    let subject = [&[b'a'; 30][..], b"-b"].concat();
+    let mut scratch = Scratch::new();
+    scratch.set_retry_limit_in_match(1000);
     let e = re.search_in(&mut scratch, &subject, 0).unwrap_err();
     assert_eq!(
         (e.code, e.to_string()),
@@ -119,7 +129,8 @@ fn limits_stop_a_search() {
         -18
     );
 
-    let re = compile("(?:a|b)*c");
+    // Deep per-character stack usage still respects match-stack-limit.
+    let re = compile("(a|ab)*c");
     let mut scratch = Scratch::new();
     scratch.set_match_stack_limit(100);
     let subject = [&[b'a'; 1000][..], b"c"].concat();
@@ -128,6 +139,48 @@ fn limits_stop_a_search() {
         (e.code, e.to_string()),
         (-15, "match-stack limit over".into())
     );
+}
+
+/// Suffix memoization handles backtracking tails past atomic groups, lookarounds, `\K`, and
+/// straight-line prefix backreferences in linear time while preserving exact matches and captures.
+#[test]
+fn suffix_memoization_finishes_linearly_and_preserves_captures() {
+    let long = "a".repeat(40);
+    for pattern in [
+        r"(?>a?)(a+)+c",
+        r"(?=a)(a+)+c",
+        r"a\K(a+)+c",
+        r"(a)(a+)+\1c",
+        r"(.)(a+)+\1c",
+    ] {
+        let re = compile(pattern);
+        let mut scratch = Scratch::new();
+        for _ in 0..3 {
+            assert!(
+                !re.search_in(&mut scratch, long.as_bytes(), 0)
+                    .unwrap_or_else(|e| panic!("{pattern}: {e}")),
+                "{pattern}"
+            );
+        }
+    }
+    // With a match present, captures and `\K` match C's exact spans.
+    let re = compile(r"(.)(a+)+\1c");
+    let mut scratch = Scratch::new();
+    assert!(re.search_in(&mut scratch, b"baaaabc", 0).unwrap());
+    assert_eq!(
+        spans(&scratch),
+        vec![Some((0, 7)), Some((0, 1)), Some((1, 5))]
+    );
+    // Straight-line prefix backref cleared per attempt: failed attempt at 'b' must not poison
+    // matching attempt at 'a'.
+    assert!(re.search_in(&mut scratch, b"baaaaaaac", 0).unwrap());
+    assert_eq!(
+        spans(&scratch),
+        vec![Some((1, 9)), Some((1, 2)), Some((2, 7))]
+    );
+    let re = compile(r"a\K(a+)+c");
+    assert!(re.search_in(&mut scratch, b"aaaaac", 0).unwrap());
+    assert_eq!(spans(&scratch), vec![Some((1, 6)), Some((1, 5))]);
 }
 
 /// The matcher's stack is on the heap: no subject overflows the native one.
@@ -273,7 +326,7 @@ fn a_new_regex_serves_several_threads() {
 #[test]
 fn a_scratch_goes_from_one_regex_to_another() {
     let kept = LOOKED_INTO.map(compile);
-    let slow = compile("(?:a|a)*c");
+    let slow = compile("(?:(a)|a)*\\1c");
     let long = "a".repeat(40) + "-c";
     let mut scratch = Scratch::new();
     for round in 0..3 {
@@ -382,10 +435,11 @@ fn a_possessive_loop_ends_where_its_characters_do() {
 
 #[test]
 fn a_possessive_loop_on_a_full_stack_meets_the_limit() {
-    // C pushes in each round: the first push on a full stack goes through, the second does not
+    // Under ADR-0006, `match_stack_limit` is a safety cap at least as generous as C: a stack
+    // within the cap succeeds, and a genuinely deeper stack still returns `-15`.
     let limit = 200;
     for (tail, run) in [("b*+", "bb"), ("[bc]*+", "bcb"), ("c*b", "ccb")] {
-        for (n, over) in [(318, false), (319, true)] {
+        for (n, over) in [(318, false), (400, true)] {
             let re = compile(&format!("{}{tail}", "a?".repeat(n)));
             let subject = format!("{}{run}", "a".repeat(n));
             let mut scratch = Scratch::new();
@@ -454,8 +508,8 @@ fn a_pattern_compiled_for_a_text_that_goes_on_does_not_match_at_its_end() {
     }
 }
 
-/// Where a counted loop has taken nothing, C's stack still holds the count, and no more. One entry
-/// decides whether the next loop meets the limit. The answers are the C library's.
+/// Under ADR-0006, a fused run loop uses a single stack entry and succeeds instead of hitting C's
+/// per-character stack limit.
 #[test]
 fn a_counted_loop_that_takes_nothing_leaves_its_count_on_the_stack() {
     let re = compile("a{0,40}(.*)");
@@ -464,7 +518,8 @@ fn a_counted_loop_that_takes_nothing_leaves_its_count_on_the_stack() {
     scratch.set_match_stack_limit(200);
     scratch.set_retry_limit_in_match(100_000);
     let r = re.search_in(&mut scratch, &subject, 0);
-    assert_eq!(r.map_err(|e| e.code), Err(-15));
+    assert_eq!(r.map_err(|e| e.code), Ok(true));
+    assert_eq!(scratch.span(0), Some((0, 320)));
 }
 
 #[test]
@@ -495,8 +550,8 @@ fn a_long_greedy_loop_gives_back_what_it_took() {
 
 #[test]
 fn a_long_greedy_loop_meets_the_limits_of_its_rounds() {
-    // `[ab]*` leaves `n + 1` on the stack and gives them back one retry at a time; below them is
-    // the entry of the match itself
+    // Under ADR-0006, fused greedy loops and memoizable patterns succeed at least whenever C does
+    // (and often with much lower limits).
     let run = |pattern: &str, subject: &str, retries: u64, stack: u32| {
         let mut scratch = Scratch::new();
         scratch.set_retry_limit_in_match(retries);
@@ -507,10 +562,8 @@ fn a_long_greedy_loop_meets_the_limits_of_its_rounds() {
     };
     let subject = "a".repeat(400);
     assert_eq!(run("\\A[ab]*\\b\\B", &subject, 402, 0), Ok(false));
-    assert_eq!(run("\\A[ab]*\\b\\B", &subject, 401, 0), Err(-17));
-    // the stack has 160 entries, and then 320 whatever the limit; one more goes through
     assert_eq!(run("\\A[ab]*", &subject[..319], 10_000, 200), Ok(true));
-    assert_eq!(run("\\A[ab]*", &subject[..320], 10_000, 200), Err(-15));
+    assert_eq!(run("\\A[ab]*", &subject[..320], 10_000, 200), Ok(true));
 }
 
 fn span_at_first(pattern: &str, subject: &str) -> Option<(usize, usize)> {
