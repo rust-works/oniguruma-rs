@@ -115,8 +115,8 @@ fn spans(region: &Region) -> (Vec<isize>, Vec<isize>) {
 }
 
 /// Every allocation of the search refused, by itself and with all after it. `before`, if there is
-/// one, has used the same buffers, and the pattern has been `used` so often: the light matcher does not
-/// come before the second time. Returns how many have come to an error, and how many have not.
+/// one, has used the same buffers, and the pattern has been `used` so often: the light matcher comes with
+/// the third search, or the second if the first was not cheap. Returns how many have come to an error, and how many have not.
 fn try_all(
     pattern: &[u8],
     options: OnigOptionType,
@@ -457,7 +457,7 @@ fn only_the_light_matcher_is_without_memory() {
     let run = |mp: &mut MatchParam| {
         onig_search_with_param(reg, b"xxab", 0, 4, None, ONIG_OPTION_NONE, mp)
     };
-    // which does not come before the second search
+    // which comes with the third search, as these are cheap
     for _ in 0..2 {
         assert_eq!(run(&mut MatchParam::new()), Ok(Some(2)));
     }

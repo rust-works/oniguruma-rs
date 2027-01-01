@@ -8,6 +8,11 @@ A change to an answer that brings it closer to the C library's is a fix, not a b
 
 ## [Unreleased]
 
+### Changed
+
+- Loops such as `.*x` are up to 10 times faster in text with a few malformed bytes, and `\W+` of ASCII up to 7 times in text that is not ASCII.
+- A pattern whose first search in a short text was not cheap gets the faster matcher for the second one.
+
 ## [0.1.0] - 2027-01-01
 
 The first release.

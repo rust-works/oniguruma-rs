@@ -43,7 +43,9 @@ const PIECES: &[&[u8]] = &[
 #[rustfmt::skip]
 const LEAVES: &[&str] = &["a", "b", "c", "a", "b", "ab", "[ab]", "[^a]", ".", "\\w", "é", "[aé]", "(?i:b)", "\\s", "\\R"];
 /// Without a repeat, which is refused after most of them.
-const PLACES: &[&str] = &["", "^", "$", "\\b", "\\B", "\\A", "\\z", "\\Z", "\\G", "\\K", "(?!)"];
+const PLACES: &[&str] = &[
+    "", "^", "$", "\\b", "\\B", "\\A", "\\z", "\\Z", "\\G", "\\K", "(?!)",
+];
 #[rustfmt::skip]
 const OPENS: &[&str] = &[
     "(", "(", "(", "(", "(", "(", "(?:", "(?:", "(?>", "(?=", "(?!", "(?<=", "(?<!", "(?i:", "(?(1)", "(?(2)", "(?~",
@@ -218,7 +220,7 @@ pub struct Case {
     pub searches: Vec<Search>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Search {
     pub start: usize,
     pub range: usize,
@@ -248,15 +250,14 @@ pub fn cases(data: &[u8]) -> Vec<Case> {
             6 => u32::from(b.u8()) * 8,
             _ => 0,
         };
-        // Never without a limit, which is not a finding. With a low one the light matcher leaves an
-        // attempt early, and does not look for the longest match at all.
+        // Never without a limit, which is not a finding. A low one is where the port can go on for
+        // longer than C.
         let retry_limit_in_match = match limits >> 3 & 3 {
             3 => u64::from(b.u8()),
             2 if limits & 0x80 != 0 => 100_000,
             _ => 5_000,
         };
-        // Mostly none, which the limit for a match makes up for: with one, whatever it is, the light
-        // matcher and all that skips attempts are left out.
+        // Mostly none, which the limit for a match makes up for.
         let retry_limit_in_search = match limits >> 5 & 3 {
             3 => u64::from(b.u8()) + 1,
             _ => 0,
@@ -279,8 +280,8 @@ pub fn cases(data: &[u8]) -> Vec<Case> {
                 0
             } else {
                 let start = usize::from(b.u8()) % (len + 1);
-                // The first search of a short text only notes that the pattern is in use. So that
-                // the light matcher also comes to where that one starts:
+                // The first searches of a short text are not for the light matcher. So that it also
+                // comes to where those start:
                 if how & 0x80 != 0 {
                     0
                 } else {
@@ -301,6 +302,9 @@ pub fn cases(data: &[u8]) -> Vec<Case> {
                 region: how & 0x40 == 0,
             });
         }
+        // The light matcher mostly comes with the third search of a short text. With the first one made
+        // twice that leaves it three, and the input means what it did before.
+        searches.insert(1, searches[0].clone());
         all.push(Case {
             ascii: mode & 0x30 == 0x30,
             pattern,

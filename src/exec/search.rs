@@ -1439,6 +1439,12 @@ enum Then {
     Forget,
 }
 
+/// A search in a short text that takes so many attempts and backtracks with `match_at` is enough for the
+/// next one to look for the light matcher. Without that it is the third, or the second from 128 bytes on
+/// (`Found::MIN_STEP`): what is found out about the
+/// pattern costs about as much as two cheap searches, and many patterns are not used for more than that.
+const WARM_WORK: u64 = 50;
+
 /// If the light matcher leaves a search no further on than this, it has been of no use.
 const NEAR: usize = 32;
 
@@ -1620,20 +1626,24 @@ fn general_search(
             Some(first) => next_start(first, reg.enc, str, s, limit),
             None => s,
         };
-        let mut check_warm = is_plain && str.len() <= SHORT && reg.is_one_pass_new();
+        // what this search can still cost before the next one is to have the light matcher
+        let mut cheap = if is_plain && str.len() <= SHORT && reg.is_one_pass_new() {
+            WARM_WORK
+        } else {
+            0
+        };
         let (r, s) = search_loop(reg, str, area, next, |upper, s, _| {
             if s < left_at {
                 return (ONIG_MISMATCH as isize, s);
             }
             let r = match_at(&mut msa, upper, s);
-            if check_warm
-                && msa
-                    .retry_limit_in_match
-                    .wrapping_sub(msa.now.backtracks_left)
-                    >= u64::from(one_pass::MOST_RETURNS)
-            {
-                reg.warm_up_one_pass();
-                check_warm = false;
+            if cheap != 0 {
+                let left = msa.now.backtracks_left;
+                let backtracks = msa.retry_limit_in_match.wrapping_sub(left);
+                cheap = cheap.saturating_sub(backtracks.saturating_add(1));
+                if cheap == 0 {
+                    reg.warm_up_one_pass();
+                }
             }
             (r, s)
         });

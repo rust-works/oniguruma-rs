@@ -95,8 +95,8 @@ fn agree(re: &Regex, name: &str, subject: &[u8], retries: u64, stack: u32) {
 
 fn compile(pattern: &str, options: u32) -> Option<Regex> {
     let re = Regex::new(pattern.as_bytes(), options).ok()?;
-    // A program is only looked at once there is something to gain by it: in a long text, or the
-    // second time.
+    // A program is only looked at once there is something to gain by it: in a long text, or after a
+    // search or two.
     let long = [b'z'; 300];
     let mut scratch = Scratch::new();
     scratch.set_retry_limit_in_match(1000);
@@ -338,7 +338,7 @@ fn anchored_patterns() {
 }
 
 /// The end of a round can come with a choice of that round still open. To go back to it is to go
-/// back to the count from before the end. A pattern is only looked at from its second search on.
+/// back to the count from before the end. A pattern is only looked at after a search or two.
 #[test]
 fn a_round_that_is_gone_back_into_is_counted_once() {
     for (p, subject, start, at) in [
@@ -2544,6 +2544,107 @@ fn teddy_prefilter_agrees_with_full_matcher() {
                     (&reg_light.beg, &reg_light.end),
                     (&reg_full.beg, &reg_full.end),
                     "{pat} spans start={start} range={range}"
+                );
+            }
+        }
+    }
+}
+
+/// Texts where the scan for `.*x` stops at what is not well-formed and goes on behind it, and `\W` of
+/// ASCII over other characters, of which some are longer than they have to be.
+#[test]
+fn scans_that_go_on_after_malformed_text() {
+    const WORD_IS_ASCII: u32 = 1 << 16;
+    let capture = ONIG_OPTION_CAPTURE_GROUP;
+    let all = capture | ONIG_OPTION_MULTILINE;
+    let patterns: [(&str, &[u8], u32); 11] = [
+        ("x", b".*x", capture),
+        ("x1", b".*x1", capture),
+        ("x1 of all", b".*x1", all),
+        ("lead", ".*é1".as_bytes(), all),
+        ("class", b"[^z]*x1", capture),
+        ("no word", b"\\W+x", capture | WORD_IS_ASCII),
+        ("no word, é", "(\\W+)é1".as_bytes(), capture | WORD_IS_ASCII),
+        ("two", b"\\W{2,}-1", capture | WORD_IS_ASCII),
+        // which can go back into the run
+        (
+            "class after",
+            "\\W+[é-]1".as_bytes(),
+            capture | WORD_IS_ASCII,
+        ),
+        ("group", "(\\W+)[é-]".as_bytes(), capture | WORD_IS_ASCII),
+        (
+            "ways after",
+            "\\W+(?:é|-)1".as_bytes(),
+            capture | WORD_IS_ASCII,
+        ),
+    ];
+    let bad: [&[u8]; 9] = [
+        b"\xff",
+        b"\x80",
+        b"\xc3",
+        b"\xe3\x81",
+        b"\xf0\x9f",
+        b"\xc3x",
+        b"\xe3xx",
+        // `A`, longer than it has to be
+        b"\xc1\x81",
+        b"\xf5\x80",
+    ];
+    let ends: [&[u8]; 6] = [
+        b"x1",
+        b"x x x",
+        "é1 é".as_bytes(),
+        b"\x80-\x80-\x801",
+        // `\x80` as the second byte of a character as well
+        b"\x801\xc2\x80\xc2\x80-",
+        "-1éé-\n".as_bytes(),
+    ];
+    let n = if cfg!(miri) { 1 } else { 4 };
+    for (name, pattern, options) in patterns {
+        let re = Regex::new(pattern, options).unwrap();
+        let mut warm = Scratch::new();
+        for _ in 0..3 {
+            let _ = re.search_in(&mut warm, &[b'z'; 300], 0);
+        }
+        for bad in bad {
+            for end in ends {
+                for (fill, len) in [("-", 20), ("-", 70), ("- xé", 40), ("é", 50)] {
+                    for before in [0, 1, 15, 40].into_iter().take(n) {
+                        let text = [
+                            fill.repeat(before).as_bytes(),
+                            bad,
+                            fill.repeat(len).as_bytes(),
+                            bad,
+                            bad,
+                            fill.repeat(len / 2).as_bytes(),
+                            end,
+                        ]
+                        .concat();
+                        agree(&re, name, &text, 10_000, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What C finds, as the matchers share how they go over such a loop: `A` that is longer than it has to
+/// be is a word character (also in tools/cases/after_malformed.txt).
+#[test]
+fn no_word_character_of_ascii_in_two_bytes() {
+    let re = Regex::new(b"\\W+x", ONIG_OPTION_CAPTURE_GROUP | 1 << 16).unwrap();
+    for n in [1, 20, 200] {
+        let run = "é".repeat(n);
+        for (between, at) in [(&b""[..], Some((0, 2 * n + 1))), (b"\xc1\x81", None)] {
+            let text = [run.as_bytes(), between, b"x"].concat();
+            let mut scratch = Scratch::new();
+            for _ in 0..4 {
+                let found = search(&re, &mut scratch, &text, 0);
+                assert_eq!(
+                    found,
+                    Ok(at.map(|span| vec![Some(span)])),
+                    "{n} {between:?}"
                 );
             }
         }

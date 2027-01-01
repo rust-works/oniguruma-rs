@@ -73,8 +73,9 @@ impl Bounds {
 }
 
 /// An attempt that goes back more often than this is likely to go on for long (`(a+)+b`), and
-/// `Mode::KNOWN` (if memoizable) is faster at that.
-pub(super) const MOST_RETURNS: u32 = 50;
+/// `Mode::KNOWN` or `match_at` is faster at that. They start the attempt again, so this is also
+/// what can be lost.
+const MOST_RETURNS: u32 = 50;
 /// For a pattern that cannot switch to `Mode::KNOWN`, allow more per-attempt backtracks before
 /// handing off to `match_at`, so moderate backtracking stays in `one_pass` with O(1) `counts`.
 const MOST_RETURNS_UNMEMOIZABLE: u32 = 512;
@@ -2743,44 +2744,66 @@ fn peek_run_utf8_stop(
     prior_times: usize,
     prior_last: usize,
 ) -> PeekRun {
+    /// What is left is worth another scan from here on: more than the last scan can have left of
+    /// well-formed text, which is less than a 64-byte block and a character.
+    const AGAIN: usize = 68;
+    /// So many bytes are looked at one at a time where a scan has stopped: the first number, and twice
+    /// as many after each scan that has not come as far as that, up to the second.
+    const STEP: usize = 32;
+    const MOST: usize = 1024;
+
     let end = str.len();
-    let rest = str.get(s..).unwrap_or_default();
-    let mut off = 0;
     let mut times = 0;
     let mut last = prior_last;
-    let mut all_one_byte = true;
-    let mut is_clean = true;
+    let is_trail = c & 0xc0 == 0x80;
+    // whether there may be a `c` that no character starts with
+    let mut is_hidden = false;
 
-    if rest.len() >= 16 {
-        if c & 0xc0 != 0x80 {
-            let (done, count, found) = crate::simd::scan_utf8_peek(rest, c, stop);
-            off = done;
-            times = count;
-            if let Some(pos) = found {
-                last = s + pos;
-            }
+    let mut p = s;
+    let mut step = STEP;
+    'scan: while p < end {
+        let rest = &str[p..];
+        let mut done = 0;
+        if rest.len() >= 16 {
+            done = if is_trail {
+                let (done, count) = crate::simd::scan_utf8_any(rest, stop);
+                is_hidden |= count != done;
+                done
+            } else {
+                let (done, count, found) = crate::simd::scan_utf8_peek(rest, c, stop);
+                times += count;
+                if let Some(pos) = found {
+                    last = p + pos;
+                }
+                done
+            };
+            p += done;
+        }
+        // It has stopped at the end, at `stop`, or at what is not well-formed. After the last there
+        // can be a long way to go. The loop has one bound only, as each byte comes through here.
+        let near = if end - p < AGAIN {
+            end
         } else {
-            let (done, _) = crate::simd::scan_utf8_any(rest, stop);
-            off = done;
-        }
-        if off > 0 {
-            all_one_byte = false;
-        }
-    }
-
-    let mut p = s + off;
-    while p < end {
-        let b = byte(str, p);
-        if b == c {
-            times += 1;
-            last = p;
-        }
-        if b < 0x80 {
-            if Some(b) == stop {
-                break;
+            step = if done >= STEP {
+                STEP
+            } else {
+                MOST.min(2 * step)
+            };
+            end.min(p + step)
+        };
+        while p < near {
+            let b = byte(str, p);
+            if b == c {
+                times += 1;
+                last = p;
             }
-            p += 1;
-        } else {
+            if b < 0x80 {
+                if Some(b) == stop {
+                    break 'scan;
+                }
+                p += 1;
+                continue;
+            }
             let len = match str[p..end] {
                 [0xc0..=0xdf, 0x80..=0xbf, ..] => 2,
                 [0xe0..=0xef, 0x80..=0xbf, 0x80..=0xbf, ..] => 3,
@@ -2788,22 +2811,19 @@ fn peek_run_utf8_stop(
                 _ => {
                     let len = crate::enc::utf8::mbc_enc_len(b);
                     if is_any && p + len > end {
-                        break;
+                        break 'scan;
                     }
-                    is_clean = false;
-                    if len > 1 {
-                        all_one_byte = false;
-                    }
+                    is_hidden |= len > 1;
                     p += len;
                     continue;
                 }
             };
-            all_one_byte = false;
+            is_hidden |= is_trail;
             p += len;
         }
     }
     let total = prior_times + times;
-    let can_back = total <= 1 || times == 0 || all_one_byte || (is_clean && c & 0xc0 != 0x80);
+    let can_back = total <= 1 || times == 0 || !is_hidden;
     PeekRun {
         e: p,
         times: total,
@@ -2979,5 +2999,89 @@ pub(super) fn put_groups_all(region: &mut Region, mem: &[[usize; 2]]) {
         debug_assert!(at[0] != INVALID && at[1] != INVALID);
         begs[i] = at[0] as isize;
         ends[i] = at[1] as isize;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `peek_run_utf8_stop` against going from character to character, in texts with so much that is not
+    /// well-formed that the scan starts again soon, late or never.
+    #[test]
+    fn peek_run_finds_what_a_walk_does() {
+        const PIECES: [&[u8]; 14] = [
+            b"a",
+            b"x",
+            b"x",
+            b"\n",
+            b"\xc3\xa9",
+            b"\xe3\x81\x82",
+            b"\xf0\x9f\x98\x80",
+            b"\xff",
+            b"\x80",
+            b"\xc3",
+            b"\xe3x",
+            b"\xf0\x9fx",
+            b"\xc1\x81",
+            b"\xf5",
+        ];
+        let mut x = 7u32;
+        let mut next = |n: usize| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (x >> 16) as usize % n
+        };
+        for _ in 0..if cfg!(miri) { 20 } else { 30_000 } {
+            let mut str = Vec::new();
+            for _ in 0..next(12) {
+                let piece = PIECES[next(PIECES.len())];
+                let n = [1, 1, 3, 20, 60][next(5)];
+                (0..1 + next(n)).for_each(|_| str.extend_from_slice(piece));
+            }
+            let c = [b'x', b'a', b'\n', 0xc3, 0xe3, 0xff, 0x80, 0x81][next(8)];
+            let stop = [None, Some(b'\n')][next(2)];
+            let is_any = next(2) == 0;
+            let start = next(str.len() + 1);
+            // what was found before `start`, in ASCII
+            let before = next(3);
+            let run = peek_run_utf8_stop(&str, start, c, stop, is_any, before, 12345);
+
+            let mut at = Vec::new();
+            let mut can_hide = false;
+            let mut p = start;
+            while p < str.len() {
+                if str[p] == c {
+                    at.push(p);
+                }
+                let len = Encoding::Utf8.mbc_enc_len(&str, p);
+                if Some(str[p]) == stop || is_any && p + len > str.len() {
+                    break;
+                }
+                let is_whole = len > 1
+                    && str
+                        .get(p + 1..p + len)
+                        .is_some_and(|t| t.iter().all(|b| b & 0xc0 == 0x80));
+                can_hide |= len > 1 && (!is_whole || c & 0xc0 == 0x80);
+                p += len;
+            }
+            let what = (
+                start,
+                c,
+                stop,
+                is_any,
+                alloc::format!("{}", str.escape_ascii()),
+            );
+            let times = before + at.len();
+            assert_eq!((run.e, run.times), (p, times), "{what:?}");
+            assert_eq!(run.last, at.last().copied().unwrap_or(12345), "{what:?}");
+            let can_back = times <= 1 || at.is_empty() || !can_hide;
+            assert_eq!(run.can_back, can_back, "{what:?}");
+            if let Some(&last) = at.last() {
+                let bytes = (start..=last).filter(|&i| str[i] == c);
+                if run.can_back && at.len() > 1 {
+                    assert!(bytes.eq(at.iter().copied()), "{what:?}");
+                }
+            }
+        }
     }
 }
