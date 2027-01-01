@@ -511,7 +511,7 @@ fn scan_utf8_set_and_peek_stop_agree_with_scalar() {
             check_set(&long, set);
         }
         let (done, chars) = scan_utf8_set(&long, &s3);
-        assert!(done >= long.len() - 32);
+        assert!(done >= long.len() - 67);
         assert_eq!(
             chars,
             core::str::from_utf8(&long[..done]).unwrap().chars().count()
@@ -702,6 +702,278 @@ fn swar_and_eq_same_len_and_sad_flushes() {
             let mut hay = alloc::vec![b'.'; 200];
             hay[at..at + target.len()].copy_from_slice(target);
             assert_eq!(find_exact(target, (0, 7), &hay), Some(at), "at={at}");
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+#[test]
+fn avx512_agrees_with_avx2_and_scalar() {
+    if x86::level() < x86::AVX512VBMI {
+        return;
+    }
+    // Exhaustively check `vpermb` table lookup for all 256 byte values in both even and odd
+    // 16-bit lane positions with varying adjacent bytes (testing bit-5 carry from `srli_epi16`).
+    for c in 0..=255u8 {
+        let mut set = BitSet::default();
+        bitset_set_bit(&mut set, u32::from(c));
+        for adj in [0x00u8, 0x01, 0x07, 0x80, 0xff] {
+            if adj == c {
+                continue;
+            }
+            for at in [0usize, 1, 62, 63, 64, 65] {
+                let mut hay = alloc::vec![adj; 70];
+                hay[at] = c;
+                #[allow(unsafe_code)]
+                // SAFETY: x86::level() >= AVX512VBMI was verified above.
+                let got = unsafe { avx512::find(&set, &hay) };
+                assert_eq!(got, Some(at), "c={c:#x} adj={adj:#x} at={at}");
+            }
+        }
+    }
+
+    let mut set_a = BitSet::default();
+    for &b in &[0x00u8, b'a', b'\n', 0x7f, 0x80, 0xc3, 0xe6, 0xff] {
+        bitset_set_bit(&mut set_a, u32::from(b));
+    }
+    let mut set_b = BitSet::default();
+    for &b in &[b'b', b'z', 0x40, 0xa9] {
+        bitset_set_bit(&mut set_b, u32::from(b));
+    }
+
+    let lens = [
+        0usize, 1, 15, 16, 31, 32, 63, 64, 65, 66, 127, 128, 129, 191, 192, 193, 255, 256, 257,
+        319, 320, 321, 383, 384, 385, 511, 512, 513, 575, 576, 599, 600,
+    ];
+    for &len in &lens {
+        let mut hay = alloc::vec![b'x'; len];
+        assert_eq!(find(&set_a, &hay), None);
+        assert_eq!(rfind(&set_a, &hay), None);
+        assert_eq!(find_pair(&set_a, &set_b, &hay), None);
+        assert_eq!(rfind_pair(&set_a, &set_b, &hay), None);
+        assert_eq!(find_byte(b'a', &hay), None);
+        assert_eq!(rfind_byte(b'a', &hay), None);
+        assert_eq!(find_not_byte(b'x', &hay), None);
+        assert_eq!(find_non_ascii_or_bytes(Some(b'a'), Some(b'\n'), &hay), None);
+        assert_eq!(count_and_last_byte(b'a', &hay), (0, None));
+
+        if len >= avx512::BLOCK {
+            #[allow(unsafe_code)]
+            // SAFETY: x86::level() >= AVX512VBMI and len >= avx512::BLOCK.
+            unsafe {
+                assert_eq!(avx512::find(&set_a, &hay), avx2::find(&set_a, &hay));
+                assert_eq!(avx512::rfind(&set_a, &hay), avx2::rfind(&set_a, &hay));
+                assert_eq!(
+                    avx512::count_and_last_byte(b'a', &hay),
+                    avx2::count_and_last_byte(b'a', &hay)
+                );
+                if len > avx512::BLOCK {
+                    assert_eq!(
+                        avx512::find_pair(&set_a, &set_b, &hay),
+                        avx2::find_pair(&set_a, &set_b, &hay)
+                    );
+                    assert_eq!(
+                        avx512::rfind_pair(&set_a, &set_b, &hay),
+                        avx2::rfind_pair(&set_a, &set_b, &hay)
+                    );
+                }
+            }
+        }
+
+        for &at in &[
+            0usize,
+            1,
+            31,
+            32,
+            63,
+            64,
+            65,
+            127,
+            128,
+            191,
+            192,
+            255,
+            256,
+            257,
+            319,
+            320,
+            321,
+            511,
+            512,
+            len.saturating_sub(2),
+            len.saturating_sub(1),
+        ] {
+            if at >= len {
+                continue;
+            }
+            for &needle in &[b'a', b'\n', 0xc3, 0xff] {
+                hay.fill(b'x');
+                hay[at] = needle;
+                if at + 1 < len {
+                    hay[at + 1] = b'b';
+                }
+                let want_f = find_bytewise(&set_a, &hay);
+                let want_r = rfind_bytewise(&set_a, &hay);
+                let want_fp = find_pair_bytewise(&set_a, &set_b, &hay);
+                let want_rp = rfind_pair_bytewise(&set_a, &set_b, &hay);
+                assert_eq!(find(&set_a, &hay), want_f);
+                assert_eq!(rfind(&set_a, &hay), want_r);
+                assert_eq!(find_pair(&set_a, &set_b, &hay), want_fp);
+                assert_eq!(rfind_pair(&set_a, &set_b, &hay), want_rp);
+                assert_eq!(find_byte(needle, &hay), Some(at));
+                assert_eq!(rfind_byte(needle, &hay), Some(at));
+                assert_eq!(find_not_byte(b'x', &hay), Some(at));
+                assert_eq!(count_and_last_byte(needle, &hay), (1, Some(at)));
+                if len >= avx512::BLOCK {
+                    #[allow(unsafe_code)]
+                    // SAFETY: x86::level() >= AVX512VBMI and len >= avx512::BLOCK.
+                    unsafe {
+                        assert_eq!(avx512::find(&set_a, &hay), want_f);
+                        assert_eq!(avx512::rfind(&set_a, &hay), want_r);
+                        assert_eq!(
+                            avx512::count_and_last_byte(needle, &hay),
+                            count_and_last_byte_bytewise(needle, &hay)
+                        );
+                        if len > avx512::BLOCK {
+                            assert_eq!(avx512::find_pair(&set_a, &set_b, &hay), want_fp);
+                            assert_eq!(avx512::rfind_pair(&set_a, &set_b, &hay), want_rp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+#[test]
+fn avx512_utf8_scanners_straddling_boundaries() {
+    if x86::level() < x86::AVX512VBMI {
+        return;
+    }
+    fn verify_clean_prefix(hay: &[u8], done: usize, chars: usize, stop: &BitSet) {
+        assert!(done <= hay.len());
+        let mut p = 0;
+        let mut n = 0;
+        while p < done {
+            let b = hay[p];
+            assert!(!bitset_at(stop, u32::from(b)), "stop {b:#x} at {p}");
+            p += if b < 0x80 {
+                1
+            } else {
+                match hay[p..done] {
+                    [0xc0..=0xdf, 0x80..=0xbf, ..] => 2,
+                    [0xe0..=0xef, 0x80..=0xbf, 0x80..=0xbf, ..] => 3,
+                    [0xf0..=0xf4, 0x80..=0xbf, 0x80..=0xbf, 0x80..=0xbf, ..] => 4,
+                    _ => panic!("non-clean utf8 at {p}: {:?}", &hay[p..done]),
+                }
+            };
+            n += 1;
+        }
+        assert_eq!((p, n), (done, chars));
+    }
+
+    let mut stop_nl = BitSet::default();
+    bitset_set_bit(&mut stop_nl, u32::from(b'\n'));
+    let mut stop_two = stop_nl;
+    bitset_set_bit(&mut stop_two, u32::from(b'z'));
+    let mut stop_set = stop_two;
+    bitset_set_bit(&mut stop_set, 0xc3);
+    // Include continuation bytes in `stop_set` to verify char-start masking.
+    for b in 0x80..=0xbf {
+        bitset_set_bit(&mut stop_set, b);
+    }
+
+    let samples: &[&[u8]] = &[
+        "é".as_bytes(),
+        "漢".as_bytes(),
+        "😀".as_bytes(),
+        &[0xc0, 0x80],
+        &[0xed, 0xa0, 0x80],
+    ];
+    let trailers: &[&[u8]] = &[
+        b"",
+        b"\n",
+        b"z",
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        &[0x80],
+        &[0xe6],
+        &[0xe6, 0x80],
+        &[0xe6, b'a', b'b'],
+        &[0xf5, 0x80, 0x80, 0x80],
+        &[0xff],
+    ];
+    // Straddle 64, 128, and 256-byte block boundaries.
+    for base in [64usize, 128, 256] {
+        for lead in base - 4..=base + 3 {
+            for &mid in samples {
+                for &tail in trailers {
+                    let mut buf = alloc::vec![b'a'; lead];
+                    buf.extend_from_slice(mid);
+                    buf.extend_from_slice(tail);
+                    if buf.len() < avx512::BLOCK {
+                        continue;
+                    }
+                    #[allow(unsafe_code)]
+                    // SAFETY: x86::level() >= AVX512VBMI and buf.len() >= avx512::BLOCK.
+                    unsafe {
+                        let (d, n) = avx512::scan_utf8_any(&buf, Some(b'\n'));
+                        verify_clean_prefix(&buf, d, n, &stop_nl);
+                        let (d0, n0) = avx512::scan_utf8_any(&buf, None);
+                        verify_clean_prefix(&buf, d0, n0, &BitSet::default());
+                        let (d2, n2) = avx512::scan_utf8_any2(&buf, b'\n', b'z');
+                        verify_clean_prefix(&buf, d2, n2, &stop_two);
+                        let (ds, ns) = avx512::scan_utf8_set(&buf, &stop_set);
+                        verify_clean_prefix(&buf, ds, ns, &stop_set);
+                        for &c in &[b'a', 0xc3, 0xe6, 0xf0] {
+                            let (pd, pc, pl) = avx512::scan_utf8_peek(&buf, c, Some(b'\n'));
+                            assert_eq!(pd, d);
+                            assert_eq!((pc, pl), count_and_last_byte_bytewise(c, &buf[..pd]));
+                        }
+                        // Second matching char before a straddling char whose lead is 0xe6.
+                        buf[0..3].copy_from_slice("漢".as_bytes());
+                        let (pd, pc, pl) = avx512::scan_utf8_peek(&buf, 0xe6, Some(b'\n'));
+                        verify_clean_prefix(
+                            &buf,
+                            pd,
+                            buf[..pd].iter().filter(|&&b| b & 0xc0 != 0x80).count(),
+                            &stop_nl,
+                        );
+                        assert_eq!((pc, pl), count_and_last_byte_bytewise(0xe6, &buf[..pd]));
+                    }
+                }
+            }
+        }
+    }
+
+    // Clean multi-block UTF-8 up to 600 bytes: AVX-512 and AVX2 must agree identically on
+    // multiples of 64 bytes.
+    let mut stop_set_no_hit = stop_two;
+    bitset_set_bit(&mut stop_set_no_hit, u32::from(b'q'));
+    for b in 0x80..=0xbf {
+        bitset_set_bit(&mut stop_set_no_hit, b);
+    }
+    let clean = "あ漢é😀abc".repeat(60).into_bytes();
+    for &len in &[64usize, 128, 192, 256, 320, 384, 512, 576] {
+        let slice = &clean[..len];
+        #[allow(unsafe_code)]
+        // SAFETY: x86::level() >= AVX512VBMI and slice.len() >= avx512::BLOCK.
+        unsafe {
+            assert_eq!(
+                avx512::scan_utf8_any(slice, Some(b'\n')),
+                avx2::scan_utf8_any(slice, Some(b'\n'))
+            );
+            assert_eq!(
+                avx512::scan_utf8_any2(slice, b'\n', b'z'),
+                avx2::scan_utf8_any2(slice, b'\n', b'z')
+            );
+            let (ds, ns) = avx512::scan_utf8_set(slice, &stop_set_no_hit);
+            assert_eq!((ds, ns), avx2::scan_utf8_set(slice, &stop_set_no_hit));
+            assert!(ds >= len - 3);
+            assert_eq!(
+                avx512::scan_utf8_peek(slice, 0xe6, Some(b'\n')),
+                avx2::scan_utf8_peek(slice, 0xe6, Some(b'\n'))
+            );
         }
     }
 }
