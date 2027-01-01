@@ -14,9 +14,8 @@ mod optimize;
 mod passes;
 mod tune;
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ops::Deref;
+use core::ops::{Deref, DerefMut};
 
 use crate::enc::Encoding;
 use crate::error::{onig_error_code_to_str, OnigErrorInfo};
@@ -151,16 +150,39 @@ impl OnigError {
     }
 }
 
-/// The state of one compilation: what C keeps in `regex_t`, `ParseEnv` and the unset address
-/// list.
-pub(crate) struct Compiler<'a, 'p> {
+/// The parse and tune state before a [`Program`] is allocated: what C keeps in `regex_t`
+/// (parser fields) and `ParseEnv`.
+pub(crate) struct Tuner<'a, 'p> {
     pub(crate) reg: &'a mut ParseReg,
     pub(crate) env: &'a mut ParseEnv<'p>,
+}
+
+/// The state of one compilation after `parse_and_tune` has succeeded.
+pub(crate) struct Compiler<'a, 'p> {
+    pub(crate) tuner: Tuner<'a, 'p>,
     pub(crate) re: &'a mut Program,
     /// `UnsetAddrList`: the index of an `OP_CALL` and the group it calls.
     pub(crate) unset_addr_list: Vec<(usize, NodeId)>,
-    /// Those that are not in use, for the next that are needed.
-    spare_opt: Option<Box<optimize::Spare>>,
+    /// Inline + overflow pool of scratch `OptNode`s for `optimize_nodes`.
+    opt_pool: optimize::OptPool,
+    /// `fuse::HAS_*` bits recorded during codegen to skip unnecessary specialization passes.
+    pub(crate) codegen_flags: u8,
+}
+
+impl<'a, 'p> Deref for Compiler<'a, 'p> {
+    type Target = Tuner<'a, 'p>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Tuner<'a, 'p> {
+        &self.tuner
+    }
+}
+
+impl<'a, 'p> DerefMut for Compiler<'a, 'p> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Tuner<'a, 'p> {
+        &mut self.tuner
+    }
 }
 
 /// `onig_new`: compiles `pattern`. A `parse_depth_limit` of 0 is the default
@@ -185,7 +207,8 @@ pub fn onig_new(
     )
 }
 
-/// `onig_new`, for a caller that has it in something else.
+/// `onig_new`, for a caller that has it in something else. Passes the error parameter as a
+/// borrowed slice so callers that format it directly avoid allocating an intermediate `Vec`.
 #[inline(always)]
 pub(crate) fn onig_new_as<R, E>(
     pattern: &[u8],
@@ -225,45 +248,54 @@ fn onig_compile_as<R, E>(
     ok: impl FnOnce(Regex) -> R,
     err: impl FnOnce(i32, Encoding, &[u8]) -> E,
 ) -> Result<R, E> {
+    let mut env = ParseEnv::new(pattern, parse_depth_limit);
+    let root = match parse_and_tune_env(reg, &mut env) {
+        Ok(root) => root,
+        Err(code) => return Err(err(code, env.enc, env.error_par())),
+    };
     let mut re = Program::empty(reg);
-    if let Err((code, span)) = make_program(reg, pattern, parse_depth_limit, &mut re) {
-        let par = span
-            .and_then(|(s, e)| pattern.get(s..e))
-            .unwrap_or_default();
-        return Err(err(code, reg.enc, par));
+    if let Err(code) = compile_program(reg, &mut env, root, &mut re) {
+        // C does not fill in the error string for these.
+        return Err(err(code, reg.enc, &[]));
     }
     Regex::verified(re, ok, || err(ONIGERR_PARSER_BUG, reg.enc, &[]))
 }
 
-/// All of `onig_compile` but for `verify`; `re` is empty before.
 #[inline(never)]
-fn make_program(
-    reg: &mut ParseReg,
-    pattern: &[u8],
-    parse_depth_limit: u32,
-    re: &mut Program,
-) -> Result<(), (i32, Option<(usize, usize)>)> {
-    let mut env = ParseEnv::new(pattern, parse_depth_limit);
-    let mut c = Compiler {
-        reg: &mut *reg,
-        env: &mut env,
-        re: &mut *re,
-        unset_addr_list: Vec::new(),
-        spare_opt: None,
-    };
+fn parse_and_tune_env(reg: &mut ParseReg, env: &mut ParseEnv<'_>) -> Result<NodeId, i32> {
+    let mut t = Tuner { reg, env };
+    t.parse_and_tune()
+}
 
-    let root = match c.parse_and_tune() {
-        Ok(root) => root,
-        Err(code) => return Err((code, env.error)),
+/// Everything after `parse_and_tune`, once the pattern is known valid.
+#[inline(never)]
+fn compile_program(
+    reg: &mut ParseReg,
+    env: &mut ParseEnv<'_>,
+    root: NodeId,
+    re: &mut Program,
+) -> Result<(), i32> {
+    re.num_call = env.num_call;
+    let flags = {
+        let mut c = Compiler {
+            tuner: Tuner {
+                reg: &mut *reg,
+                env: &mut *env,
+            },
+            re: &mut *re,
+            unset_addr_list: Vec::new(),
+            opt_pool: optimize::OptPool::new(),
+            codegen_flags: 0,
+        };
+        c.compile(root)?;
+        c.codegen_flags
     };
-    // C does not fill in the error string for these.
-    c.compile(root).map_err(|code| (code, None))?;
 
     re.options = reg.options;
     re.case_fold_flag = reg.case_fold_flag;
     re.num_mem = reg.num_mem;
     re.extra = core::mem::take(&mut reg.extra);
-    re.specialize();
+    re.specialize(flags);
     re.literal = re.only_literal();
     Ok(())
 }
@@ -391,7 +423,7 @@ impl Program {
     }
 }
 
-impl Compiler<'_, '_> {
+impl Tuner<'_, '_> {
     /// `parse_and_tune`.
     fn parse_and_tune(&mut self) -> Result<NodeId, i32> {
         let mut root = onig_parse_tree(self.reg, self.env)?;
@@ -435,8 +467,6 @@ impl Compiler<'_, '_> {
             self.tune_called_state(root, 0);
         }
 
-        self.re.num_call = self.env.num_call;
-
         self.tune_tree(root, 0)?;
 
         if self.env.backref_num != 0 {
@@ -447,14 +477,16 @@ impl Compiler<'_, '_> {
 
         Ok(root)
     }
+}
 
+impl Compiler<'_, '_> {
     /// The rest of `onig_compile`.
     fn compile(&mut self, root: NodeId) -> Result<(), i32> {
-        self.re.capture_history = self.env.cap_history;
-        self.re.push_mem_start = self.env.backtrack_mem | self.env.cap_history;
+        self.re.capture_history = self.tuner.env.cap_history;
+        self.re.push_mem_start = self.tuner.env.backtrack_mem | self.tuner.env.cap_history;
 
-        let kept = self.env.backrefed_mem | self.env.cap_history;
-        self.re.push_mem_end = if !self.reg.extra.callouts.is_empty() {
+        let kept = self.tuner.env.backrefed_mem | self.tuner.env.cap_history;
+        self.re.push_mem_end = if !self.tuner.reg.extra.callouts.is_empty() {
             self.re.push_mem_start
         } else if self.re.push_mem_start & 1 != 0 {
             // MEM_STATUS_IS_ALL_ON
@@ -465,11 +497,11 @@ impl Compiler<'_, '_> {
 
         self.set_optimize_info_from_tree(root)?;
 
-        // The `Regex` keeps the room; 8 are enough for most short patterns.
-        let room = if self.env.pattern.len() > 8 { 16 } else { 8 };
+        // Pre-size from the tuned tree so most patterns emit bytecode without reallocating.
+        let room = self.tuner.env.tree.nodes.len() + self.tuner.env.num_mem.max(0) as usize + 4;
         self.re.ops = Vec::with_capacity(room);
         self.compile_tree(root)?;
-        if self.env.keep_num > 0 {
+        if self.tuner.env.keep_num > 0 {
             self.add_op(|| Op::UpdateVar {
                 kind: UPDATE_VAR_KEEP_FROM_STACK_LAST,
                 id: 0,
@@ -478,13 +510,13 @@ impl Compiler<'_, '_> {
         }
         self.add_op(|| Op::End);
 
-        if self.env.num_call > 0 {
+        if self.tuner.env.num_call > 0 {
             self.fix_unset_addr_list()?;
         }
 
         self.re.stack_pop_level = if self.re.push_mem_end != 0
-            || !self.reg.extra.callouts.is_empty()
-            || self.env.num_call > 0
+            || !self.tuner.reg.extra.callouts.is_empty()
+            || self.tuner.env.num_call > 0
         {
             StackPopLevel::All
         } else if self.re.push_mem_start != 0 {
@@ -498,6 +530,8 @@ impl Compiler<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::boxed::Box;
+
     use super::*;
 
     /// `verify` on `ops` followed by `End`, with two groups and one repeat.
@@ -806,18 +840,14 @@ mod tests {
     fn joins(pattern: &[u8], option: OnigOptionType, enc: Encoding) -> Option<(bool, bool)> {
         let mut reg = onig_reg_init(option, ONIGENC_CASE_FOLD_DEFAULT, enc, &ONIG_SYNTAX_PERL_NG)
             .expect("the options are valid");
-        let mut re = Program::empty(&reg);
         let mut env = ParseEnv::new(pattern, 0);
         let root = onig_parse_tree(&mut reg, &mut env).ok()?;
         let may_reduce = env.tree.may_reduce;
-        let mut c = Compiler {
+        let mut t = Tuner {
             reg: &mut reg,
             env: &mut env,
-            re: &mut re,
-            unset_addr_list: Vec::new(),
-            spare_opt: None,
         };
-        Some((may_reduce, c.is_reduced(root)))
+        Some((may_reduce, t.is_reduced(root)))
     }
 
     #[test]

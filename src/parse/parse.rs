@@ -249,7 +249,7 @@ impl Parser<'_, '_> {
             return;
         }
 
-        if !onig_is_code_in_cc(enc, from, cc) || cc.is_not() {
+        if cc.is_not() || !onig_is_code_in_cc(enc, from, cc) {
             return;
         }
         let tree = &mut self.env.tree;
@@ -305,10 +305,20 @@ impl Parser<'_, '_> {
             let flag = self.reg.case_fold_flag;
             let mut cc = core::mem::take(self.env.tree[np].cclass_mut());
             let mut alts = Vec::new();
-            let r = enc.apply_all_case_fold(flag, &mut |from, to| {
-                self.i_apply_case_fold(&mut cc, &mut alts, from, to);
-                0
-            });
+            let r = if enc == crate::enc::Encoding::Utf8 && cc.mbuf.is_none() {
+                // No multi-byte code points in `cc`: non-ASCII entries of FOLDS1/FOLDS2/FOLDS3
+                // cannot match `cc`, and the two non-ASCII unfolds of ASCII ('k'->U+212A,
+                // 's'->U+017F) do not appear in non-ASCII FOLDS1/FOLDS2/FOLDS3.
+                crate::enc::unicode::onigenc_unicode_apply_ascii_case_fold(flag, &mut |from, to| {
+                    self.i_apply_case_fold(&mut cc, &mut alts, from, to);
+                    0
+                })
+            } else {
+                enc.apply_all_case_fold(flag, |from, to| {
+                    self.i_apply_case_fold(&mut cc, &mut alts, from, to);
+                    0
+                })
+            };
             *self.env.tree[np].cclass_mut() = cc;
             if r != 0 {
                 return Err(r);
@@ -385,7 +395,10 @@ impl Parser<'_, '_> {
                 Some(r) => r?,
                 None => self.fetch_token(tok, src)?,
             };
-            return self.quantified(tok, src, np, r, group);
+            if matches!(r, TokenSyms::Repeat | TokenSyms::Interval) {
+                return self.quantified(tok, src, np, r, group);
+            }
+            return Ok((np, r));
         }
     }
 
@@ -641,15 +654,69 @@ impl Parser<'_, '_> {
         tok: &mut PToken,
         src: &mut usize,
     ) -> Result<(NodeId, TokenSyms), i32> {
-        let s = self.s.get(tok.backp..*src).unwrap_or_default();
-        let node = self.env.tree.node_new_str_with_options(s, self.env.options);
+        /// Bit 0: plain even under `ONIG_OPTION_EXTEND`.
+        /// Bit 1: plain when `ONIG_OPTION_EXTEND` is off (whitespace and `#`).
+        const PLAIN_BYTE: [u8; 128] = {
+            let mut t = [1u8; 128];
+            let special = b"\\.*+?{|()^$[";
+            let mut i = 0;
+            while i < special.len() {
+                t[special[i] as usize] = 0;
+                i += 1;
+            }
+            let extend_special = [b'#', b' ', b'\t', b'\n', b'\r', 0x0c];
+            let mut j = 0;
+            while j < extend_special.len() {
+                t[extend_special[j] as usize] = 2;
+                j += 1;
+            }
+            t
+        };
+
+        let syn = self.env.syntax;
+        let can_scan = !tok.code_point_continue
+            && syn.meta_char_table.esc == u32::from(b'\\')
+            && !syn.is_op(ONIG_SYN_OP_VARIABLE_META_CHARACTERS);
+        let mask: u8 = if self.env.options & ONIG_OPTION_EXTEND != 0 {
+            1
+        } else {
+            3
+        };
+        let scan_plain = |s: &[u8], mut p: usize| -> usize {
+            while p < s.len() {
+                let b = s[p];
+                if b >= 128 || PLAIN_BYTE[usize::from(b)] & mask == 0 {
+                    break;
+                }
+                p += 1;
+            }
+            p
+        };
+
+        let node = if can_scan && tok.backp <= *src && *src <= self.s.len() {
+            let p = scan_plain(self.s, *src);
+            let s = &self.s[tok.backp..p];
+            *src = p;
+            self.env.tree.node_new_str_with_options(s, self.env.options)
+        } else {
+            let s = self.s.get(tok.backp..*src).unwrap_or_default();
+            self.env.tree.node_new_str_with_options(s, self.env.options)
+        };
+
         loop {
             let r = self.fetch_token(tok, src)?;
             if r != TokenSyms::String {
                 return Ok((node, r));
             }
-            let s = self.s.get(tok.backp..*src).unwrap_or_default();
-            self.env.tree.onig_node_str_cat(node, s);
+            if can_scan && !tok.code_point_continue && tok.backp <= *src && *src <= self.s.len() {
+                let p = scan_plain(self.s, *src);
+                let s = &self.s[tok.backp..p];
+                *src = p;
+                self.env.tree.onig_node_str_cat(node, s);
+            } else {
+                let s = self.s.get(tok.backp..*src).unwrap_or_default();
+                self.env.tree.onig_node_str_cat(node, s);
+            }
         }
     }
 

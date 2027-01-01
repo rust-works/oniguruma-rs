@@ -49,9 +49,6 @@ pub struct OnigCaseFoldCodeItem {
 /// The array `get_case_fold_codes_by_str` fills.
 pub type CaseFoldCodeItems = [OnigCaseFoldCodeItem; ONIGENC_GET_CASE_FOLD_CODES_MAX_NUM];
 
-/// `OnigApplyAllCaseFoldFunc`: `(from, to)`; a non-zero return stops the walk and is returned.
-pub type ApplyAllCaseFoldFunc<'a> = dyn FnMut(OnigCodePoint, &[OnigCodePoint]) -> i32 + 'a;
-
 /// The byte at `p`, or zero past the end of `s`.
 #[inline]
 pub(crate) fn byte_at(s: &[u8], p: usize) -> u8 {
@@ -187,14 +184,13 @@ impl Encoding {
         }
     }
 
-    pub fn apply_all_case_fold(
-        self,
-        flag: OnigCaseFoldType,
-        f: &mut ApplyAllCaseFoldFunc<'_>,
-    ) -> i32 {
+    pub fn apply_all_case_fold<F>(self, flag: OnigCaseFoldType, mut f: F) -> i32
+    where
+        F: FnMut(OnigCodePoint, &[OnigCodePoint]) -> i32,
+    {
         match self {
-            Self::Ascii => ascii::onigenc_ascii_apply_all_case_fold(f),
-            Self::Utf8 => unicode::onigenc_unicode_apply_all_case_fold(flag, f),
+            Self::Ascii => ascii::onigenc_ascii_apply_all_case_fold(&mut f),
+            Self::Utf8 => unicode::onigenc_unicode_apply_all_case_fold(flag, &mut f),
         }
     }
 
@@ -336,14 +332,22 @@ pub fn onigenc_step_back(
     mut p: usize,
     mut n: i32,
 ) -> Option<usize> {
-    while n > 0 {
-        n -= 1;
-        if p <= start {
-            return None;
-        }
-        p = enc.left_adjust_char_head(s, start, p - 1);
+    if n <= 0 {
+        return Some(p);
     }
-    Some(p)
+    match enc {
+        Encoding::Ascii => p.checked_sub(n as usize).filter(|&q| q >= start),
+        Encoding::Utf8 => {
+            while n > 0 {
+                n -= 1;
+                if p <= start {
+                    return None;
+                }
+                p = utf8::left_adjust_char_head(s, start, p - 1);
+            }
+            Some(p)
+        }
+    }
 }
 
 /// `onigenc_step`: `n` characters on from `p`, `None` if that passes `end`.
@@ -354,21 +358,47 @@ pub fn onigenc_step(
     end: usize,
     mut n: i32,
 ) -> Option<usize> {
-    while n > 0 {
-        n -= 1;
-        p += enc.mbc_enc_len(s, p);
+    if n <= 0 {
+        return (p <= end).then_some(p);
     }
-    (p <= end).then_some(p)
+    match enc {
+        Encoding::Ascii => p.checked_add(n as usize).filter(|&q| q <= end),
+        Encoding::Utf8 => {
+            while n > 0 {
+                if p > end {
+                    return None;
+                }
+                n -= 1;
+                p += utf8::mbc_enc_len(byte_at(s, p));
+            }
+            (p <= end).then_some(p)
+        }
+    }
 }
 
 /// `onigenc_strlen`: the number of characters; a truncated last one counts.
 pub fn onigenc_strlen(enc: Encoding, s: &[u8], mut p: usize, end: usize) -> usize {
-    let mut n = 0;
-    while p < end {
-        p += enc.mbc_enc_len(s, p);
-        n += 1;
+    if p >= end {
+        return 0;
     }
-    n
+    match enc {
+        Encoding::Ascii => end - p,
+        Encoding::Utf8 => {
+            let mut n = 0;
+            if let Some(slice) = s.get(..end) {
+                while p < end {
+                    p += utf8::mbc_enc_len(slice[p]);
+                    n += 1;
+                }
+            } else {
+                while p < end {
+                    p += utf8::mbc_enc_len(byte_at(s, p));
+                    n += 1;
+                }
+            }
+            n
+        }
+    }
 }
 
 /// `onigenc_with_ascii_strncmp`: zero when the first `n` characters at `p` are those of `sascii`.

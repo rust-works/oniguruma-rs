@@ -4,11 +4,11 @@
 //! An `Err` of the tuning functions is C's non-zero `r`, which is not always negative: a
 //! look-behind whose items are all removed makes it 1.
 
-use alloc::vec::Vec;
-
 use super::passes::*;
-use super::Compiler;
-use crate::enc::{CaseFoldCodeItems, Encoding, OnigCaseFoldCodeItem};
+use super::Tuner;
+use crate::enc::{
+    CaseFoldCodeItems, Encoding, OnigCaseFoldCodeItem, ONIGENC_GET_CASE_FOLD_CODES_MAX_NUM,
+};
 use crate::parse::*;
 use crate::syntax::*;
 use crate::types::*;
@@ -125,7 +125,7 @@ pub(super) fn is_real_ignorecase(n: &Node) -> bool {
         && !matches!(&n.kind, NodeKind::String(s) if s.flag & ND_STRING_CRUDE != 0)
 }
 
-impl Compiler<'_, '_> {
+impl Tuner<'_, '_> {
     /// `node_char_len`.
     pub(super) fn node_char_len(
         &mut self,
@@ -965,16 +965,45 @@ impl Compiler<'_, '_> {
     }
 
     /// `unravel_cf_string_add`: appends to the last string made, or starts a new one.
-    fn unravel_string_add(&mut self, list: &mut Vec<NodeId>, sn: &mut Option<NodeId>, s: &[u8]) {
+    fn unravel_string_add(
+        &mut self,
+        first: &mut Option<NodeId>,
+        head: &mut Option<NodeId>,
+        tail: &mut Option<NodeId>,
+        sn: &mut Option<NodeId>,
+        s: &[u8],
+    ) {
         match *sn {
             Some(sn) if self.env.tree[sn].str_().flag == 0 => {
                 self.env.tree.onig_node_str_cat(sn, s);
             }
             _ => {
                 let n = self.env.tree.onig_node_new_str(s);
-                list.push(n);
+                self.unravel_list_push(first, head, tail, n);
                 *sn = Some(n);
             }
+        }
+    }
+
+    /// Appends `n` to the unraveled list without a temporary `Vec`.
+    fn unravel_list_push(
+        &mut self,
+        first: &mut Option<NodeId>,
+        head: &mut Option<NodeId>,
+        tail: &mut Option<NodeId>,
+        n: NodeId,
+    ) {
+        if let Some(t) = *tail {
+            let cell = self.env.tree.onig_node_new_list(n, None);
+            self.env.tree[t].cons_mut().cdr = Some(cell);
+            *tail = Some(cell);
+        } else if let Some(f) = *first {
+            let cell = self.env.tree.onig_node_new_list(n, None);
+            let h = self.env.tree.onig_node_new_list(f, Some(cell));
+            *head = Some(h);
+            *tail = Some(cell);
+        } else {
+            *first = Some(n);
         }
     }
 
@@ -986,14 +1015,19 @@ impl Compiler<'_, '_> {
     ) -> Result<NodeId, i32> {
         let enc = self.reg.enc;
         if items.iter().all(|item| item.code_len == 1) {
-            let mut codes = Vec::with_capacity(items.len() + 1);
-            codes.push(enc.mbc_to_code(s, 0, s.len()));
-            codes.extend(items.iter().map(|item| item.code[0]));
-            return self.new_cclass_with_codes(&codes);
+            let mut codes = [0 as OnigCodePoint; ONIGENC_GET_CASE_FOLD_CODES_MAX_NUM + 1];
+            codes[0] = enc.mbc_to_code(s, 0, s.len());
+            let mut n = 1;
+            for item in items {
+                codes[n] = item.code[0];
+                n += 1;
+            }
+            return self.new_cclass_with_codes(&codes[..n]);
         }
 
-        let mut alts = Vec::with_capacity(items.len() + 1);
-        alts.push(self.env.tree.onig_node_new_str(s));
+        let mut alts = [None; ONIGENC_GET_CASE_FOLD_CODES_MAX_NUM + 1];
+        alts[0] = Some(self.env.tree.onig_node_new_str(s));
+        let mut count = 1;
         for item in items {
             // make_code_list_to_string
             let snode = self.env.tree.onig_node_new_str(&[]);
@@ -1005,11 +1039,12 @@ impl Compiler<'_, '_> {
                 }
                 self.env.tree.onig_node_str_cat(snode, &buf[..len as usize]);
             }
-            alts.push(snode);
+            alts[count] = Some(snode);
+            count += 1;
         }
         let mut alt = None;
-        for &n in alts.iter().rev() {
-            alt = Some(self.env.tree.onig_node_new_alt(n, alt));
+        for n in alts[..count].iter().rev().flatten() {
+            alt = Some(self.env.tree.onig_node_new_alt(*n, alt));
         }
         alt.ok_or(ONIGERR_PARSER_BUG)
     }
@@ -1017,21 +1052,29 @@ impl Compiler<'_, '_> {
     /// `unravel_cf_look_behind_add`: only the spellings as long as the original one.
     fn unravel_look_behind_add(
         &mut self,
-        list: &mut Vec<NodeId>,
+        first: &mut Option<NodeId>,
+        head: &mut Option<NodeId>,
+        tail: &mut Option<NodeId>,
         sn: &mut Option<NodeId>,
         items: &[OnigCaseFoldCodeItem],
         s: &[u8],
     ) -> Result<(), i32> {
         let enc = self.reg.enc;
-        let same = |item: &&OnigCaseFoldCodeItem| item.byte_len == s.len() && item.code_len == 1;
-        if !items.iter().any(|item| same(&item)) {
-            self.unravel_string_add(list, sn, s);
+        let same = |item: &OnigCaseFoldCodeItem| item.byte_len == s.len() && item.code_len == 1;
+        if !items.iter().any(same) {
+            self.unravel_string_add(first, head, tail, sn, s);
         } else {
-            let mut codes = Vec::with_capacity(items.len() + 1);
-            codes.push(enc.mbc_to_code(s, 0, s.len()));
-            codes.extend(items.iter().filter(same).map(|item| item.code[0]));
-            let node = self.new_cclass_with_codes(&codes)?;
-            list.push(node);
+            let mut codes = [0 as OnigCodePoint; ONIGENC_GET_CASE_FOLD_CODES_MAX_NUM + 1];
+            codes[0] = enc.mbc_to_code(s, 0, s.len());
+            let mut n = 1;
+            for item in items {
+                if same(item) {
+                    codes[n] = item.code[0];
+                    n += 1;
+                }
+            }
+            let node = self.new_cclass_with_codes(&codes[..n])?;
+            self.unravel_list_push(first, head, tail, node);
             *sn = None;
         }
         Ok(())
@@ -1056,7 +1099,9 @@ impl Compiler<'_, '_> {
         let end = s.len();
 
         let mut items: CaseFoldCodeItems = Default::default();
-        let mut list = Vec::new();
+        let mut first = None;
+        let mut head = None;
+        let mut tail = None;
         let mut sn = None;
         let mut p = 0;
         while p < end {
@@ -1065,13 +1110,20 @@ impl Compiler<'_, '_> {
             let q;
             if n == 0 {
                 q = (p + one_len).min(end);
-                self.unravel_string_add(&mut list, &mut sn, &s[p..q]);
+                self.unravel_string_add(&mut first, &mut head, &mut tail, &mut sn, &s[p..q]);
             } else if in_look_behind {
                 q = (p + one_len).min(end);
                 if items[0].byte_len != one_len {
                     n = enc.get_case_fold_codes_by_str(flag, &s, p, q, &mut items);
                 }
-                self.unravel_look_behind_add(&mut list, &mut sn, &items[..n], &s[p..q])?;
+                self.unravel_look_behind_add(
+                    &mut first,
+                    &mut head,
+                    &mut tail,
+                    &mut sn,
+                    &items[..n],
+                    &s[p..q],
+                )?;
             } else {
                 let min_len = items[..n].iter().map(|i| i.byte_len).min();
                 let max_len = items[..n].iter().map(|i| i.byte_len).max();
@@ -1083,24 +1135,16 @@ impl Compiler<'_, '_> {
                 }
                 q = p + max_len;
                 let added = self.unravel_alt_or_cc(&items[..n], &s[p..q])?;
-                list.push(added);
+                self.unravel_list_push(&mut first, &mut head, &mut tail, added);
                 sn = None;
             }
             p = q;
         }
 
-        match list.as_slice() {
-            [] => {}
-            &[one] => self.env.tree.swap(node, one),
-            many => {
-                let mut l = None;
-                for &n in many.iter().rev() {
-                    l = Some(self.env.tree.onig_node_new_list(n, l));
-                }
-                if let Some(l) = l {
-                    self.env.tree.swap(node, l);
-                }
-            }
+        if let Some(h) = head {
+            self.env.tree.swap(node, h);
+        } else if let Some(one) = first {
+            self.env.tree.swap(node, one);
         }
         Ok(())
     }
@@ -1287,7 +1331,16 @@ impl Compiler<'_, '_> {
                 self.tune_tree(car, state)?;
             }
             if let Some(prev) = prev {
-                self.tune_next(prev, car)?;
+                if matches!(
+                    self.env.tree[prev].kind,
+                    NodeKind::Quant(_)
+                        | NodeKind::Bag(BagNode {
+                            bag: BagType::Memory { .. },
+                            ..
+                        })
+                ) {
+                    self.tune_next(prev, car)?;
+                }
             }
             prev = Some(car);
             next = self.env.tree[n].cons().cdr;

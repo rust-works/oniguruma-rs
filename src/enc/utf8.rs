@@ -33,20 +33,50 @@ pub(crate) fn mbc_enc_len(c: u8) -> usize {
 }
 
 pub(super) fn is_valid_mbc_string(s: &[u8], mut p: usize, end: usize) -> bool {
-    if s.get(p..end).is_some_and(<[u8]>::is_ascii) {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    if p >= end {
         return true;
     }
-    while p < end {
-        let c = byte_at(s, p);
-        if !is_lead(c) {
-            return false;
-        }
-        p += 1;
-        for _ in 1..mbc_enc_len(c) {
-            if p == end || is_lead(byte_at(s, p)) {
+    let Some(mut bytes) = s.get(p..end) else {
+        while p < end {
+            let c = byte_at(s, p);
+            if !is_lead(c) {
                 return false;
             }
             p += 1;
+            for _ in 1..mbc_enc_len(c) {
+                if p == end || is_lead(byte_at(s, p)) {
+                    return false;
+                }
+                p += 1;
+            }
+        }
+        return true;
+    };
+    while !bytes.is_empty() {
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            if u64::from_ne_bytes(*chunk) & HIGH_BITS != 0 {
+                break;
+            }
+            bytes = rest;
+        }
+        while let Some((&c, rest)) = bytes.split_first() {
+            if c < 0x80 {
+                bytes = rest;
+            } else {
+                if !is_lead(c) {
+                    return false;
+                }
+                let len = mbc_enc_len(c);
+                if len > bytes.len() {
+                    return false;
+                }
+                if bytes[1..len].iter().any(|&b| is_lead(b)) {
+                    return false;
+                }
+                bytes = &bytes[len..];
+                break;
+            }
         }
     }
     true
@@ -136,12 +166,14 @@ pub(super) fn mbc_case_fold(
     }
 }
 
-pub(super) fn left_adjust_char_head(s: &[u8], start: usize, p: usize) -> usize {
+pub(super) fn left_adjust_char_head(s: &[u8], start: usize, mut p: usize) -> usize {
     if p <= start {
         return p;
     }
-    let mut p = p;
-    while !is_lead(byte_at(s, p)) && p > start {
+    let Some(slice) = s.get(..=p) else {
+        return p;
+    };
+    while !is_lead(slice[p]) && p > start {
         p -= 1;
     }
     p

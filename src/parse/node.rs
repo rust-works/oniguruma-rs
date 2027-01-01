@@ -6,7 +6,7 @@
 //! unlinked node stays in the arena until the tree is dropped.
 
 use alloc::vec::Vec;
-use core::ops::{Index, IndexMut};
+use core::ops::{Deref, Index, IndexMut};
 
 use core::num::NonZeroU32;
 
@@ -78,12 +78,60 @@ pub struct StrNode {
     pub flag: u32,
 }
 
+/// `BBuf` of code ranges: `[n, from1, to1, .., from_n, to_n]`.
+/// Holds a `&'static` table when populated directly from a Unicode property or ctype,
+/// copying into an owned `Vec` only if mutated.
+#[derive(Debug, Clone)]
+pub enum CodeRangeBuf {
+    Static(&'static [OnigCodePoint]),
+    Owned(Vec<OnigCodePoint>),
+}
+
+impl CodeRangeBuf {
+    pub(crate) fn make_mut_vec(&mut self) -> &mut Vec<OnigCodePoint> {
+        if let Self::Static(s) = *self {
+            *self = Self::Owned(s.to_vec());
+        }
+        match self {
+            Self::Owned(v) => v,
+            Self::Static(_) => unreachable!(),
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<OnigCodePoint> {
+        match self {
+            Self::Static(s) => s.to_vec(),
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+impl Deref for CodeRangeBuf {
+    type Target = [OnigCodePoint];
+
+    #[inline]
+    fn deref(&self) -> &[OnigCodePoint] {
+        match self {
+            Self::Static(s) => s,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+impl PartialEq for CodeRangeBuf {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for CodeRangeBuf {}
+
 /// `CClassNode`. `mbuf` is the `BBuf` as code points: `[n, from1, to1, .., from_n, to_n]`.
 #[derive(Debug, Clone, Default)]
 pub struct CClassNode {
     pub flags: u32,
     pub bs: BitSet,
-    pub mbuf: Option<Vec<OnigCodePoint>>,
+    pub mbuf: Option<CodeRangeBuf>,
 }
 
 impl CClassNode {
@@ -388,11 +436,22 @@ impl IndexMut<NodeId> for Tree {
 }
 
 impl Tree {
+    /// Reserves room for a small pattern on first node addition, so early parse errors allocate
+    /// nothing and small valid patterns avoid reallocating.
+    #[cold]
+    #[inline(never)]
+    fn grow_initial(&mut self) {
+        self.nodes.reserve(14);
+    }
+
     /// `node_new`, with the type already set.
     ///
     /// `kind` makes it where it stays: copied from somewhere else, it would still be being written.
     #[inline(always)]
     pub fn add(&mut self, kind: impl FnOnce() -> NodeKind) -> NodeId {
+        if self.nodes.is_empty() {
+            self.grow_initial();
+        }
         let id = NodeId::new(self.nodes.len());
         self.nodes.extend(core::iter::once_with(|| Node {
             status: 0,

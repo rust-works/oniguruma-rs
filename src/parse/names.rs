@@ -71,13 +71,37 @@ pub struct NameEntry {
     next: u32,
 }
 
+#[derive(Debug, Clone)]
+enum Bins {
+    Inline([u32; INIT_NUM_BINS]),
+    Heap(Vec<u32>),
+}
+
+impl Bins {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline(b) => b,
+            Self::Heap(v) => v,
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u32] {
+        match self {
+            Self::Inline(b) => b,
+            Self::Heap(v) => v,
+        }
+    }
+}
+
 /// `NameTable`.
 #[derive(Debug, Clone)]
 pub struct NameTable {
     /// In insertion order.
     entries: Vec<NameEntry>,
-    /// The first entry of each chain, or `NONE`. Empty until the first name.
-    bins: Vec<u32>,
+    /// The first entry of each chain, or `NONE`. Inline for the initial 11 bins (up to 55 names).
+    bins: Bins,
 }
 
 const NONE: u32 = u32::MAX;
@@ -86,16 +110,17 @@ impl NameTable {
     pub(super) const fn new() -> Self {
         Self {
             entries: Vec::new(),
-            bins: Vec::new(),
+            bins: Bins::Inline([NONE; INIT_NUM_BINS]),
         }
     }
 
     fn lookup(&self, name: &[u8]) -> Option<usize> {
-        if self.bins.is_empty() {
+        if self.entries.is_empty() {
             return None;
         }
-        let bin = str_end_hash(name) as usize % self.bins.len();
-        self.chain(self.bins[bin])
+        let bins = self.bins.as_slice();
+        let bin = str_end_hash(name) as usize % bins.len();
+        self.chain(bins[bin])
             .find(|&i| self.entries[i].name[..] == *name)
     }
 
@@ -107,8 +132,9 @@ impl NameTable {
 
     /// Puts entry `i` at the head of its chain.
     fn link(&mut self, i: usize) {
-        let bin = str_end_hash(&self.entries[i].name) as usize % self.bins.len();
-        self.entries[i].next = core::mem::replace(&mut self.bins[bin], i as u32);
+        let bins = self.bins.as_mut_slice();
+        let bin = str_end_hash(&self.entries[i].name) as usize % bins.len();
+        self.entries[i].next = core::mem::replace(&mut bins[bin], i as u32);
     }
 
     /// `name_find`.
@@ -117,12 +143,16 @@ impl NameTable {
     }
 
     fn rehash(&mut self) {
-        let Some(n) = new_size(self.bins.len() + 1) else {
+        let Some(n) = new_size(self.bins.as_slice().len() + 1) else {
             return;
         };
-        let order: Vec<usize> = self.bins.iter().flat_map(|&b| self.chain(b)).collect();
-        self.bins.clear();
-        self.bins.resize(n, NONE);
+        let order: Vec<usize> = self
+            .bins
+            .as_slice()
+            .iter()
+            .flat_map(|&b| self.chain(b))
+            .collect();
+        self.bins = Bins::Heap(alloc::vec![NONE; n]);
         for i in order {
             self.link(i);
         }
@@ -133,10 +163,7 @@ impl NameTable {
         let i = match self.lookup(name) {
             Some(i) => i,
             None => {
-                if self.bins.is_empty() {
-                    self.bins.resize(INIT_NUM_BINS, NONE);
-                }
-                if self.entries.len() / self.bins.len() > ST_DEFAULT_MAX_DENSITY {
+                if self.entries.len() / self.bins.as_slice().len() > ST_DEFAULT_MAX_DENSITY {
                     self.rehash();
                 }
                 let i = self.entries.len();
@@ -156,8 +183,12 @@ impl NameTable {
 
     /// The names in `onig_foreach_name`'s order.
     pub fn iter(&self) -> impl Iterator<Item = &NameEntry> {
-        self.bins
-            .iter()
+        let bins = if self.entries.is_empty() {
+            &[]
+        } else {
+            self.bins.as_slice()
+        };
+        bins.iter()
             .flat_map(|&b| self.chain(b))
             .map(|i| &self.entries[i])
     }

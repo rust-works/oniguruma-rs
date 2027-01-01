@@ -155,12 +155,23 @@ impl Parser<'_, '_> {
     /// `PINC`.
     #[inline]
     pub(super) fn inc(&self, p: &mut usize) {
-        *p += self.env.enc.mbc_enc_len(self.s, *p);
+        if self.s.get(*p).is_some_and(|&b| b < 0xc0) {
+            *p += 1;
+        } else {
+            *p += self.env.enc.mbc_enc_len(self.s, *p);
+        }
     }
 
-    /// `PFETCH_S`.
+    /// `PFETCH_S`. Bytes `< 0xc0` are always single-byte and decode to themselves in both UTF-8
+    /// and ASCII; bytes `>= 0xc0` go through the encoding so overlong UTF-8 is preserved.
     #[inline]
     pub(super) fn fetch(&self, p: &mut usize) -> OnigCodePoint {
+        if let Some(&b) = self.s.get(*p) {
+            if b < 0xc0 {
+                *p += 1;
+                return OnigCodePoint::from(b);
+            }
+        }
         let c = self.env.enc.mbc_to_code(self.s, *p, self.s.len());
         self.inc(p);
         c
@@ -169,7 +180,10 @@ impl Parser<'_, '_> {
     /// `PPEEK`.
     #[inline]
     pub(super) fn peek(&self, p: usize) -> OnigCodePoint {
-        if p < self.s.len() {
+        if let Some(&b) = self.s.get(p) {
+            if b < 0xc0 {
+                return OnigCodePoint::from(b);
+            }
             self.env.enc.mbc_to_code(self.s, p, self.s.len())
         } else {
             0
@@ -178,7 +192,11 @@ impl Parser<'_, '_> {
 
     #[inline]
     pub(super) fn peek_is(&self, p: usize, c: u8) -> bool {
-        self.peek(p) == u(c)
+        match self.s.get(p) {
+            Some(&b) if b < 0xc0 => b == c,
+            Some(_) => self.env.enc.mbc_to_code(self.s, p, self.s.len()) == u(c),
+            None => c == 0,
+        }
     }
 
     fn is_code_digit(&self, c: OnigCodePoint) -> bool {

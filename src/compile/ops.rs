@@ -480,3 +480,6 @@ pub enum Op {
         id: i32,
     },
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Op>() == 64);
