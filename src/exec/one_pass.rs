@@ -899,20 +899,36 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     }};
                 }
                 loop {
+                    let Some(op) = ops.get(i) else {
+                        return LEFT;
+                    };
                     if MODE == Mode::KNOWN && i >= known.from {
-                        let is_back = i < before;
+                        // Memoize backward jumps, post-backtrack targets, and forward choice
+                        // points so forward DAGs (such as `a?` repeated hundreds of times)
+                        // remain strictly O(|ops| * |str|). `PushLazy` self-loops (`i == before`)
+                        // stay throttled by `LAZY_MARKS`.
+                        let should_memo = i < before
+                            || matches!(
+                                op,
+                                Op::Push { .. }
+                                    | Op::PushStr1 { .. }
+                                    | Op::PushSet { .. }
+                                    | Op::PushMem { .. }
+                                    | Op::PushTable { .. }
+                                    | Op::PushOrJumpExact1 { .. }
+                                    | Op::PushOrJumpMem { .. }
+                                    | Op::PushIfPeekNext { .. }
+                                    | Op::RepeatOne { .. }
+                            )
+                            || (i != before && matches!(op, Op::PushLazy { .. }));
                         before = i;
-                        if is_back {
-                            // Round a loop, or after a failure: exact failed-state lookup.
+                        if should_memo {
                             if known.is_failed(i, s) {
                                 break 'fail;
                             }
                             back!(FAILED, i, s, 0, 0);
                         }
                     }
-                    let Some(op) = ops.get(i) else {
-                        return LEFT;
-                    };
                     match op {
                         Op::End => {
                             // a look behind can end before it, in text that is not well-formed
@@ -1507,10 +1523,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             addr, lower, upper, ..
                         } => {
                             let exit = i.wrapping_add_signed(*addr as isize);
-                            if MODE == Mode::KNOWN
-                                && i >= known.from
-                                && *upper == INFINITE_REPEAT as u32
-                            {
+                            if MODE == Mode::KNOWN && i >= known.from && *upper == i32::MAX as u32 {
                                 let (lo, n) = up_to(ops.get(i + 1), *lower as usize, enc, str, s);
                                 if n < *lower as usize {
                                     break 'fail;
@@ -1518,12 +1531,14 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 s = lo;
                                 let mut hit = false;
                                 if let Some(body) = ops.get(i + 1) {
+                                    // Use slot `i + 1` (the fused body op, never jumped to directly)
+                                    // so the post-`lower` continuation does not alias entry `(i, s)`.
                                     while let Some(next) = step_one(body, enc, str, s) {
-                                        if known.is_failed(i, s) {
+                                        if known.is_failed(i + 1, s) {
                                             hit = true;
                                             break;
                                         }
-                                        back!(FAILED, i, s, 0, 0);
+                                        back!(FAILED, i + 1, s, 0, 0);
                                         back!(ALT, exit, s, 0, 1);
                                         s = next;
                                     }

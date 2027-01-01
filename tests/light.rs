@@ -2152,3 +2152,115 @@ fn nested_many_groups_match_mismatch_and_boundaries() {
         }
     }
 }
+
+/// Regression for forward-only choice DAGs in `Mode::KNOWN` (`a?^n .*[bc]c` from `stack_diff.py`):
+/// without memoizing forward choice points (`PushStr1`, `Push`, `PushSet`, etc.), `a?^639 .*[bc]c`
+/// re-walks the unmemoized forward chain O(n) times per `(i, s)` state (O(n^3) per search).
+#[test]
+fn known_mode_memoizes_forward_choice_dags() {
+    for (groups, n) in [(0, 155), (0, 315), (25, 315), (0, 639)] {
+        let pat = format!("{}{}.*[bc]c", "()".repeat(groups), "a?".repeat(n));
+        let re = compile(&pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let miss = format!("{}c", "a".repeat(n));
+        let hit = format!("{}bc", "a".repeat(n));
+
+        let mut light = Scratch::new();
+        light.set_retry_limit_in_match(100_000);
+        // Repeat so the regex is warm and runs `Mode::ALL` -> `OFTEN` -> `Mode::KNOWN`.
+        for _ in 0..3 {
+            assert_eq!(
+                search(&re, &mut light, miss.as_bytes(), 0),
+                Ok(None),
+                "groups={groups} n={n} miss"
+            );
+            let got = search(&re, &mut light, hit.as_bytes(), 0);
+            assert_eq!(
+                got.as_ref()
+                    .ok()
+                    .and_then(|o| o.as_ref())
+                    .and_then(|v| v[0]),
+                Some((0, n + 2)),
+                "groups={groups} n={n} hit"
+            );
+        }
+    }
+
+    // Small forward DAGs with `Push`, `PushSet`, `PushLazy`, `PushTable`, `RepeatOne` (finite):
+    // check exact agreement with the full matcher across warm `Mode::KNOWN` searches.
+    let small_cases = [
+        (
+            format!("{}.*[bc]c", "a?".repeat(18)),
+            format!("{}c", "a".repeat(18)),
+        ),
+        (
+            format!("{}.*[bc]c", "a?".repeat(18)),
+            format!("{}bc", "a".repeat(18)),
+        ),
+        (
+            format!("{}.*?z", "(?:a|aa)".repeat(16)),
+            format!("{}x", "a".repeat(20)),
+        ),
+        (
+            format!("{}z", "[ab]{0,3}".repeat(14)),
+            format!("{}x", "a".repeat(20)),
+        ),
+    ];
+    for (pat, sub) in &small_cases {
+        let re = compile(pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let mut light = Scratch::new();
+        light.set_retry_limit_in_match(100_000);
+        let mut full = Scratch::new();
+        full.force_full();
+        full.set_retry_limit_in_match(u64::MAX);
+        for _ in 0..3 {
+            assert_eq!(
+                search(&re, &mut light, sub.as_bytes(), 0),
+                search(&re, &mut full, sub.as_bytes(), 0),
+                "{pat}"
+            );
+        }
+    }
+}
+
+/// Regression for unbounded `Op::RepeatOne` (`upper == i32::MAX`) in `Mode::KNOWN`:
+/// 1. Matches `i32::MAX` (as stored by `codegen`), keeping nested `(?:[ae]{2,})+z` linear.
+/// 2. Uses slot `i + 1` for the post-`lower` continuation so failing entry `(i, s)` due to
+///    `n < lower` cannot poison a later match that reaches `s` after consuming `lower` chars.
+#[test]
+fn known_mode_repeat_one_unbounded_no_aliasing() {
+    // Nested unbounded `RepeatOne` must finish in linear time without hitting retry limit.
+    let nested = compile("(?:[ae]{2,})+z", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let long_miss = format!("{}x", "a".repeat(300));
+    let mut light = Scratch::new();
+    light.set_retry_limit_in_match(10_000);
+    for _ in 0..3 {
+        assert_eq!(
+            search(&nested, &mut light, long_miss.as_bytes(), 0),
+            Ok(None)
+        );
+    }
+
+    // Entry at `s = 25` has only 2 `'a'`s (`< 5`), failing `RepeatOne` at `(i, 25)`.
+    // Backtracking to the empty branch consumes 5 `'a'`s from `s = 20` to `s = 25` and must then
+    // match the remaining 2 `'a'`s + `'b'` via slot `(i + 1, 25)`.
+    let alias_pat = "(?:c+)+z|c+(?:aaaaa(?:x|)|)[ae]{5,}b";
+    let re = compile(alias_pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let subject = format!("{}aaaaaaab{}", "c".repeat(20), "d".repeat(260));
+    let mut light = Scratch::new();
+    light.set_retry_limit_in_match(100_000);
+    let mut full = Scratch::new();
+    full.force_full();
+    full.set_retry_limit_in_match(u64::MAX);
+    for _ in 0..3 {
+        let got = search(&re, &mut light, subject.as_bytes(), 0);
+        let want = search(&re, &mut full, subject.as_bytes(), 0);
+        assert_eq!(
+            got.as_ref()
+                .ok()
+                .and_then(|o| o.as_ref())
+                .and_then(|v| v[0]),
+            Some((0, 28))
+        );
+        assert_eq!(got, want);
+    }
+}
