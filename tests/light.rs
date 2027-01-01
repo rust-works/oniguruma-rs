@@ -1435,3 +1435,216 @@ fn kept_small_stack_never_fails_where_fresh_c_succeeds() {
         assert_eq!(found.unwrap()[0], Some((54, 442)));
     }
 }
+
+/// Regression for resetting `before = usize::MAX` on every `Mode::KNOWN` backtrack so forward
+/// backtrack targets `to.0 >= known.from` are checked in `known` and push `FAILED`.
+#[test]
+fn known_mode_memoizes_forward_backtrack_targets() {
+    let pat = "a[aあ-ん]{1,3}{2,}?+\\z";
+    let re = compile(pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+
+    for n in [35usize, 200] {
+        let mut subject = "a".repeat(n);
+        subject.push('\r');
+        let mut scratch = Scratch::new();
+        scratch.set_retry_limit_in_match(5000);
+        for _ in 0..3 {
+            assert_eq!(
+                search(&re, &mut scratch, subject.as_bytes(), 0),
+                Ok(None),
+                "n={n}"
+            );
+        }
+    }
+
+    // Agree with unlimited `force_full()` on inputs where full finishes cleanly (both miss and match).
+    for subject in [
+        format!("{}\r", "a".repeat(12)),
+        format!("{}\r", "a".repeat(15)),
+        "a".repeat(12),
+        "a".repeat(35),
+    ] {
+        let mut light = Scratch::new();
+        light.set_retry_limit_in_match(5000);
+        let mut full = Scratch::new();
+        full.force_full();
+        full.set_retry_limit_in_match(u64::MAX);
+        assert_eq!(
+            search(&re, &mut light, subject.as_bytes(), 0),
+            search(&re, &mut full, subject.as_bytes(), 0),
+            "mismatch on len={}",
+            subject.len()
+        );
+    }
+}
+
+/// Regression for `Op::PushSet | Op::PushMem` fused `Op::Str2` self-loop (`before = i + 1`)
+/// in `Mode::KNOWN`.
+#[test]
+fn known_mode_memoizes_fused_push_set_str2_loop() {
+    let re = compile("(?:(?:ab)+)+c", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    for n in [35usize, 200] {
+        let miss = format!("{}d", "ab".repeat(n));
+        let mut scratch = Scratch::new();
+        scratch.set_retry_limit_in_match(5000);
+        for _ in 0..3 {
+            assert_eq!(search(&re, &mut scratch, miss.as_bytes(), 0), Ok(None));
+        }
+        let hit = format!("{}c", "ab".repeat(n));
+        assert_eq!(
+            search(&re, &mut scratch, hit.as_bytes(), 0),
+            Ok(Some(vec![Some((0, hit.len()))]))
+        );
+    }
+    agree(&re, "(?:(?:ab)+)+c", b"ababababababababd", 10_000, 0);
+    agree(&re, "(?:(?:ab)+)+c", b"ababababababababc", 10_000, 0);
+}
+
+/// Regression for `Op::AnyCharStarPeekNext | Op::AnyCharMlStarPeekNext` single-step memoization
+/// in `Mode::KNOWN`.
+#[test]
+fn known_mode_memoizes_anychar_star_peek_next() {
+    for (pat, opts) in [
+        ("(?:.*a)+b", ONIG_OPTION_CAPTURE_GROUP),
+        (
+            "(?:.*a)+b",
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_MULTILINE,
+        ),
+    ] {
+        let re = compile(pat, opts).unwrap();
+        let miss = format!("{}c", "a".repeat(2000));
+        let mut scratch = Scratch::new();
+        scratch.set_retry_limit_in_match(5000);
+        for _ in 0..3 {
+            assert_eq!(search(&re, &mut scratch, miss.as_bytes(), 0), Ok(None));
+        }
+        let hit = format!("{}b", "a".repeat(2000));
+        assert_eq!(
+            search(&re, &mut scratch, hit.as_bytes(), 0),
+            Ok(Some(vec![Some((0, hit.len()))]))
+        );
+    }
+
+    // Newline and truncated UTF-8 edge cases under `Mode::KNOWN` must match `force_full()`.
+    let edge_patterns: &[(&str, u32)] = &[
+        ("(?:.*a)+b", ONIG_OPTION_CAPTURE_GROUP),
+        (
+            "(?:.*a)+b",
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_MULTILINE,
+        ),
+        ("(?:.*\\n)+b", ONIG_OPTION_CAPTURE_GROUP),
+        ("(?:.*漢字)+b", ONIG_OPTION_CAPTURE_GROUP),
+        (
+            "(?:.*漢字)+b",
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_MULTILINE,
+        ),
+    ];
+    let edge_subjects: Vec<Vec<u8>> = vec![
+        format!("{}\n{}c", "a".repeat(12), "a".repeat(12)).into_bytes(),
+        format!("{}\n{}b", "a".repeat(12), "a".repeat(12)).into_bytes(),
+        [&b"a".repeat(12)[..], b"\xe6"].concat(),
+        [&b"a".repeat(12)[..], "漢字b".as_bytes()].concat(),
+        [&b"\n".repeat(12)[..], b"c"].concat(),
+        [&b"\n".repeat(12)[..], b"b"].concat(),
+        ["漢字".repeat(8).as_bytes(), b"\xe6"].concat(),
+        ["漢字".repeat(8).as_bytes(), b"b"].concat(),
+    ];
+    for &(pat, opts) in edge_patterns {
+        let re = compile(pat, opts).unwrap();
+        for subject in &edge_subjects {
+            let mut light = Scratch::new();
+            light.set_retry_limit_in_match(5000);
+            let mut full = Scratch::new();
+            full.force_full();
+            full.set_retry_limit_in_match(u64::MAX);
+            assert_eq!(
+                search(&re, &mut light, subject, 0),
+                search(&re, &mut full, subject, 0),
+                "{pat} (opts={opts}) on {:?}",
+                subject.escape_ascii().to_string()
+            );
+        }
+    }
+}
+
+/// Regression for accumulating `prefix_returns` into `light.search_retries` when `Mode::KNOWN`
+/// exits an attempt, so `retry_limit_in_search` still triggers `-18` across attempts.
+#[test]
+fn known_mode_accounts_prefix_returns_in_search_retry_limit() {
+    // `(?:a|aa){2,4}` uses `Repeat`/`RepeatInc`, forcing `known.from > 0`, while `(?:b+)+c` is
+    // memoized and triggers `OFTEN` -> `Mode::KNOWN` on the first block.
+    let re = compile("(?:a|aa){2,4}(?:b+)+c", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let block = format!("aaaa{}x", "b".repeat(30));
+    let subject = block.repeat(30);
+
+    let mut light = Scratch::new();
+    light.set_retry_limit_in_match(10_000);
+    light.set_retry_limit_in_search(50);
+
+    let mut full = Scratch::new();
+    full.force_full();
+    full.set_retry_limit_in_match(10_000);
+    full.set_retry_limit_in_search(50);
+
+    assert_eq!(
+        search(&re, &mut light, subject.as_bytes(), 0),
+        Err(ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER)
+    );
+    assert_eq!(
+        search(&re, &mut full, subject.as_bytes(), 0),
+        Err(ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER)
+    );
+}
+
+/// Regression for `Known::max_s`: truncated UTF-8 advancing `s > str.len()` (`[^a]` / `\W`)
+/// inside `Mode::KNOWN` must not read stale failed bits left by a longer prior search on the
+/// same `Scratch`.
+#[test]
+fn known_mode_truncated_utf8_ignores_stale_bits_from_longer_search() {
+    let primer = compile("(?:b+)+c", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let long_miss = format!("{}d", "b".repeat(250));
+
+    let cases: &[(&str, u8)] = &[
+        ("(?:b+)+c|(?:b+)+(?:[^a])+", 0xf0),
+        (r"(?:b+)+c|(?:b+)+(?:\W)+", 0xd7),
+    ];
+    for &(pat, trail) in cases {
+        let re = compile(pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for n in 10..=15 {
+            let mut short_subject = vec![b'b'; n];
+            short_subject.push(trail);
+
+            let mut light = Scratch::new();
+            light.set_retry_limit_in_match(10_000);
+            // Fill `Known::bits` with failed bits well past `short_subject.len()`.
+            assert_eq!(
+                search(&primer, &mut light, long_miss.as_bytes(), 0),
+                Ok(None)
+            );
+
+            let mut full = Scratch::new();
+            full.force_full();
+            full.set_retry_limit_in_match(u64::MAX);
+
+            let got = search(&re, &mut light, &short_subject, 0);
+            let want = search(&re, &mut full, &short_subject, 0);
+            assert_eq!(got, want, "{pat} n={n}");
+            assert!(
+                matches!(got, Ok(Some(_))),
+                "expected match past truncated UTF-8 for {pat} n={n}, got {got:?}"
+            );
+        }
+    }
+
+    // Positions `s > str.len()` after truncated UTF-8 (`[^a]` on `0xf0`) must still be memoized
+    // in `Mode::KNOWN` so trailing empty alternations cannot blow up exponentially.
+    let pat = format!("(?:b+)+[^a]{}c", "(?:|)".repeat(30));
+    let re = compile(&pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let mut subject = vec![b'b'; 20];
+    subject.push(0xf0);
+    let mut scratch = Scratch::new();
+    scratch.set_retry_limit_in_match(5000);
+    for _ in 0..3 {
+        assert_eq!(search(&re, &mut scratch, &subject, 0), Ok(None));
+    }
+}
