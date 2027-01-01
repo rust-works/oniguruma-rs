@@ -7,7 +7,7 @@
 A pure Rust port of the [Oniguruma](https://github.com/kkos/oniguruma) regex engine at commit `d2f1a14ced`, the one jq 1.7.1 bundles.
 It is for programs that need the answers of that engine without building or linking C.
 
-- Matches, captures, refusals, error messages and the backtracking limits are meant to be the C library's, its quirks included.
+- Matches, captures, refusals and error messages are meant to be the C library's, its quirks included. Retry and match-stack limits act as safety caps ([ADR-0006](docs/adrs/adr-0006.md)): where C aborts with a limit error, the port may finish and return the true match or mismatch.
 - Patterns are in the `Perl_NG` syntax and text is UTF-8, as in jq. The library's other syntaxes, encodings and APIs are not here.
 - `no_std` (with `alloc`), no dependencies. Rust 1.89 or newer.
 

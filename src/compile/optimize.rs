@@ -1527,7 +1527,13 @@ fn has_top_level_alt(tree: &Tree, mut node: NodeId) -> bool {
                 let mut next = Some(node);
                 while let Some(n) = next {
                     let c = tree[n].cons();
-                    if !matches!(tree[c.car].kind, NodeKind::Anchor(_)) {
+                    // Positive lookbehind (`(?<=...)`) can advance `s` past `start` in malformed
+                    // UTF-8 (`CutToMark { restore_pos: false }`), so bytes after it may not lie at
+                    // the match start.
+                    if !matches!(
+                        &tree[c.car].kind,
+                        NodeKind::Anchor(a) if a.anchor_type & ANCR_LOOK_BEHIND == 0
+                    ) {
                         node = c.car;
                         break;
                     }
@@ -1737,7 +1743,7 @@ fn collect_teddy_prefixes(
             }
             true
         }
-        NodeKind::Anchor(_) => true,
+        NodeKind::Anchor(a) => a.anchor_type & ANCR_LOOK_BEHIND == 0,
         NodeKind::Ctype(_) | NodeKind::BackRef(_) | NodeKind::Call(_) | NodeKind::Gimmick(_) => {
             branches.stop_from(start)
         }
@@ -1911,7 +1917,6 @@ mod tests {
             ),
             ("(?:foo|bar){2,4}", ONIG_OPTION_NONE, 3),
             ("(?:ab|cd)+x", ONIG_OPTION_NONE, 2),
-            ("(?<=x)(?:foo|bar)", ONIG_OPTION_NONE, 3),
             ("(?m)^foo|^bar", ONIG_OPTION_NONE, 3),
             ("(foo|bar)", ONIG_OPTION_NONE, 3),
             ("(?>foo|bar)", ONIG_OPTION_NONE, 3),
@@ -1970,6 +1975,8 @@ mod tests {
             ("a|foo", ONIG_OPTION_NONE),
             ("[a-zA-Z]{3}", ONIG_OPTION_NONE),
             ("foo", ONIG_OPTION_NONE), // StrFast, not Map
+            ("(?<=x)(?:foo|bar)", ONIG_OPTION_NONE),
+            (r"(?<=\w)ab|é", ONIG_OPTION_NONE),
             ("(?:(a)|b)(?(1)foo|bar)", ONIG_OPTION_NONE),
             ("[^a]foo|bar", ONIG_OPTION_NONE),
             ("[a-zあ]oo|bar", ONIG_OPTION_NONE),

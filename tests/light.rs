@@ -2650,3 +2650,172 @@ fn no_word_character_of_ascii_in_two_bytes() {
         }
     }
 }
+
+/// Regression tests for review findings on Slim Teddy, ADR-0006 `one_pass` handoff, `Mode::KNOWN`
+/// limits (`per_attempt` search retry limit and match-stack limit), and `(?i)[\x{1c4}]` folding.
+#[test]
+fn review_findings_teddy_limits_and_handoff() {
+    use oniguruma_rs::compile::onig_new;
+    use oniguruma_rs::enc::Encoding;
+    use oniguruma_rs::exec::{onig_search_with_param, MatchParam, Region};
+    use oniguruma_rs::syntax::ONIG_SYNTAX_PERL_NG;
+    use oniguruma_rs::types::{
+        ONIGERR_MATCH_STACK_LIMIT_OVER, ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER, ONIG_OPTION_NONE,
+    };
+
+    // 1. Positive lookbehind in UTF-8 can advance `s` past `start` on malformed UTF-8:
+    //    `(?<=\w)ab|é` on `[0xc3, 0xc3, b'a', b'b', b'x', 0xc3, 0x9f]` from start=1 matches 1..4.
+    {
+        let pat = r"(?<=\w)ab|é";
+        let sub: &[u8] = &[0xc3, 0xc3, 0x61, 0x62, 0x78, 0xc3, 0x9f];
+        let re = compile(pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let mut light = Scratch::new();
+        light.set_retry_limit_in_match(100_000);
+        let mut full = Scratch::new();
+        full.force_full();
+        full.set_retry_limit_in_match(100_000);
+        let got = search(&re, &mut light, sub, 1);
+        let want = search(&re, &mut full, sub, 1);
+        assert_eq!(
+            got.as_ref()
+                .ok()
+                .and_then(|o| o.as_ref())
+                .and_then(|v| v[0]),
+            Some((1, 4))
+        );
+        assert_eq!(got, want);
+        agree(&re, pat, sub, 100_000, 0);
+    }
+
+    // 2. Teddy nibble cross-product false positives (`' '` = 0x20 from `'@'`=0x40 & `'#'`=0x23)
+    //    must be filtered by `reg.map_set` so Teddy never tries positions C's `map_search` skips.
+    {
+        let pat = r"(?=(?:\s|\s\s)*!)(?:[@#][@#]|aa)";
+        let spaces = [b' '; 40];
+        let re = compile(pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for start in 0..=spaces.len() {
+            let mut light = Scratch::new();
+            light.set_retry_limit_in_match(10_000_000);
+            assert_eq!(
+                search(&re, &mut light, &spaces, start),
+                Ok(None),
+                "start={start}"
+            );
+        }
+        // Also verify `teddy_search` still finds true matches after many false-positive spaces.
+        let mut with_hit = vec![b' '; 80];
+        with_hit.extend_from_slice(b"!@#");
+        let pat_hit = r"(?=(?:\s|\s\s)*!)(?:[@#][@#]|aa)";
+        let re_hit = compile(pat_hit, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        agree(&re_hit, pat_hit, &with_hit, 100_000, 0);
+        let pat_plain = r"[@#][@#]|aa";
+        let re_plain = compile(pat_plain, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let mut plain_hit = vec![b' '; 100];
+        plain_hit.extend_from_slice(b"@#");
+        agree(&re_plain, pat_plain, &plain_hit, 100_000, 0);
+    }
+
+    // 3. Partial `one_pass` handoff (`left_at > 0`) must not fail with `-15` where C's `alloca`
+    //    stack doubled 160 -> 320 on an earlier attempt and returned mismatch (`-1`).
+    {
+        let prev = onig_new(
+            b"a+[bc]",
+            ONIG_OPTION_CAPTURE_GROUP,
+            Encoding::Utf8,
+            &ONIG_SYNTAX_PERL_NG,
+            0,
+        )
+        .unwrap();
+        let re = onig_new(
+            br"(?:(?:(a)|b){1,40}\z,)+",
+            ONIG_OPTION_CAPTURE_GROUP,
+            Encoding::Utf8,
+            &ONIG_SYNTAX_PERL_NG,
+            0,
+        )
+        .unwrap();
+        let sub = format!(
+            "{}acac{}ac{}cb",
+            "a".repeat(48),
+            "a".repeat(48),
+            "a".repeat(58)
+        );
+        // Warm up `re` just like `search_dump` does.
+        let mut warm = MatchParam::new();
+        warm.retry_limit_in_match = 160;
+        warm.match_stack_limit = 50;
+        for _ in 0..2 {
+            let _ = onig_search_with_param(
+                &re,
+                sub.as_bytes(),
+                0,
+                sub.len(),
+                None,
+                ONIG_OPTION_NONE,
+                &mut warm,
+            );
+        }
+        let mut mp = MatchParam::new();
+        mp.retry_limit_in_match = 120;
+        mp.match_stack_limit = 1000;
+        let _ = onig_search_with_param(&prev, b"aaab", 0, 4, None, ONIG_OPTION_NONE, &mut mp);
+        mp.retry_limit_in_match = 160;
+        mp.match_stack_limit = 50;
+        let mut region = Region::new();
+        assert_eq!(
+            onig_search_with_param(
+                &re,
+                sub.as_bytes(),
+                0,
+                sub.len(),
+                Some(&mut region),
+                ONIG_OPTION_NONE,
+                &mut mp,
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            onig_search_with_param(
+                &re,
+                sub.as_bytes(),
+                0,
+                sub.len(),
+                None,
+                ONIG_OPTION_NONE,
+                &mut mp,
+            ),
+            Ok(None)
+        );
+    }
+
+    // 4. `Mode::KNOWN` with `per_attempt == true` must account backtracks toward
+    //    `retry_limit_in_search`, returning `-18` quickly instead of O(N^2).
+    {
+        let re = compile(r"(.)(?:a|a)*\1[yz]", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let sub = format!("{}by", "a".repeat(8_000));
+        let mut light = Scratch::new();
+        light.set_retry_limit_in_match(10_000_000);
+        light.set_retry_limit_in_search(100_000);
+        assert_eq!(
+            search(&re, &mut light, sub.as_bytes(), 0),
+            Err(ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER)
+        );
+    }
+
+    // 5. `Mode::KNOWN` must enforce `match_stack_limit` so large inputs stay bounded.
+    {
+        let re = compile(
+            r"(?:(?:b|b)*q|b*(?:a|a)*[cd])[xz]",
+            ONIG_OPTION_CAPTURE_GROUP,
+        )
+        .unwrap();
+        let sub = format!("{}{}cy", "b".repeat(8), "a".repeat(50_000));
+        let mut light = Scratch::new();
+        light.set_retry_limit_in_match(10_000_000);
+        light.set_match_stack_limit(1_000);
+        assert_eq!(
+            search(&re, &mut light, sub.as_bytes(), 0),
+            Err(ONIGERR_MATCH_STACK_LIMIT_OVER)
+        );
+    }
+}

@@ -1,9 +1,10 @@
 //! A pure Rust port of [Oniguruma](https://github.com/kkos/oniguruma), at the commit that jq 1.7.1
 //! bundles, for programs that need the answers of that engine without C.
 //!
-//! Matches, captures, refusals, error messages and the limits on backtracking are meant to be
-//! those of the C library, its quirks included. Patterns are in the `Perl_NG` syntax and text
-//! is UTF-8, as in jq; the library's other syntaxes and encodings are not here.
+//! Matches, captures, refusals and error messages are meant to be those of the C library, its
+//! quirks included; retry and match-stack limits act as safety caps (so the port may finish a
+//! search where C stops at a limit). Patterns are in the `Perl_NG` syntax and text is UTF-8, as
+//! in jq; the library's other syntaxes and encodings are not here.
 //!
 //! ```
 //! use oniguruma_rs::options::{ONIG_OPTION_CAPTURE_GROUP, ONIG_OPTION_IGNORECASE};

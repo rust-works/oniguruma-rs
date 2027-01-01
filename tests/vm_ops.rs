@@ -98,7 +98,9 @@ const SUBJECTS: &[&str] = &[
 
 #[test]
 fn every_operation_runs() {
-    let mut scratch = Scratch::new();
+    let mut light = Scratch::new();
+    let mut full = Scratch::new();
+    full.force_full();
     let mut matched = 0;
     let mut compiled = 0;
     for p in PATTERNS {
@@ -112,12 +114,11 @@ fn every_operation_runs() {
             };
             compiled += 1;
             for s in SUBJECTS {
-                // a limit for the retries of a search leaves all to the matcher that has no bounds
-                // checks
-                for (start, retries) in [(0, 0), (0, 100_000), (1, 100_000)] {
-                    scratch.set_retry_limit_in_search(retries);
+                matched += usize::from(re.search_in(&mut light, s.as_bytes(), 0) == Ok(true));
+                // force the full VM so Miri checks the matcher that has no bounds checks
+                for start in [0, 1] {
                     matched +=
-                        usize::from(re.search_in(&mut scratch, s.as_bytes(), start) == Ok(true));
+                        usize::from(re.search_in(&mut full, s.as_bytes(), start) == Ok(true));
                 }
             }
         }
@@ -168,12 +169,11 @@ fn loops_of_many_rounds() {
     assert!(matched > 20, "{matched}");
 }
 
-/// The matcher goes on after a match, and with what it had of the groups. A limit for the retries
-/// of a search, even one that is never met, leaves all to it.
+/// The matcher goes on after a match, and with what it had of the groups.
 #[test]
 fn the_longest_match_with_groups() {
     let mut scratch = Scratch::new();
-    scratch.set_retry_limit_in_search(100_000);
+    scratch.force_full();
     for (p, subject, groups) in [
         ("(a|ab)(c|bcd)(d*)", "abcd", 4),
         ("(?:(a)|(b)|(ab))+", "ababab", 4),
@@ -215,8 +215,8 @@ fn steps_over_operations() {
 #[test]
 fn recursion_dead_runs_and_peek_in_vm() {
     let mut scratch = Scratch::new();
-    // Force `vm::run` (disables `one_pass`).
-    scratch.set_retry_limit_in_search(100_000);
+    // Force `vm::run` directly (bypassing `one_pass`) so Miri checks every unchecked VM path.
+    scratch.force_full();
 
     let rec_patterns = [
         br"\((?:[^()]|\g<0>)*\)" as &[u8],
@@ -258,6 +258,7 @@ fn recursion_dead_runs_and_peek_in_vm() {
 #[test]
 fn push_if_peek_next_and_mixed_lazy() {
     let mut scratch = Scratch::new();
+    scratch.force_full();
     let patterns = [
         "[a-z]+@",
         "[^,]+,",
@@ -296,8 +297,8 @@ fn push_if_peek_next_and_mixed_lazy() {
 #[test]
 fn round3_vm_paths_in_vm() {
     let mut scratch = Scratch::new();
-    // Force `vm::run` (disables `one_pass`).
-    scratch.set_retry_limit_in_search(100_000);
+    // Force `vm::run` directly (bypassing `one_pass`) so Miri checks every unchecked VM path.
+    scratch.force_full();
 
     // 1. `STK_ALT_PEEK` in `AnyChar(Ml)StarPeekNext` and `PushIfPeekNextLoop { disjoint: false }`
     for (pat, sub, want) in [
@@ -387,7 +388,7 @@ fn round3_vm_paths_in_vm() {
         );
     }
 
-    // 5. `StepBackStart`, `WordBoundary`/`NoWordBoundary`, `WordAscii`/`NoWordAscii`, `WordBegin`/`WordEnd`
+    // 5. `StepBackStart`, `StepBackNext`, `WordBoundary`/`NoWordBoundary`, `WordAscii`/`NoWordAscii`, `WordBegin`/`WordEnd`
     for (pat, sub, want) in [
         ("(?<=abc)d", "xxabcd", true),
         ("(?<=abcd)x", "abx", false),
@@ -404,6 +405,42 @@ fn round3_vm_paths_in_vm() {
             Ok(want),
             "{pat} on {sub:?}"
         );
+    }
+    // `Op::StepBackNext` via variable-length look-behind (both ASCII and UTF-8 step-back).
+    {
+        use oniguruma_rs::compile::onig_new;
+        use oniguruma_rs::enc::Encoding;
+        use oniguruma_rs::exec::{onig_search_with_param, MatchParam, Region};
+        use oniguruma_rs::syntax::{
+            OnigSyntaxType, ONIG_SYNTAX_PERL_NG, ONIG_SYN_VARIABLE_LEN_LOOK_BEHIND,
+        };
+        static SYN_VAR_LB: OnigSyntaxType = OnigSyntaxType {
+            behavior: ONIG_SYNTAX_PERL_NG.behavior | ONIG_SYN_VARIABLE_LEN_LOOK_BEHIND,
+            ..ONIG_SYNTAX_PERL_NG
+        };
+        let mut mp = MatchParam::default();
+        mp.force_full();
+        let mut region = Region::default();
+        for (pat, sub, want) in [
+            ("(?<=a|ab)c", "xxabc", true),
+            ("(?<=ba{1,3})x", "baax", true),
+            ("(?<=ba{1,3})x", "bbbx", false),
+            ("(?<=あa{1,2})x", "あax", true),
+            ("(?<!ba{1,3})x", "baax", false),
+            ("(?<!ba{1,3})x", "bbbx", true),
+        ] {
+            let re = onig_new(pat.as_bytes(), 0, Encoding::Utf8, &SYN_VAR_LB, 0).unwrap();
+            let r = onig_search_with_param(
+                &re,
+                sub.as_bytes(),
+                0,
+                sub.len(),
+                Some(&mut region),
+                0,
+                &mut mp,
+            );
+            assert_eq!(r.unwrap().is_some(), want, "{pat} on {sub:?}");
+        }
     }
     // `Op::WordAscii` / `Op::NoWordAscii`, including overlong UTF-8 `'a'` (`[0xc1, 0xa1]`).
     let re_wa_all = Regex::new(
@@ -436,7 +473,7 @@ fn round3_vm_paths_in_vm() {
         };
         let re = onig_new(b"\\<foo\\>", 0, Encoding::Utf8, &SYN_LTGT, 0).unwrap();
         let mut mp = MatchParam::default();
-        mp.retry_limit_in_search = 100_000;
+        mp.force_full();
         let mut region = Region::default();
         for (sub, want) in [
             ("foo", true),

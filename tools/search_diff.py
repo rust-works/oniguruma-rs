@@ -423,7 +423,8 @@ def main():
     ap.add_argument('--shared', action='store_true',
                     help='one match parameter for all the cases, mostly with small stack limits')
     ap.add_argument('--state', action='store_true',
-                    help='compare as well what a search leaves for the next one in the parameter')
+                    help='use a fresh match parameter per start offset and pre-warm patterns '
+                    '(kept-stack #state annotations are ignored under ADR-0006)')
     ap.add_argument('--primed', action='store_true',
                     help='without --shared: each parameter has the stack of a search before, for as '
                     'many groups')

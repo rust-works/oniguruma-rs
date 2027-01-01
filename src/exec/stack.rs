@@ -96,6 +96,10 @@ pub(crate) struct Stack {
     pub(super) lim: usize,
     /// The stack is still the `alloca` one, which is doubled without looking at the limit.
     is_alloca: bool,
+    /// Preserves `is_alloca` across `match_end()` until the first doubling after a partial
+    /// `one_pass` handoff (`left_at > 0`), because an earlier `one_pass` attempt may have
+    /// corresponded to a C attempt that doubled the initial 160-entry `alloca` stack to 320.
+    handoff_alloca: bool,
     /// Whether the search has a stack that it got or saved, `msa->stack_p`, of `cap` entries.
     saved: bool,
     /// `mp->kept_stack_n` and `kept_ptr_num` (patch 0001).
@@ -133,7 +137,7 @@ fn next_fill(n: usize) -> usize {
 
 impl Stack {
     /// `MATCH_ARG_INIT`, and what `STACK_INIT` does the first time.
-    pub(super) fn search_start(&mut self, ptr_num: usize) {
+    pub(super) fn search_start(&mut self, ptr_num: usize, is_handoff: bool) {
         match self.kept {
             Some((n, kept_ptr_num)) if kept_ptr_num == ptr_num => {
                 self.kept = None;
@@ -150,6 +154,7 @@ impl Stack {
                 self.cap = INIT_MATCH_STACK_SIZE;
             }
         }
+        self.handoff_alloca = is_handoff && self.is_alloca;
     }
 
     /// `MATCH_ARG_FREE`.
@@ -195,7 +200,9 @@ impl Stack {
     #[inline]
     pub(super) fn match_end(&mut self) {
         self.saved = true;
-        self.is_alloca = false;
+        if !self.handoff_alloca {
+            self.is_alloca = false;
+        }
     }
 
     /// Makes `buf[top]` writable, and the stack large enough for `n` more entries: doubles it
@@ -260,6 +267,7 @@ impl Stack {
         }
         if self.is_alloca {
             self.is_alloca = false;
+            self.handoff_alloca = false;
         } else if limit != 0 && n > limit as usize {
             if self.cap == limit as usize {
                 self.match_end();
@@ -280,7 +288,7 @@ mod tests {
     fn more_entries_than_there_can_be_are_an_error() {
         for (limit, error) in [(0, ONIGERR_MEMORY), (1000, ONIGERR_MATCH_STACK_LIMIT_OVER)] {
             let mut stack = Stack::default();
-            stack.search_start(0);
+            stack.search_start(0, false);
             stack.match_start();
             assert_eq!(stack.grow(1, limit), Ok(()));
             stack.top = 1;
@@ -294,7 +302,7 @@ mod tests {
         for limit in [0, 7, 100, 161, 5000] {
             for ptr_num in [0, ALLOCA_PTR_NUM_LIMIT + 1] {
                 let mut stack = Stack::default();
-                stack.search_start(ptr_num);
+                stack.search_start(ptr_num, false);
                 stack.match_start();
                 assert_eq!(stack.lim, 0);
                 // C's stack of the same history, which has all its entries from the start
