@@ -521,6 +521,17 @@ pub(super) struct More<'a> {
 pub(crate) struct Work {
     back: Vec<Back>,
     known: Known,
+    /// Snapshot of `mem[1..=num_mem]` for the longest match found so far under
+    /// `ONIG_OPTION_FIND_LONGEST`.
+    best_mem: Vec<[usize; 2]>,
+}
+
+impl Work {
+    /// The captured groups of the longest match, for `ONIG_OPTION_FIND_LONGEST`.
+    #[inline(always)]
+    pub(super) fn best_mem(&self, n: usize) -> &[[usize; 2]] {
+        &self.best_mem[..n]
+    }
 }
 
 /// `match_at`, up to the end of `str`. If there is `More`, one that fails goes on by itself.
@@ -593,13 +604,18 @@ impl<'a> Light<'a> {
             return |_, _, _| LEFT;
         }
         if self.reg.options & ONIG_OPTION_FIND_LONGEST != 0 {
+            let n = self.reg.num_mem as usize + 1;
+            if n > 1 && self.work.best_mem.len() < n && !lengthen(&mut self.work.best_mem, n) {
+                return |_, _, _| LEFT;
+            }
             if way.most() != 0 {
                 self.most = isize::from(way.most());
             }
-            if enc == Encoding::Utf8 {
-                longest::<true, { Mode::ALL }>
-            } else {
-                longest::<false, { Mode::ALL }>
+            match (enc, way.is_nested()) {
+                (Encoding::Utf8, false) => longest::<true, { Mode::ALL }, false>,
+                (Encoding::Utf8, true) => longest::<true, { Mode::ALL }, true>,
+                (_, false) => longest::<false, { Mode::ALL }, false>,
+                (_, true) => longest::<false, { Mode::ALL }, true>,
             }
         } else {
             match (enc, way.is_nested()) {
@@ -620,10 +636,10 @@ impl<'a> Light<'a> {
         let attempt = match (self.reg.enc, is_longest) {
             (Encoding::Utf8, false) => run::<true, { Mode::KNOWN }, false, false>,
             (Encoding::Ascii, false) => run::<false, { Mode::KNOWN }, false, false>,
-            (Encoding::Utf8, true) => longest::<true, { Mode::KNOWN }>,
-            (Encoding::Ascii, true) => longest::<false, { Mode::KNOWN }>,
+            (Encoding::Utf8, true) => longest::<true, { Mode::KNOWN }, false>,
+            (Encoding::Ascii, true) => longest::<false, { Mode::KNOWN }, false>,
         };
-        let Work { back, known } = &mut *self.work;
+        let Work { back, known, .. } = &mut *self.work;
         match known.start(self.reg, self.str, back) {
             Ok(true) => (attempt(self, start, None), attempt),
             Ok(false) => {
@@ -636,12 +652,12 @@ impl<'a> Light<'a> {
 }
 
 /// An attempt of `Mode::ALL` or `Mode::KNOWN` for `ONIG_OPTION_FIND_LONGEST`.
-fn longest<const UTF8: bool, const MODE: u8>(
+fn longest<const UTF8: bool, const MODE: u8, const NEST: bool>(
     light: &mut Light<'_>,
     start: usize,
     _: Option<&More<'_>>,
 ) -> isize {
-    let r = run::<UTF8, MODE, false, true>(light, start, None);
+    let r = run::<UTF8, MODE, false, NEST>(light, start, None);
     if r < 0 {
         return r;
     }
@@ -669,10 +685,15 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
         ref mut mem,
         ref mut work,
         ref bounds,
+        best,
         ..
     } = *light;
     let mem = &mut mem[..];
-    let Work { back, known } = &mut **work;
+    let Work {
+        back,
+        known,
+        best_mem,
+    } = &mut **work;
     let enc = if UTF8 {
         Encoding::Utf8
     } else {
@@ -900,7 +921,12 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             };
                             let n = n as isize;
                             if MODE >= Mode::ALL && reg.options & ONIG_OPTION_FIND_LONGEST != 0 {
-                                longest = longest.max(n);
+                                if n > longest {
+                                    longest = n;
+                                    if mem.len() > 1 && n > best.0 {
+                                        best_mem[1..mem.len()].copy_from_slice(&mem[1..]);
+                                    }
+                                }
                                 break 'fail;
                             }
                             if MODE >= Mode::ALL {
@@ -1004,7 +1030,20 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                             // negative for a group that has started again since
                             let n = to as isize - beg as isize;
-                            if n != 0 {
+                            if n == 1 {
+                                if s >= end {
+                                    break 'fail;
+                                }
+                                let eq = if beg < end {
+                                    str[s] == str[beg]
+                                } else {
+                                    str[s] == 0
+                                };
+                                if !eq {
+                                    break 'fail;
+                                }
+                                s += 1;
+                            } else if n != 0 {
                                 if s as isize + n > end as isize || !same_bytes(str, s, beg, n) {
                                     break 'fail;
                                 }
@@ -1014,23 +1053,103 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             i += 1;
                             if let Some(Op::Jump { addr }) = ops.get(i) {
                                 i = i.wrapping_add_signed(*addr as isize);
-                                if let (Mode::ALL, 1.., Some(Op::Push { addr })) =
-                                    (MODE, n, ops.get(i))
-                                {
-                                    if i + 1 == at {
-                                        // a loop of it, round to where it is not there any more
-                                        let exit = i.wrapping_add_signed(*addr as isize);
-                                        loop {
-                                            other_way!(exit);
-                                            let there = s + n as usize <= end
-                                                && byte(str, s) == byte(str, beg)
-                                                && (n == 1 || same_bytes(str, s, beg, n));
-                                            if !there {
-                                                break;
+                                if MODE == Mode::ALL && n >= 1 && i + 1 == at {
+                                    let len = n as usize;
+                                    match ops.get(i) {
+                                        Some(Op::Push { addr }) => {
+                                            // a loop of it, round to where it is not there any more
+                                            let exit = i.wrapping_add_signed(*addr as isize);
+                                            let pat0 = byte(str, beg);
+                                            if to <= end {
+                                                let pat = &str[beg..to];
+                                                loop {
+                                                    other_way!(exit);
+                                                    let there = s + len <= end
+                                                        && str[s] == pat0
+                                                        && (len == 1
+                                                            || crate::simd::eq_same_len(
+                                                                &str[s..s + len],
+                                                                pat,
+                                                            ));
+                                                    if !there {
+                                                        break;
+                                                    }
+                                                    s += len;
+                                                }
+                                            } else {
+                                                loop {
+                                                    other_way!(exit);
+                                                    let there = s + len <= end
+                                                        && str[s] == pat0
+                                                        && (len == 1 || same_bytes(str, s, beg, n));
+                                                    if !there {
+                                                        break;
+                                                    }
+                                                    s += len;
+                                                }
                                             }
-                                            s += n as usize;
+                                            break 'fail;
                                         }
-                                        break 'fail;
+                                        Some(Op::PushIfPeekNext { addr, c }) => {
+                                            let exit = i.wrapping_add_signed(*addr as isize);
+                                            let pat0 = byte(str, beg);
+                                            if pat0 != *c {
+                                                if len == 1 {
+                                                    s = skip_byte(pat0, str, s, end);
+                                                } else if to <= end {
+                                                    let pat = &str[beg..to];
+                                                    while s + len <= end
+                                                        && str[s] == pat0
+                                                        && crate::simd::eq_same_len(
+                                                            &str[s..s + len],
+                                                            pat,
+                                                        )
+                                                    {
+                                                        s += len;
+                                                    }
+                                                } else {
+                                                    while s + len <= end
+                                                        && str[s] == pat0
+                                                        && same_bytes(str, s, beg, n)
+                                                    {
+                                                        s += len;
+                                                    }
+                                                }
+                                                if s < end && str[s] == *c {
+                                                    other_way!(exit);
+                                                }
+                                            } else if len == 1 {
+                                                while s < end && str[s] == *c {
+                                                    other_way!(exit);
+                                                    s += 1;
+                                                }
+                                            } else if to <= end {
+                                                let pat = &str[beg..to];
+                                                while s < end && str[s] == *c {
+                                                    other_way!(exit);
+                                                    if s + len > end
+                                                        || !crate::simd::eq_same_len(
+                                                            &str[s..s + len],
+                                                            pat,
+                                                        )
+                                                    {
+                                                        break;
+                                                    }
+                                                    s += len;
+                                                }
+                                            } else {
+                                                while s < end && str[s] == *c {
+                                                    other_way!(exit);
+                                                    if s + len > end || !same_bytes(str, s, beg, n)
+                                                    {
+                                                        break;
+                                                    }
+                                                    s += len;
+                                                }
+                                            }
+                                            break 'fail;
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -2068,7 +2187,14 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     break Some(None);
                                 };
                                 let (lo, hi) = (e.b, e.c);
-                                let place = last_place_apart(reg, follow, str, lo, hi, end);
+                                let place = if hi < end
+                                    && follow.then == 0
+                                    && bitset_at(&follow.set, u32::from(str[hi]))
+                                {
+                                    Some(hi)
+                                } else {
+                                    last_place_apart(reg, follow, str, lo, hi, end)
+                                };
                                 if MODE != Mode::KNOWN {
                                     let passed = place.map_or(hi - lo + 1, |p| hi - p);
                                     others += passed as u64;

@@ -506,3 +506,51 @@ fn one_pass_grow_back_handles_oom_and_kept_cap() {
         }
     }
 }
+
+/// `ONIG_OPTION_FIND_LONGEST` with captures (`Work::best_mem`) and `Mode::KNOWN` (`Known::bits`)
+/// handles OOM cleanly, either returning `ONIGERR_MEMORY` or falling back to `match_at` with
+/// identical spans.
+#[test]
+fn find_longest_with_captures_oom() {
+    let patterns: &[&[u8]] = &[
+        b"(a|aa)+b",
+        b"((a|aa)+)(b)",
+        b"(a|ab)+",
+        br"([ab])(?:a|aa|\1)+c",
+        br"(a+)\1+b",
+    ];
+    let texts: &[&[u8]] = &[
+        b"aaaaaaaaaaaa",
+        b"aaaaaaaaaaaab",
+        b"xababab",
+        b"baaaaaaaaaaaac",
+    ];
+    let mut total_errors = 0;
+    let mut total_answers = 0;
+    for &pat in patterns {
+        let reg = compile(pat, ONIG_OPTION_FIND_LONGEST);
+        for &text in texts {
+            let search = Search {
+                reg: &reg,
+                str: text,
+                start: 0,
+                range: text.len(),
+                option: ONIG_OPTION_NONE,
+            };
+            let (e, a) = try_all(
+                pat,
+                ONIG_OPTION_FIND_LONGEST,
+                &search,
+                [0, 5000, 0],
+                None,
+                2,
+            );
+            total_errors += e;
+            total_answers += a;
+        }
+    }
+    assert!(
+        total_errors > 0 && total_answers > 0,
+        "{total_errors} {total_answers}"
+    );
+}

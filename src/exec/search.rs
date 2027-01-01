@@ -1279,7 +1279,12 @@ fn light_first(
     }
     if let Some(region) = region {
         let keep = light.keep;
-        put_match(region, &mp.mem[..n], keep, s, r);
+        let mem = if is_longest && n > 1 {
+            mp.light.best_mem(n)
+        } else {
+            &mp.mem[..n]
+        };
+        put_match(region, mem, keep, s, r);
     }
     Ok(Ok(Some(s)))
 }
