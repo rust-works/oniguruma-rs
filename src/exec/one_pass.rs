@@ -1172,19 +1172,43 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         Op::MemStart { num } => {
                             mem[*num as usize][0] = s;
                             i += 1;
+                            if MODE != Mode::KNOWN {
+                                while let Some(Op::MemStart { num }) = ops.get(i) {
+                                    mem[*num as usize][0] = s;
+                                    i += 1;
+                                }
+                                go_straight!();
+                            }
                         }
                         Op::MemStartPush { num } => {
                             if MODE >= Mode::ALL {
                                 let [b, c] = mem[*num as usize];
                                 back!(START | (*num as u32) << KIND_BITS, s, b, c, 1);
+                                mem[*num as usize] = [s, INVALID];
+                                i += 1;
+                            } else {
+                                mem[*num as usize] = [s, INVALID];
+                                i += 1;
+                                while let Some(Op::MemStartPush { num }) = ops.get(i) {
+                                    mem[*num as usize] = [s, INVALID];
+                                    i += 1;
+                                }
                             }
-                            mem[*num as usize] = [s, INVALID];
-                            i += 1;
                             go_straight!();
                         }
                         Op::MemEnd { num, next } => {
                             mem[*num as usize][1] = s;
                             i = after(i, *next);
+                            if MODE != Mode::KNOWN && *next == Next::default() {
+                                while let Some(Op::MemEnd { num, next }) = ops.get(i) {
+                                    mem[*num as usize][1] = s;
+                                    if *next != Next::default() {
+                                        i = after(i, *next);
+                                        break;
+                                    }
+                                    i += 1;
+                                }
+                            }
                         }
                         Op::MemEndPush { num, next } => {
                             if MODE >= Mode::ALL {
@@ -1193,6 +1217,16 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                             mem[*num as usize][1] = s;
                             i = after(i, *next);
+                            if MODE < Mode::ALL && *next == Next::default() {
+                                while let Some(Op::MemEndPush { num, next }) = ops.get(i) {
+                                    mem[*num as usize][1] = s;
+                                    if *next != Next::default() {
+                                        i = after(i, *next);
+                                        break;
+                                    }
+                                    i += 1;
+                                }
+                            }
                         }
                         Op::Jump { addr } => i = i.wrapping_add_signed(*addr as isize),
 
@@ -2910,5 +2944,25 @@ pub(super) fn put_groups(region: &mut Region, mem: &[[usize; 2]]) {
         if at[1] != INVALID {
             (*beg, *end) = (at[0] as isize, at[1] as isize);
         }
+    }
+}
+
+/// The groups of a match, to the region, when `OnePass::all_groups_set()` proves every group
+/// `1..=num_mem` was written with non-`INVALID` positions.
+#[inline]
+pub(super) fn put_groups_all(region: &mut Region, mem: &[[usize; 2]]) {
+    let len = mem.len().saturating_sub(1);
+    let (Some(begs), Some(ends), Some(src)) = (
+        region.beg.get_mut(1..1 + len),
+        region.end.get_mut(1..1 + len),
+        mem.get(1..1 + len),
+    ) else {
+        return;
+    };
+    for i in 0..len {
+        let at = src[i];
+        debug_assert!(at[0] != INVALID && at[1] != INVALID);
+        begs[i] = at[0] as isize;
+        ends[i] = at[1] as isize;
     }
 }

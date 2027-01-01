@@ -1907,3 +1907,248 @@ fn find_longest_captures_and_known() {
         );
     }
 }
+
+/// Nested capture groups up to 256 (`all_groups_set` + deferred `region.clear()` + tight
+/// `MemStart`/`MemEnd` loops) and 257 (`> 256` fallback): match, mismatch clearing every slot to
+/// `ONIG_REGION_NOTPOS`, out-of-range, error paths, anchors, and `MemStartPush`/`MemEnd` jumps.
+#[test]
+fn nested_many_groups_match_mismatch_and_boundaries() {
+    use oniguruma_rs::compile::onig_new;
+    use oniguruma_rs::enc::Encoding;
+    use oniguruma_rs::exec::{onig_search_with_param, MatchParam, Region};
+    use oniguruma_rs::syntax::ONIG_SYNTAX_PERL_NG;
+    use oniguruma_rs::types::{
+        ONIGERR_INVALID_WIDE_CHAR_VALUE, ONIG_OPTION_CHECK_VALIDITY_OF_STRING, ONIG_OPTION_NONE,
+        ONIG_REGION_NOTPOS,
+    };
+
+    const NOTPOS: isize = ONIG_REGION_NOTPOS as isize;
+    let check_all_notpos = |r: &Region, n: usize, ctx: &str| {
+        assert_eq!(r.num_regs(), n + 1, "{ctx}");
+        assert!(r.beg.iter().all(|&b| b == NOTPOS), "{ctx}: beg={:?}", r.beg);
+        assert!(r.end.iter().all(|&e| e == NOTPOS), "{ctx}: end={:?}", r.end);
+    };
+
+    for n in [1, 7, 8, 63, 64, 65, 160, 255, 256, 257] {
+        let pat = format!("{}a{}", "(".repeat(n), ")".repeat(n));
+        let re = onig_new(
+            pat.as_bytes(),
+            ONIG_OPTION_CAPTURE_GROUP,
+            Encoding::Utf8,
+            &ONIG_SYNTAX_PERL_NG,
+            0,
+        )
+        .unwrap();
+        let mut light_mp = MatchParam::new();
+        let mut full_mp = MatchParam::new();
+        full_mp.force_full();
+        let mut r1 = Region::new();
+        let mut r2 = Region::new();
+
+        // Warm up one_pass on a > SHORT subject.
+        let long_miss = [b'z'; 300];
+        assert_eq!(
+            onig_search_with_param(
+                &re,
+                &long_miss,
+                0,
+                long_miss.len(),
+                Some(&mut r1),
+                ONIG_OPTION_NONE,
+                &mut light_mp,
+            ),
+            Ok(None)
+        );
+        check_all_notpos(&r1, n, &format!("n={n} warm miss"));
+
+        // Match, then overwrite on a different offset, then mismatch (reusing `r1`).
+        for &(subject, expected) in &[(&b"xxayy"[..], Some(2usize)), (&b"a"[..], Some(0))] {
+            let a = onig_search_with_param(
+                &re,
+                subject,
+                0,
+                subject.len(),
+                Some(&mut r1),
+                ONIG_OPTION_NONE,
+                &mut light_mp,
+            );
+            let b = onig_search_with_param(
+                &re,
+                subject,
+                0,
+                subject.len(),
+                Some(&mut r2),
+                ONIG_OPTION_NONE,
+                &mut full_mp,
+            );
+            assert_eq!(a, Ok(expected), "n={n} match");
+            assert_eq!(a, b, "n={n} match vs full");
+            assert_eq!((&r1.beg, &r1.end), (&r2.beg, &r2.end), "n={n} spans");
+            let pos = expected.unwrap() as isize;
+            assert!(r1.beg.iter().all(|&x| x == pos));
+            assert!(r1.end.iter().all(|&x| x == pos + 1));
+        }
+
+        // Mismatch immediately after match must clear all n+1 slots to NOTPOS.
+        assert_eq!(
+            onig_search_with_param(
+                &re,
+                b"zzz",
+                0,
+                3,
+                Some(&mut r1),
+                ONIG_OPTION_NONE,
+                &mut light_mp
+            ),
+            Ok(None)
+        );
+        check_all_notpos(&r1, n, &format!("n={n} miss after match"));
+
+        // Re-populate r1, then check out-of-range, backward search, partial range, and invalid UTF-8.
+        assert_eq!(
+            onig_search_with_param(
+                &re,
+                b"xxa",
+                0,
+                3,
+                Some(&mut r1),
+                ONIG_OPTION_NONE,
+                &mut light_mp
+            ),
+            Ok(Some(2))
+        );
+        assert_eq!(
+            onig_search_with_param(
+                &re,
+                b"xxa",
+                4,
+                3,
+                Some(&mut r1),
+                ONIG_OPTION_NONE,
+                &mut light_mp
+            ),
+            Ok(None)
+        );
+        check_all_notpos(&r1, n, &format!("n={n} out of range"));
+
+        assert_eq!(
+            onig_search_with_param(
+                &re,
+                b"xxa",
+                0,
+                3,
+                Some(&mut r1),
+                ONIG_OPTION_NONE,
+                &mut light_mp
+            ),
+            Ok(Some(2))
+        );
+        assert_eq!(
+            onig_search_with_param(
+                &re,
+                b"\x80a",
+                0,
+                2,
+                Some(&mut r1),
+                ONIG_OPTION_CHECK_VALIDITY_OF_STRING,
+                &mut light_mp,
+            ),
+            Err(ONIGERR_INVALID_WIDE_CHAR_VALUE)
+        );
+        check_all_notpos(&r1, n, &format!("n={n} invalid utf8 error"));
+
+        // Backward search match & mismatch.
+        assert_eq!(
+            onig_search_with_param(
+                &re,
+                b"xxa",
+                3,
+                0,
+                Some(&mut r1),
+                ONIG_OPTION_NONE,
+                &mut light_mp
+            ),
+            Ok(Some(2))
+        );
+        assert_eq!(
+            onig_search_with_param(
+                &re,
+                b"xxx",
+                3,
+                0,
+                Some(&mut r1),
+                ONIG_OPTION_NONE,
+                &mut light_mp
+            ),
+            Ok(None)
+        );
+        check_all_notpos(&r1, n, &format!("n={n} backward miss"));
+
+        // Partial forward range (match then mismatch).
+        assert_eq!(
+            onig_search_with_param(
+                &re,
+                b"axb",
+                0,
+                2,
+                Some(&mut r1),
+                ONIG_OPTION_NONE,
+                &mut light_mp
+            ),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            onig_search_with_param(
+                &re,
+                b"xxa",
+                0,
+                2,
+                Some(&mut r1),
+                ONIG_OPTION_NONE,
+                &mut light_mp
+            ),
+            Ok(None)
+        );
+        check_all_notpos(&r1, n, &format!("n={n} partial range miss"));
+    }
+
+    // Anchored 160-group patterns (`\A`, `\z`, `$`), map-optimized 160-group, optional group
+    // (must NOT skip clear), and consecutive `MemStartPush` / `MemEnd` with fused jumps.
+    let open160 = "(".repeat(160);
+    let close160 = ")".repeat(160);
+    let anchored_pats = [
+        format!(r"\A{open160}a{close160}"),
+        format!(r"{open160}a{close160}\z"),
+        format!(r"{open160}a{close160}$"),
+        format!(r"{open160}[ab]{close160}"),
+        format!(r"{open160}a{close160}(b)?"),
+        format!(r"(?:{open160}a{close160}|c)d"),
+        format!(r"{open160}a{close160}+"),
+        format!(r"(?:{open160}a{close160})+x"),
+    ];
+    let subjects: &[&[u8]] = &[
+        b"a", b"ab", b"xxa", b"xxa\n", b"xxab", b"xxad", b"xxcd", b"aaax", b"zzz", b"",
+    ];
+    for pat in &anchored_pats {
+        let re = compile(pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let mut light = Scratch::new();
+        let mut full = Scratch::new();
+        full.force_full();
+        for &subject in subjects {
+            let got = search(&re, &mut light, subject, 0);
+            let want = search(&re, &mut full, subject, 0);
+            assert_eq!(
+                got,
+                want,
+                "mismatch for len={} on {:?}",
+                pat.len(),
+                subject.escape_ascii().to_string()
+            );
+            if got == Ok(None) {
+                for i in 0..light.len() {
+                    assert_eq!(light.span(i), None, "stale span at group {i}");
+                }
+            }
+        }
+    }
+}

@@ -98,10 +98,18 @@ impl Region {
     /// there are none then.
     #[inline]
     pub(crate) fn resize_clear(&mut self, n: usize) -> Result<(), i32> {
+        self.ensure_len(n)?;
+        self.clear();
+        Ok(())
+    }
+
+    /// Ensures `beg` and `end` have length `n` without clearing entries (used when `one_pass` with
+    /// `all_groups_set()` will overwrite every slot on match or clear on every other exit).
+    #[inline]
+    pub(crate) fn ensure_len(&mut self, n: usize) -> Result<(), i32> {
         if self.beg.len() != n || self.end.len() != n {
             self.resize(n)?;
         }
-        self.clear();
         Ok(())
     }
 
