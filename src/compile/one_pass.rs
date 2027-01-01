@@ -1,7 +1,7 @@
 //! What `exec::one_pass` has to know of a program: `Program::one_pass`.
 
 use core::sync::atomic::{
-    AtomicBool, AtomicU32,
+    AtomicU32, AtomicU8,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -113,21 +113,26 @@ impl Mode {
 /// store. So each word goes from 0 to one other value, which depends on the program alone, and
 /// nothing else is ever stored there: a late store repeats what is there, and takes nothing back.
 ///
-/// * `is_used`: false -> true, by a search in a short text that has seen neither this nor `how`.
+/// * `uses`: `0 -> .. -> WARM`, monotonically raised by searches in short texts that have seen
+///   `how == NEW`, or set to `WARM` when a short search backtracks heavily.
 /// * `how`: `NEW` -> `NO`, or -> `YES` with all that belongs to it, by a later search or one in a
-///   longer text, whether that sees `is_used` or not.
+///   longer text, whether that sees `uses` or not.
 /// * `start`: `NEW` -> `LOOKED`, or -> `LOOKED | FIRST` with all that belongs to it, by a thread that
 ///   has seen or found `how`. Before that it stores the words of `first`, each of which has one value
 ///   too.
+/// * `known`: `NEW` -> `KNOWN_NONE`, or -> `KNOWN_SOME + from`, by a thread that asks `known_from`.
 ///
 /// A thread that does not see a store yet does the same work again, or goes without the light
 /// matcher for one more search.
 #[derive(Debug, Default)]
 pub(crate) struct Found {
-    is_used: AtomicBool,
+    /// Progress toward `WARM` across short searches before `how` is looked for.
+    uses: AtomicU8,
     how: AtomicU32,
     /// What is known of `First`.
     start: AtomicU32,
+    /// What `Program::known_from` says: `NEW`, `KNOWN_NONE`, or `KNOWN_SOME + from`.
+    known: AtomicU32,
     /// The sets of `First`, if `start` has `FIRST`: written before that.
     first: [AtomicSet; 2],
 }
@@ -200,6 +205,16 @@ impl Found {
     const FIRST: u32 = 2;
     const AT_END: [u32; 2] = [4, 8];
     const LINE: u32 = 16;
+
+    // of `known`
+    const KNOWN_NONE: u32 = 1;
+    const KNOWN_SOME: u32 = 2;
+
+    // of `uses`
+    /// Cumulative short-search work (in ~2-byte units) before `look_for_one_pass` runs.
+    const WARM: u8 = 128;
+    /// Minimum progress per short search (so texts < 128 bytes analyze on search #3).
+    const MIN_STEP: u8 = 43;
 }
 
 impl Clone for Found {
@@ -378,10 +393,26 @@ impl Program {
     /// The mode, for the tools.
     #[doc(hidden)]
     pub fn how(&self) -> &'static str {
-        match self.only_one_pass().or_else(|| self.only_light()) {
+        match self
+            .only_one_pass()
+            .or_else(|| self.only_light().map(|(one, _, _)| one))
+        {
             None => "none",
             Some(one) => ["NONE", "SOME", "ALL"][usize::from(one.mode())],
         }
+    }
+
+    /// Whether `look_for_one_pass` has not yet populated `how`.
+    #[inline(always)]
+    pub(crate) fn is_one_pass_new(&self) -> bool {
+        self.one_pass.how.load(Relaxed) == Found::NEW
+    }
+
+    /// Marks the program warm so the next search runs `look_for_one_pass` immediately.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn warm_up_one_pass(&self) {
+        self.one_pass.uses.fetch_max(Found::WARM, Relaxed);
     }
 
     /// Whether what the optimization finds is where a match starts.
@@ -398,16 +429,31 @@ impl Program {
     fn look_for_one_pass(&self, len: usize) -> u32 {
         let found = if self.literal != Literal::No {
             Found::NO
-        } else if len <= SHORT && !self.one_pass.is_used.load(Relaxed) {
-            #[cfg(test)]
-            tests::hold_up();
-            self.one_pass.is_used.store(true, Relaxed);
+        } else if len <= SHORT && {
+            let n = self.one_pass.uses.load(Relaxed);
+            if n < Found::WARM {
+                let step = (len >> 1)
+                    .clamp(usize::from(Found::MIN_STEP), usize::from(Found::WARM - 1))
+                    as u8;
+                let next = n.saturating_add(step);
+                #[cfg(test)]
+                tests::hold_up();
+                self.one_pass.uses.fetch_max(next, Relaxed);
+                next < Found::WARM
+            } else {
+                false
+            }
+        } {
             return Found::NEW;
         } else {
-            match self.only_one_pass().or_else(|| self.only_light()) {
+            let analysed = self
+                .only_one_pass_with_lack()
+                .map(|(one, lack)| (one, lack, false))
+                .or_else(|| self.only_light());
+            match analysed {
                 None => Found::NO,
-                Some(one) => {
-                    let lack = u32::from(self.can_lack()) * Found::CAN_LACK;
+                Some((one, lack, nested)) => {
+                    let lack = u32::from(lack) * Found::CAN_LACK;
                     // these two do not say where, but what the others do not
                     let anchor = self.anchor & !(ANCR_LOOK_BEHIND | ANCR_PREC_READ_NOT);
                     let is_first = self.options & ONIG_OPTION_FIND_LONGEST == 0;
@@ -428,7 +474,7 @@ impl Program {
                         | if is_one_char { Found::ONE_CHAR } else { 0 }
                         | if is_near { Found::NEAR } else { 0 }
                         | if is_to_end { Found::TO_END } else { 0 }
-                        | if self.is_nested() { Found::NESTED } else { 0 }
+                        | if nested { Found::NESTED } else { 0 }
                         | lack
                 }
             }
@@ -439,7 +485,7 @@ impl Program {
         found
     }
 
-    /// `OnePass::can_lack`.
+    /// `OnePass::can_lack`: whether an operation is counted by the optimization.
     ///
     /// An operation is only listed as counted if it takes nothing, or what the optimization counts
     /// for it. To list one as not counted can only cost time.
@@ -451,9 +497,10 @@ impl Program {
     ///   can what a back reference that ignores case takes. In what is called one takes nothing
     ///   while its group has started again and not ended, or more after a call in it. That is seen to
     ///   be needed for the back references only: for the calls it is the safe side.
-    fn can_lack(&self) -> bool {
+    #[inline(always)]
+    fn is_op_counted(op: &Op) -> bool {
         // without a `_`, so that a new operation has to be put in its place
-        let is_counted = |op: &Op| match op {
+        match op {
             Op::Str { .. }
             | Op::Str1 { .. }
             | Op::Str2 { .. }
@@ -544,8 +591,7 @@ impl Program {
             | Op::StepBackNext
             | Op::CalloutContents { .. }
             | Op::CalloutName { .. } => false,
-        };
-        self.lacks_else || !self.ops.iter().all(is_counted)
+        }
     }
 
     /// `look_for_first`, noted.
@@ -572,7 +618,7 @@ impl Program {
             {
                 (second.set, second.at_end) = (ANY, true);
             }
-            true
+            !(first.is_any() && second.is_any() && second.at_end)
         });
         let is_group = |op: &&Op| matches!(op, Op::MemStart { .. } | Op::MemStartPush { .. });
         let of_line = matches!(
@@ -685,6 +731,10 @@ impl Program {
     /// * if the first way cannot fail any more after its first operation, up to the end of the
     ///   pattern or of an atomic group, after which it is not come back to.
     pub fn only_one_pass(&self) -> Option<OnePass> {
+        self.only_one_pass_with_lack().map(|(one, _)| one)
+    }
+
+    fn only_one_pass_with_lack(&self) -> Option<(OnePass, bool)> {
         const OTHER_OPTIONS: OnigOptionType = NOT_FIRST_MATCH
             | ONIG_OPTION_NOTBOL
             | ONIG_OPTION_NOTEOL
@@ -700,6 +750,7 @@ impl Program {
         }
         let mut room = 0;
         let mut has_ways = false;
+        let mut lack = self.lacks_else;
         // A table can lead into a loop past its push. The first character may then fail, unless
         // the next byte has decided already.
         let mut has_table = false;
@@ -708,12 +759,14 @@ impl Program {
         for (i, op) in self.ops.iter().enumerate().rev() {
             // it leaves no choice, and there is nothing to note for it
             if is_test(op) && !matches!(op, Op::BackrefCheck { .. }) {
+                debug_assert!(Self::is_op_counted(op));
                 continue;
             }
             look.start_again();
             if !self.is_decided(i, &mut look) {
                 return None;
             }
+            lack |= !Self::is_op_counted(op);
             has_table |= matches!(op, Op::PushTable { .. });
             has_loop_by_character |= look.is_loop_by_character;
             room = room.max(look.room);
@@ -740,11 +793,12 @@ impl Program {
         } else {
             Mode::NONE
         };
-        Some(OnePass::of(u8::try_from(room + 2).ok()?, mode, 0))
+        Some((OnePass::of(u8::try_from(room + 2).ok()?, mode, 0), lack))
     }
 
-    /// Whether all operations are ones that `exec::one_pass` can come back from: `Mode::ALL`.
-    fn only_light(&self) -> Option<OnePass> {
+    /// Whether all operations are ones that `exec::one_pass` can come back from: `Mode::ALL`,
+    /// together with `can_lack` and `is_nested`.
+    fn only_light(&self) -> Option<(OnePass, bool, bool)> {
         const OTHER_OPTIONS: OnigOptionType = NOT_FIRST_MATCH & !ONIG_OPTION_FIND_LONGEST
             | ONIG_OPTION_NOTBOL
             | ONIG_OPTION_NOTEOL
@@ -760,7 +814,9 @@ impl Program {
             return None;
         }
         let mut room = 1;
-        for op in &self.ops {
+        let mut lack = self.lacks_else;
+        let mut nested = false;
+        for (i, op) in self.ops.iter().enumerate() {
             match op {
                 Op::PushLoop { follow, .. }
                 | Op::PushOrJumpLoop { follow, .. }
@@ -782,7 +838,19 @@ impl Program {
                     room = room.max(first.room).max(OTHER_ROOM + 1);
                 }
                 Op::PushLazy { lazy, .. } => room = room.max(lazy.first.room),
-                op if is_test(op) => {}
+                op if is_test(op) => {
+                    debug_assert!(Self::is_op_counted(op));
+                }
+                Op::Call { .. } => {
+                    nested = true;
+                    lack = true;
+                }
+                Op::PushIfPeekNext { .. } => {
+                    nested |= matches!(
+                        self.ops.get(i + 1),
+                        Some(Op::PushSet { other: Some(_), .. })
+                    );
+                }
                 Op::End
                 | Op::CheckPosition {
                     kind: CheckPositionType::SearchStart,
@@ -803,12 +871,10 @@ impl Program {
                 | Op::Push { .. }
                 | Op::PushStr1 { .. }
                 | Op::PushTable { .. }
-                | Op::PushIfPeekNext { .. }
                 | Op::PushOrJumpExact1 { .. }
                 | Op::PushOrJumpMem { .. }
                 | Op::Repeat { .. }
                 | Op::RepeatInc { .. }
-                | Op::Call { .. }
                 | Op::Return
                 | Op::MemEndRec { .. }
                 | Op::MemEndPushRec { .. }
@@ -820,7 +886,7 @@ impl Program {
                 | Op::StepBackStart { remaining: 0, .. }
                 | Op::Fail
                 | Op::EmptyCheckStart { .. }
-                | Op::EmptyCheckEnd { .. } => {}
+                | Op::EmptyCheckEnd { .. } => lack |= !Self::is_op_counted(op),
                 op if is_keep(op) && self.options & ONIG_OPTION_FIND_LONGEST == 0 => {}
                 _ => return None,
             }
@@ -830,21 +896,11 @@ impl Program {
         } else {
             0
         };
-        Some(OnePass::of(u8::try_from(room + 2).ok()?, Mode::ALL, most))
-    }
-
-    /// `OnePass::is_nested`.
-    fn is_nested(&self) -> bool {
-        self.ops.iter().enumerate().any(|(i, op)| match op {
-            Op::Call { .. } => true,
-            Op::PushIfPeekNext { .. } => {
-                matches!(
-                    self.ops.get(i + 1),
-                    Some(Op::PushSet { other: Some(_), .. })
-                )
-            }
-            _ => false,
-        })
+        Some((
+            OnePass::of(u8::try_from(room + 2).ok()?, Mode::ALL, most),
+            lack,
+            nested,
+        ))
     }
 
     /// How long a match can be, for a program of a few strings that are alternatives. C pushes no
@@ -891,7 +947,32 @@ impl Program {
     /// not be seen. For a group whose start is pushed, a failure restores both ends, or the match
     /// goes on in the group and sets the end again. The others start before the first choice,
     /// where every match comes through, and the operation is after that.
+    #[inline(always)]
     pub(crate) fn known_from(&self) -> Option<usize> {
+        let mut found = self.one_pass.known.load(Relaxed);
+        if found == Found::NEW {
+            found = self.note_known();
+        }
+        (found >= Found::KNOWN_SOME).then(|| (found - Found::KNOWN_SOME) as usize)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_known(&self) -> u32 {
+        let found = match self.compute_known_from() {
+            Some(from) => u32::try_from(from)
+                .ok()
+                .and_then(|f| f.checked_add(Found::KNOWN_SOME))
+                .unwrap_or(Found::KNOWN_NONE),
+            None => Found::KNOWN_NONE,
+        };
+        #[cfg(test)]
+        tests::hold_up();
+        self.one_pass.known.store(found, Relaxed);
+        found
+    }
+
+    fn compute_known_from(&self) -> Option<usize> {
         if self.options & ONIG_OPTION_FIND_LONGEST != 0 {
             return None;
         }
@@ -1076,17 +1157,22 @@ impl Program {
         let all = self.all_starts(a, MOST_LOOKED_AT, look.depth);
         look.room = look.room.max(all.room);
         // what the ways from the push itself can start with
+        let is_known = all.is_known && other.is_known;
         look.last = Some((
             a.wrapping_sub(1),
             Starts {
-                set: core::array::from_fn(|w| all.set[w] | other.set[w]),
+                set: if is_known {
+                    core::array::from_fn(|w| all.set[w] | other.set[w])
+                } else {
+                    [0; BITSET_REAL_SIZE]
+                },
                 at_end: all.at_end || other.at_end,
                 has_group: all.has_group || other.has_group,
-                is_known: all.is_known && other.is_known,
+                is_known,
                 room: all.room.max(other.room),
             },
         ));
-        if all.is_known && other.is_known && (peeks || !all.has_group) {
+        if is_known && (peeks || !all.has_group) {
             let in_common = (0..BITSET_REAL_SIZE).any(|w| all.set[w] & other.set[w] != 0);
             if !in_common && !(all.at_end && other.at_end) {
                 look.has_ways |= !peeks;
@@ -1295,25 +1381,28 @@ impl Program {
         let len = self.ops.len();
         let (depth_before, had_group) = (look.depth, look.has_group);
         // round for the next on a way, so that only those with a choice recurse
+        let newline = |has_group| Start {
+            set: only(b'\n'),
+            at_end: true,
+            op: None,
+            has_group,
+            at: None,
+        };
         let all_ok = loop {
             let (Some(op), Some(now)) = (self.ops.get(at), look.left.checked_sub(1)) else {
                 break false;
             };
             look.left = now;
             let depth = look.depth;
-            let mut newline = Start {
-                set: only(b'\n'),
-                at_end: true,
-                op: None,
-                has_group: look.has_group,
-                at: None,
-            };
             break match *op {
-                Op::EndLine | Op::SemiEndBuf => f(newline),
-                Op::EndBuf => {
-                    newline.set = BitSet::default();
-                    f(newline)
-                }
+                Op::EndLine | Op::SemiEndBuf => f(newline(look.has_group)),
+                Op::EndBuf => f(Start {
+                    set: BitSet::default(),
+                    at_end: true,
+                    op: None,
+                    has_group: look.has_group,
+                    at: None,
+                }),
                 // tests that take nothing: with them it is no more that can match
                 Op::WordBoundary { .. }
                 | Op::NoWordBoundary { .. }
@@ -1392,7 +1481,7 @@ impl Program {
                 }
                 Op::AnyCharStar { .. } => {
                     look.push(1);
-                    let mut first = newline.but_or(None);
+                    let mut first = newline(look.has_group).but_or(None);
                     first.at_end = false;
                     first.at = Some(at);
                     if !f(first) {
@@ -1403,7 +1492,7 @@ impl Program {
                 }
                 // it fails at a newline, before it has pushed anything, unless that is `c`
                 Op::AnyCharStarPeekNext { c } => {
-                    let first = newline.but_or(Some(c));
+                    let first = newline(look.has_group).but_or(Some(c));
                     f(first)
                 }
                 Op::Push { addr }
@@ -1464,10 +1553,10 @@ impl Program {
                     at: Some(at),
                 }),
                 Op::AnyChar => {
-                    newline.at_end = false;
-                    newline = newline.but_or(None);
-                    newline.at = Some(at);
-                    f(newline)
+                    let mut first = newline(look.has_group).but_or(None);
+                    first.at_end = false;
+                    first.at = Some(at);
+                    f(first)
                 }
                 ref op => first_bytes(op).is_some_and(|set| {
                     f(Start {
@@ -1654,28 +1743,39 @@ mod tests {
         onig_new(pattern.as_bytes(), 0, Encoding::Utf8, syntax, 0).unwrap()
     }
 
-    /// All that threads can have left there but for `is_used`, which is only a hint.
-    fn found(re: &Regex) -> (u32, u32, [BitSet; 2]) {
+    /// All that threads can have left there but for `uses`, which is only a hint.
+    fn found(re: &Regex) -> (u32, u32, u32, [BitSet; 2]) {
         let Found {
-            how, start, first, ..
+            how,
+            start,
+            known,
+            first,
+            ..
         } = &re.one_pass;
         let sets = first
             .each_ref()
             .map(|set| set.each_ref().map(|w| w.load(Relaxed)));
-        (how.load(Relaxed), start.load(Relaxed), sets)
+        (
+            how.load(Relaxed),
+            start.load(Relaxed),
+            known.load(Relaxed),
+            sets,
+        )
     }
 
     /// What a thread does with a program, and how it is held up: at its store until all that
     /// follow have done theirs, or not at all.
     type Step = (fn(&Regex), bool);
 
-    const STEPS: [Step; 6] = [
+    const STEPS: [Step; 8] = [
         (short_search, true),
         (short_search, false),
         (long_search, true),
         (long_search, false),
         (look_for_first, true),
         (look_for_first, false),
+        (look_for_known, true),
+        (look_for_known, false),
     ];
 
     fn short_search(re: &Regex) {
@@ -1690,23 +1790,29 @@ mod tests {
         re.first_of_attempts();
     }
 
+    fn look_for_known(re: &Regex) {
+        re.known_from();
+    }
+
     /// A program, what it has to come to, and what it has come to so far.
     struct Watched {
         re: Regex,
-        want: (u32, u32, [BitSet; 2]),
-        so_far: core::cell::Cell<(u32, u32)>,
+        want: (u32, u32, u32, [BitSet; 2]),
+        so_far: core::cell::Cell<(u32, u32, u32)>,
     }
 
     impl Watched {
         /// Each word is as it was, or has gone from nothing to its one value.
         fn check(&self, order: usize) {
-            let (how, start, _) = found(&self.re);
-            let before = self.so_far.replace((how, start));
+            let (how, start, known, _) = found(&self.re);
+            let before = self.so_far.replace((how, start, known));
             let is_good =
                 |before, now, want| now == want || now == Found::NEW && before == Found::NEW;
             assert!(
-                is_good(before.0, how, self.want.0) && is_good(before.1, start, self.want.1),
-                "{order}: {before:x?}, then {how:x} {start:x}"
+                is_good(before.0, how, self.want.0)
+                    && is_good(before.1, start, self.want.1)
+                    && is_good(before.2, known, self.want.2),
+                "{order}: {before:x?}, then {how:x} {start:x} {known:x}"
             );
         }
     }
@@ -1742,14 +1848,15 @@ mod tests {
         let (patterns, n) = if cfg!(miri) {
             (&patterns[..1], 2)
         } else {
-            (&patterns[..], 5)
+            (&patterns[..], 4)
         };
         for pattern in patterns {
             let done = regex(pattern);
             done.one_pass(LONG);
             done.first_of_attempts();
+            done.known_from();
             let want = found(&done);
-            assert!(want.0 != Found::NEW && want.1 != Found::NEW);
+            assert!(want.0 != Found::NEW && want.1 != Found::NEW && want.2 != Found::NEW);
             for order in 0..STEPS.len().pow(n) {
                 let x = Rc::new(Watched {
                     re: regex(pattern),
@@ -1759,6 +1866,7 @@ mod tests {
                 go(&x, order, n);
                 x.re.one_pass(LONG);
                 x.re.first_of_attempts();
+                x.re.known_from();
                 assert_eq!(found(&x.re), want, "{pattern} {order}");
             }
         }
@@ -1849,7 +1957,7 @@ mod tests {
                         });
                     }
                 });
-                let (how, start, _) = found(&re);
+                let (how, start, _, _) = found(&re);
                 assert!(how & Found::YES != 0, "{threads} {round} {how:x}");
                 assert!(start == Found::NEW || start & Found::FIRST != 0);
                 assert!(re.one_pass(1).is_some() && re.first_of_attempts().is_some());

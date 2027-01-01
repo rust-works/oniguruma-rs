@@ -27,8 +27,8 @@ fn is_lead(c: u8) -> bool {
     c & 0xc0 != 0x80
 }
 
-#[inline]
-pub(super) fn mbc_enc_len(c: u8) -> usize {
+#[inline(always)]
+pub(crate) fn mbc_enc_len(c: u8) -> usize {
     usize::from(ENC_LEN_UTF8[usize::from(c)])
 }
 

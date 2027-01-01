@@ -53,7 +53,7 @@ pub(super) struct MatchArg<'a> {
 #[derive(Default)]
 pub(super) struct Now {
     /// How many more backtracks the limits allow.
-    backtracks_left: u64,
+    pub(super) backtracks_left: u64,
     /// See `Entry`.
     extra: usize,
     keep: usize,
@@ -982,14 +982,22 @@ fn run<const UTF8: bool>(
                     let c = *c;
                     pc = pc.wrapping_add(1);
                     while s < right_range {
-                        if c == byte(str, s) {
+                        let b = byte(str, s);
+                        if c == b {
                             push_alt!(pc.addr(), s);
                         }
-                        let n = enc.mbc_enc_len(str, s);
-                        if s + n > right_range || enc.is_mbc_newline(str, s, end) {
-                            break 'fail;
+                        if !UTF8 || b < 0x80 {
+                            if b == b'\n' {
+                                break 'fail;
+                            }
+                            s += 1;
+                        } else {
+                            let n = enc.mbc_enc_len_byte(b);
+                            if s + n > right_range {
+                                break 'fail;
+                            }
+                            s += n;
                         }
-                        s += n;
                     }
                     continue 'vm;
                 }
@@ -998,14 +1006,19 @@ fn run<const UTF8: bool>(
                     let c = *c;
                     pc = pc.wrapping_add(1);
                     while s < right_range {
-                        if c == byte(str, s) {
+                        let b = byte(str, s);
+                        if c == b {
                             push_alt!(pc.addr(), s);
                         }
-                        let n = enc.mbc_enc_len(str, s);
-                        if n > 1 && s + n > right_range {
-                            break 'fail;
+                        if !UTF8 || b < 0x80 {
+                            s += 1;
+                        } else {
+                            let n = enc.mbc_enc_len_byte(b);
+                            if n > 1 && s + n > right_range {
+                                break 'fail;
+                            }
+                            s += n;
                         }
-                        s += n;
                     }
                     continue 'vm;
                 }
@@ -2468,7 +2481,7 @@ pub(super) fn step_cclass_not(
     } else if c < 0x80 {
         Some(s + 1)
     } else {
-        Some(s + enc.mbc_enc_len(str, s))
+        Some(s + enc.mbc_enc_len_byte(c))
     }
 }
 
@@ -2610,6 +2623,61 @@ pub(super) fn chars(
         (s, n)
     }
 
+    #[inline(always)]
+    fn scan_any(str: &[u8], mut s: usize, right_range: usize, stop: Option<u8>) -> (usize, usize) {
+        let str = str.get(..right_range).unwrap_or(str);
+        let mut n = 0;
+        if let Some(rest) = str.get(s..) {
+            if rest.len() >= 16 {
+                let (done, count) = crate::simd::scan_utf8_any(rest, stop);
+                s += done;
+                n += count;
+            }
+        }
+        while let Some(rest @ &[a, ..]) = str.get(s..) {
+            let len = if a < 0x80 {
+                if Some(a) == stop {
+                    break;
+                }
+                1
+            } else {
+                match *rest {
+                    [0xc0..=0xdf, 0x80..=0xbf, ..] => 2,
+                    [0xe0..=0xef, 0x80..=0xbf, 0x80..=0xbf, ..] => 3,
+                    [0xf0..=0xf4, 0x80..=0xbf, 0x80..=0xbf, 0x80..=0xbf, ..] => 4,
+                    _ => break,
+                }
+            };
+            s += len;
+            n += 1;
+        }
+        (s, n)
+    }
+
+    #[inline(always)]
+    fn scan_not(str: &[u8], mut s: usize, right_range: usize, bs: &BitSet) -> (usize, usize) {
+        let str = str.get(..right_range).unwrap_or(str);
+        let mut n = 0;
+        while let Some(rest @ &[a, ..]) = str.get(s..) {
+            if bitset_at(bs, u32::from(a)) {
+                break;
+            }
+            let len = if a < 0x80 {
+                1
+            } else {
+                match *rest {
+                    [0xc0..=0xdf, 0x80..=0xbf, ..] => 2,
+                    [0xe0..=0xef, 0x80..=0xbf, 0x80..=0xbf, ..] => 3,
+                    [0xf0..=0xf4, 0x80..=0xbf, 0x80..=0xbf, 0x80..=0xbf, ..] => 4,
+                    _ => break,
+                }
+            };
+            s += len;
+            n += 1;
+        }
+        (s, n)
+    }
+
     if enc != Encoding::Utf8 {
         return (s, 0);
     }
@@ -2617,24 +2685,44 @@ pub(super) fn chars(
         return (s, 0);
     };
     match body {
-        Op::AnyCharStar { .. } | Op::AnyCharMlStar { .. } | Op::AnyChar | Op::AnyCharMl => {
-            scan(str, s, right_range, ascii, |_, _| true)
-        }
+        Op::AnyCharStar { .. } | Op::AnyChar => scan_any(str, s, right_range, Some(b'\n')),
+        Op::AnyCharMlStar { .. } | Op::AnyCharMl => scan_any(str, s, right_range, None),
         Op::CClassMix { mb, .. } | Op::CClassMb { mb } => {
             scan(str, s, right_range, ascii, |_, code| mb.contains(code))
         }
         Op::CClassMixNot { mb, .. } | Op::CClassMbNot { mb } => {
             scan(str, s, right_range, ascii, |_, code| !mb.contains(code))
         }
-        Op::CClassNot { bs, .. } => scan(str, s, right_range, ascii, |lead, _| {
-            !bitset_at(bs, u32::from(lead))
-        }),
+        Op::CClassNot { bs, .. } => {
+            if *bs == [0; BITSET_REAL_SIZE] {
+                scan_any(str, s, right_range, None)
+            } else if let Some(stop) = only_byte(bs).filter(|&b| b < 0x80) {
+                scan_any(str, s, right_range, Some(stop))
+            } else {
+                scan_not(str, s, right_range, bs)
+            }
+        }
         Op::Word { .. } => scan(str, s, right_range, ascii, |_, code| enc.is_code_word(code)),
         Op::NoWord => scan(str, s, right_range, ascii, |_, code| {
             !enc.is_code_word(code)
         }),
         _ => (s, 0),
     }
+}
+
+/// If `set` has exactly one bit set, returns that byte.
+#[inline]
+fn only_byte(set: &BitSet) -> Option<u8> {
+    let mut found = None;
+    for (w, &bits) in set.iter().enumerate() {
+        if bits != 0 {
+            if found.is_some() || bits & (bits - 1) != 0 {
+                return None;
+            }
+            found = Some((w as u8) * 32 + bits.trailing_zeros() as u8);
+        }
+    }
+    found
 }
 
 /// The start of the character that ends at `p`, one that `chars` has passed.
@@ -2675,15 +2763,28 @@ pub(super) fn last_char(
     }
 
     // Further away, for the bytes that start a character and that there are fewer of: those that
-    // come after the one that follows the loop, or those that it starts with.
+    // come after the one that follows the loop, or those that it starts with. In clean UTF-8
+    // (which `STK_ALT_RUN_CHARS`/`RUN_CHARS` guarantees), lead bytes `0xc0..=0xf4` only appear at
+    // character starts, so sparse non-ASCII sets can use SIMD too.
     let starts = |set: &BitSet| {
         let mut set = *set;
         set[4..6].fill(0);
-        (set[6..] == [0; 2]).then_some(set)
+        set[7] &= 0x001f_ffff;
+        let mb = set[6].count_ones() + set[7].count_ones();
+        (mb <= 4).then_some(set)
+    };
+    let weight = |set: &BitSet| {
+        let ascii: u32 = set[..4].iter().map(|w| w.count_ones()).sum();
+        let mb = set[6].count_ones() + set[7].count_ones();
+        ascii + mb * 4
     };
     let after = then.and_then(starts);
-    let Some(set) = after.or_else(|| starts(&follow.set)) else {
-        loop {
+    let first = starts(&follow.set);
+    let (use_after, set) = match (after, first) {
+        (Some(a), Some(f)) if weight(&a) <= weight(&f) => (true, a),
+        (_, Some(f)) => (false, f),
+        (Some(a), None) => (true, a),
+        (None, None) => loop {
             if can(p) {
                 return (Some(p), n);
             }
@@ -2692,19 +2793,31 @@ pub(super) fn last_char(
                 return (None, n);
             }
             p = char_before(str, p);
-        }
+        },
     };
-    let starts_in = |t: &[u8]| t.iter().filter(|&&c| c & 0xc0 != 0x80).count();
+    let starts_in = |t: &[u8]| {
+        t.iter()
+            .map(|&c| usize::from((c as i8) >= -64))
+            .sum::<usize>()
+    };
     // the places from `p` on have been passed, except `p` itself
     if can(p) {
         return (Some(p), n);
     }
     n += 1;
+    if set == [0; BITSET_REAL_SIZE] {
+        return (None, n + starts_in(&str[lo..p]));
+    }
+    let single = only_byte(&set);
+    let rfind_in = |hay: &[u8]| match single {
+        Some(c) => crate::simd::rfind_byte(c, hay),
+        None => crate::simd::rfind(&set, hay),
+    };
     while p > lo {
-        let found = if after.is_some() {
-            crate::simd::rfind(&set, &str[lo + 1..=p]).map(|q| char_before(str, lo + 1 + q))
+        let found = if use_after {
+            rfind_in(&str[lo + 1..=p]).map(|q| char_before(str, lo + 1 + q))
         } else {
-            crate::simd::rfind(&set, &str[lo..p]).map(|q| lo + q)
+            rfind_in(&str[lo..p]).map(|q| lo + q)
         };
         let Some(q) = found else {
             return (None, n + starts_in(&str[lo..p]));

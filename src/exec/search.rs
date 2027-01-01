@@ -32,31 +32,59 @@ fn slow_search(
     None
 }
 
+/// What C's `slow_search_backward` finds: the last character head at `text_start` or before it,
+/// not before `text` (nor `adjust_text` after the first step), where `target` is.
+///
+/// Not C's algorithm, which steps back one character at a time. In UTF-8, `left_adjust_char_head`
+/// skips only continuation bytes (`0x80..=0xbf`) above `adjust_text`, so any match whose first
+/// byte is a lead byte is already a character head; one starting with a continuation byte can
+/// only be at `text_start` or `adjust_text`.
 fn slow_search_backward(
     enc: Encoding,
     target: &[u8],
+    pair: (u8, u8),
     str: &[u8],
     text: usize,
     adjust_text: usize,
     text_start: usize,
 ) -> Option<usize> {
-    let s = str.len() as isize - target.len() as isize;
-    let mut s = if s > text_start as isize {
+    let max_s = str.len().checked_sub(target.len())?;
+    let mut s = if max_s > text_start {
         text_start
-    } else if s < 0 {
-        return None;
     } else {
-        enc.left_adjust_char_head(str, adjust_text, s as usize)
+        enc.left_adjust_char_head(str, adjust_text, max_s)
     };
-    loop {
-        if s < text {
-            return None;
-        }
-        if str.get(s..).is_some_and(|t| t.starts_with(target)) {
-            return Some(s);
-        }
-        s = onigenc_get_prev_char_head(enc, str, adjust_text, s)?;
+    if s < text {
+        return None;
     }
+    // Check `s` first: when `max_s > text_start`, `text_start` is not left-adjusted and may be a
+    // continuation byte or before `adjust_text`.
+    if simd::starts_with(&str[s..], target) {
+        return Some(s);
+    }
+    s = onigenc_get_prev_char_head(enc, str, adjust_text, s)?;
+    if s < text {
+        return None;
+    }
+    let low = text.max(adjust_text);
+    if enc == Encoding::Utf8 && target[0] & 0xc0 == 0x80 {
+        return (low == adjust_text && simd::starts_with(&str[adjust_text..], target))
+            .then_some(adjust_text);
+    }
+    let places = s - low + 1;
+    let hay = &str[low..s + target.len()];
+    let at = if places <= WORD {
+        rfind_exact_near(target, hay, places)?
+    } else if let (&[c], Some(near)) = (target, hay.last_chunk()) {
+        // it often is one of the last few bytes
+        match last_of(u64::from_le_bytes(*near), c) {
+            Some(at) => hay.len() - WORD + at,
+            None => simd::rfind_exact(target, pair, &hay[..hay.len() - WORD])?,
+        }
+    } else {
+        simd::rfind_exact(target, pair, hay)?
+    };
+    Some(low + at)
 }
 
 /// Whether `target` ends at `p` of `str`.
@@ -196,6 +224,51 @@ fn find_exact_near(target: &[u8], hay: &[u8], places: usize) -> Option<usize> {
     None
 }
 
+/// The last of the bytes of `word` that is `c`.
+#[inline(always)]
+fn last_of(word: u64, c: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = LO << 7;
+
+    let x = word ^ (LO * u64::from(c));
+    let zeros = !(((x & !HI).wrapping_add(!HI)) | x) & HI;
+    (zeros != 0).then(|| zeros.ilog2() as usize / 8)
+}
+
+/// `rfind_exact` where there are no more than 8 places, the first `places` of `hay`, and no byte
+/// after what the last one needs.
+#[inline]
+fn rfind_exact_near(target: &[u8], hay: &[u8], places: usize) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = LO << 7;
+
+    if places == 0 {
+        return None;
+    }
+    let tail = target.len() - 1;
+    let (heads, tails) = match (hay.first_chunk(), hay.last_chunk()) {
+        (Some(a), Some(b)) => (
+            u64::from_le_bytes(*a),
+            u64::from_le_bytes(*b) >> ((WORD - places) * 8),
+        ),
+        _ => {
+            let w = short_word(hay);
+            (w, w >> (tail * 8))
+        }
+    };
+    let x = (heads ^ (LO * u64::from(target[0]))) | (tails ^ (LO * u64::from(target[tail])));
+    let mut m = !(((x & !HI).wrapping_add(!HI)) | x) & HI & (u64::MAX >> ((WORD - places) * 8));
+    while m != 0 {
+        let bit = m.ilog2() as usize;
+        let p = bit / 8;
+        if simd::starts_with(&hay[p..], target) {
+            return Some(p);
+        }
+        m &= !(1u64 << bit);
+    }
+    None
+}
+
 /// Fewer than 8 bytes, the first one lowest, and zeros above them.
 #[inline]
 fn short_word(b: &[u8]) -> u64 {
@@ -265,6 +338,13 @@ fn char_head_from(enc: Encoding, str: &[u8], s: usize, p: usize) -> usize {
     q
 }
 
+/// The last character head at `text_start` or before it, not before `text` (nor `adjust_text`
+/// after the first step), whose first byte is in the map.
+///
+/// C looks at one character after another. This does so for a few, and then looks for the last
+/// byte of the map with `simd::rfind`. In UTF-8, `left_adjust_char_head` skips only continuation
+/// bytes (`0x80..=0xbf`) above `adjust_text`, so clearing those bits in the map finds the exact
+/// last visited character head in one scan, with `adjust_text` checked last if needed.
 fn map_search_backward(
     enc: Encoding,
     map: &BitSet,
@@ -273,8 +353,11 @@ fn map_search_backward(
     adjust_text: usize,
     text_start: usize,
 ) -> Option<usize> {
+    /// As many as it takes for `simd::rfind` to be worth the call.
+    const NEAR: usize = 4;
+
     let mut s = text_start;
-    loop {
+    for _ in 0..NEAR {
         if s < text {
             return None;
         }
@@ -282,6 +365,36 @@ fn map_search_backward(
             return Some(s);
         }
         s = onigenc_get_prev_char_head(enc, str, adjust_text, s)?;
+    }
+    while s >= str.len() {
+        if s < text {
+            return None;
+        }
+        if bitset_at(map, 0) {
+            return Some(s);
+        }
+        s = onigenc_get_prev_char_head(enc, str, adjust_text, s)?;
+    }
+    if s < text {
+        return None;
+    }
+    let low = text.max(adjust_text);
+    let hay = &str[low..=s];
+    match enc {
+        Encoding::Ascii => simd::rfind(map, hay).map(|i| low + i),
+        Encoding::Utf8 => {
+            if map[4] | map[5] == 0 {
+                return simd::rfind(map, hay).map(|i| low + i);
+            }
+            let mut lead_map = *map;
+            lead_map[4] = 0;
+            lead_map[5] = 0;
+            if let Some(i) = simd::rfind(&lead_map, hay) {
+                return Some(low + i);
+            }
+            (low == adjust_text && bitset_at(map, u32::from(str[adjust_text])))
+                .then_some(adjust_text)
+        }
     }
 }
 
@@ -389,7 +502,7 @@ fn backward_search(
         p = match reg.optimize {
             OptimizeType::Map => map_search_backward(enc, &reg.map_set, str, range, adjrange, p)?,
             OptimizeType::None => p,
-            _ => slow_search_backward(enc, &reg.exact, str, range, adjrange, p)?,
+            _ => slow_search_backward(enc, &reg.exact, reg.exact_pair, str, range, adjrange, p)?,
         };
 
         match reg.sub_anchor {
@@ -1100,7 +1213,7 @@ fn light_first(
     };
     let is_longest = reg.options & ONIG_OPTION_FIND_LONGEST != 0;
     if r == one_pass::LEFT {
-        if at.is_some_and(|at| s.saturating_sub(at) <= NEAR) {
+        if light.left_often || at.is_some_and(|at| s.saturating_sub(at) <= NEAR) {
             mp.guess.light_left_it(reg);
         }
         return Err(if is_longest { 0 } else { s });
@@ -1226,6 +1339,7 @@ fn general_search(
             }
             to
         };
+        let mut check_warm = is_plain && str.len() <= SHORT && reg.is_one_pass_new();
         let (r, s) = search_loop(reg, str, area, next, |upper, s, _| {
             if s < left_at {
                 msa.stack.match_without_growing();
@@ -1234,7 +1348,17 @@ fn general_search(
             if has_skipped.take() {
                 msa.stack.match_without_growing();
             }
-            (match_at(&mut msa, upper, s), s)
+            let r = match_at(&mut msa, upper, s);
+            if check_warm
+                && msa
+                    .retry_limit_in_match
+                    .wrapping_sub(msa.now.backtracks_left)
+                    >= u64::from(one_pass::MOST_RETURNS)
+            {
+                reg.warm_up_one_pass();
+                check_warm = false;
+            }
+            (r, s)
         });
         if has_skipped.get() {
             msa.stack.match_without_growing();
@@ -2082,6 +2206,133 @@ mod tests {
                     want,
                     "{pattern} {str:?} {start} {range}"
                 );
+            }
+        }
+    }
+
+    /// `slow_search_backward` against C's: stepping back one character at a time.
+    #[test]
+    fn slow_search_backward_finds_what_c_does_in_text_that_is_not_valid_too() {
+        fn naive(
+            enc: Encoding,
+            target: &[u8],
+            str: &[u8],
+            text: usize,
+            adjust_text: usize,
+            text_start: usize,
+        ) -> Option<usize> {
+            let s = str.len() as isize - target.len() as isize;
+            let mut s = if s > text_start as isize {
+                text_start
+            } else if s < 0 {
+                return None;
+            } else {
+                enc.left_adjust_char_head(str, adjust_text, s as usize)
+            };
+            loop {
+                if s < text {
+                    return None;
+                }
+                if str.get(s..).is_some_and(|t| t.starts_with(target)) {
+                    return Some(s);
+                }
+                s = onigenc_get_prev_char_head(enc, str, adjust_text, s)?;
+            }
+        }
+
+        let mut x = 13579u32;
+        let mut next = |n: usize| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (x >> 16) as usize % n
+        };
+        let bytes = [
+            b'a', b'b', b'.', 0x00, 0x01, 0x7f, 0x80, 0xa9, 0xbf, 0xc3, 0xe3, 0xf0, 0xff,
+        ];
+        for enc in [Encoding::Utf8, Encoding::Ascii] {
+            for _ in 0..if cfg!(miri) { 40 } else { 60_000 } {
+                let kinds = 1 + next(bytes.len());
+                let str: alloc::vec::Vec<u8> = (0..next(151)).map(|_| bytes[next(kinds)]).collect();
+                let target: alloc::vec::Vec<u8> =
+                    (0..1 + next(6)).map(|_| bytes[next(kinds)]).collect();
+                let i = next(target.len());
+                let j = i + next(target.len() - i);
+                let pair = (i as u8, j as u8);
+                let n = str.len();
+                let text = next(n + 1);
+                let adjust_text = next(n + 1);
+                let text_start = next(n + 2);
+                let want = naive(enc, &target, &str, text, adjust_text, text_start);
+                assert_eq!(
+                    slow_search_backward(enc, &target, pair, &str, text, adjust_text, text_start),
+                    want,
+                    "{enc:?} {target:?} {pair:?} {text} {adjust_text} {text_start} {str:?}"
+                );
+            }
+        }
+    }
+
+    /// `map_search_backward` against C's: stepping back one character at a time.
+    #[test]
+    fn map_search_backward_finds_what_c_does_in_text_that_is_not_valid_too() {
+        fn naive(
+            enc: Encoding,
+            map: &BitSet,
+            str: &[u8],
+            text: usize,
+            adjust_text: usize,
+            text_start: usize,
+        ) -> Option<usize> {
+            let mut s = text_start;
+            loop {
+                if s < text {
+                    return None;
+                }
+                if bitset_at(map, u32::from(str.get(s).copied().unwrap_or(0))) {
+                    return Some(s);
+                }
+                s = onigenc_get_prev_char_head(enc, str, adjust_text, s)?;
+            }
+        }
+
+        let mut x = 24680u32;
+        let mut next = |n: usize| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (x >> 16) as usize % n
+        };
+        let bytes = [
+            b'.', b'.', b'.', b'a', 0x00, 0x80, 0xa9, 0xbf, 0xc3, 0xe3, 0xf0, 0xf4, 0xff,
+        ];
+        for enc in [Encoding::Utf8, Encoding::Ascii] {
+            for pattern in [
+                "[ab]",
+                "é|0",
+                "é|あ",
+                "[@#%.]",
+                "[\\x80-\\xff]",
+                "[^a]",
+                "[\\x00a]",
+            ] {
+                let Ok(reg) = onig_new(pattern.as_bytes(), 0, enc, &ONIG_SYNTAX_PERL_NG, 0) else {
+                    continue;
+                };
+                if reg.optimize != OptimizeType::Map {
+                    continue;
+                }
+                for _ in 0..if cfg!(miri) { 20 } else { 20_000 } {
+                    let kinds = 1 + next(bytes.len());
+                    let str: alloc::vec::Vec<u8> =
+                        (0..next(151)).map(|_| bytes[next(kinds)]).collect();
+                    let n = str.len();
+                    let text = next(n + 1);
+                    let adjust_text = next(n + 1);
+                    let text_start = next(n + 3);
+                    let want = naive(enc, &reg.map_set, &str, text, adjust_text, text_start);
+                    assert_eq!(
+                        map_search_backward(enc, &reg.map_set, &str, text, adjust_text, text_start),
+                        want,
+                        "{enc:?} {pattern} {text} {adjust_text} {text_start} {str:?}"
+                    );
+                }
             }
         }
     }

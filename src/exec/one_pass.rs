@@ -68,7 +68,7 @@ impl Bounds {
 /// An attempt that goes back more often than this is likely to go on for long (`(a+)+b`), and
 /// `Mode::KNOWN` or `match_at` is faster at that. They start the attempt again, so this is also
 /// what can be lost.
-const MOST_RETURNS: u32 = 50;
+pub(super) const MOST_RETURNS: u32 = 50;
 /// An attempt that goes back no more often than this on the average is faster than one of `match_at`.
 const FEW_RETURNS: u32 = 4;
 /// The same for the bytes that lazy loops have gone through at once, from the start of each attempt:
@@ -430,6 +430,8 @@ pub(super) struct Light<'a> {
     most: isize,
     /// What lazy loops have gone through at once in `Mode::ALL`, less `FEW_PASSED` for each attempt.
     passed: usize,
+    /// Whether an attempt hit `OFTEN` and could not switch to `Mode::KNOWN`.
+    pub(super) left_often: bool,
 }
 
 /// The places after that of an attempt, for one that fails to go on with. Where many fail soon, that
@@ -474,6 +476,7 @@ impl<'a> Light<'a> {
             most: -1,
             passed: 0,
             keep: INVALID,
+            left_often: false,
         }
     }
 
@@ -556,6 +559,7 @@ impl<'a> Light<'a> {
         if known.start(self.reg, self.str, back) {
             (attempt(self, start, None), attempt)
         } else {
+            self.left_often = true;
             (LEFT, attempt)
         }
     }
@@ -782,14 +786,14 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
         }
         // After a loop at `i`, which goes on at `$exit` from each of the `$n` places from `$lo` on.
         macro_rules! back_run {
-        ($lo:expr, $e:expr, $n:expr, $each:expr, $exit:expr) => {{
+        ($lo:expr, $e:expr, $n:expr, $clean:expr, $each:expr, $exit:expr) => {{
             let (lo, e, n): (usize, usize, usize) = ($lo, $e, $n);
             if MODE >= Mode::ALL && n != 0 {
                 if n == 1 {
                     back!(ALT, $exit, lo, 0, $each);
                 } else if n == e - lo {
                     back!(RUN, i, lo, e - 1, n * $each);
-                } else if str.get(lo..e).is_some_and(|t| core::str::from_utf8(t).is_ok()) {
+                } else if $clean {
                     back!(RUN_CHARS, i, lo, char_before(str, e), n * $each);
                 } else {
                     return LEFT;
@@ -1170,61 +1174,55 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                 }
 
                 Op::PushLoop { addr, .. } => {
-                    let (e, n) = body_run(ops.get(i + 1), enc, str, s);
-                    back_run!(s, e, n, 1, i.wrapping_add_signed(*addr as isize));
+                    let (e, n, clean) = body_run(ops.get(i + 1), enc, str, s);
+                    back_run!(s, e, n, clean, 1, i.wrapping_add_signed(*addr as isize));
                     failed!(1);
                     s = e;
                     pushed += n + 1;
                     i = i.wrapping_add_signed(*addr as isize);
                 }
                 Op::PushPopLoop { addr } => {
-                    (s, _) = body_run(ops.get(i + 1), enc, str, s);
+                    (s, _, _) = body_run(ops.get(i + 1), enc, str, s);
                     failed_for_all!(1);
                     i = i.wrapping_add_signed(*addr as isize);
                 }
                 Op::PushOrJumpLoop { addr, c, .. } => {
                     let e = skip_byte(*c, str, s, end);
-                    back_run!(s, e, e - s, 1, i.wrapping_add_signed(*addr as isize));
+                    back_run!(s, e, e - s, true, 1, i.wrapping_add_signed(*addr as isize));
                     pushed += e - s;
                     s = e;
                     i = i.wrapping_add_signed(*addr as isize);
                 }
                 Op::AnyCharStar { .. } => {
-                    let (e, n) = run_of(op, (&ASCII_NOT_NEWLINE, 0), enc, str, s);
-                    back_run!(s, e, n, 1, i + 1);
+                    let (e, n, clean) = run_of(op, (&ASCII_NOT_NEWLINE, 0), enc, str, s);
+                    back_run!(s, e, n, clean, 1, i + 1);
                     failed!(u64::from(e < end));
                     s = e;
                     pushed += n + 1;
                     i += 1;
                 }
                 Op::AnyCharMlStar { .. } => {
-                    let (e, n) = run_of(op, (&ASCII_ALL, 0), enc, str, s);
-                    back_run!(s, e, n, 1, i + 1);
+                    let (e, n, clean) = run_of(op, (&ASCII_ALL, 0), enc, str, s);
+                    back_run!(s, e, n, clean, 1, i + 1);
                     failed!(u64::from(e < end));
                     s = e;
                     pushed += n + 1;
                     i += 1;
                 }
                 Op::AnyCharStarPeekNext { c } | Op::AnyCharMlStarPeekNext { c } => {
-                    let (body, set) = if matches!(op, Op::AnyCharStarPeekNext { .. }) {
-                        (&Op::AnyChar, &ASCII_NOT_NEWLINE)
-                    } else {
-                        (&Op::AnyCharMl, &ASCII_ALL)
-                    };
-                    let (e, n) = run_of(body, (set, 0), enc, str, s);
-                    // it looks at the one that it ends at as well
-                    let looked_at = str.get(s..end.min(e + 1)).unwrap_or_default();
-                    if let Some(last) = last_byte(*c, looked_at) {
-                        let has_starts = n == e - s
-                            || str
-                                .get(s..e)
-                                .is_some_and(|t| core::str::from_utf8(t).is_ok());
-                        let times = looked_at[..=last].iter().filter(|&d| d == c).count();
-                        if !has_starts || times >= 1 << (u32::BITS - KIND_BITS) {
+                    let ml = matches!(op, Op::AnyCharMlStarPeekNext { .. });
+                    let PeekRun {
+                        e,
+                        times,
+                        last,
+                        can_back,
+                    } = peek_run(enc, ml, str, s, *c);
+                    if times != 0 {
+                        if !can_back || times >= 1 << (u32::BITS - KIND_BITS) {
                             return LEFT;
                         }
                         let kind = PEEK | (times as u32 - 1) << KIND_BITS;
-                        back!(kind, i + 1, s, s + last, times);
+                        back!(kind, i + 1, s, last, times);
                         pushed += times;
                     }
                     if e < end {
@@ -1261,7 +1259,15 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                         }
                         let places = n - *lower as usize;
-                        back_run!(lo, e, places, 2, i.wrapping_add_signed(*addr as isize));
+                        back_run!(
+                            lo,
+                            e,
+                            places,
+                            str.get(lo..e)
+                                .is_some_and(|t| core::str::from_utf8(t).is_ok()),
+                            2,
+                            i.wrapping_add_signed(*addr as isize)
+                        );
                         failed!(u64::from(n < *upper as usize));
                     }
                     s = e;
@@ -2172,7 +2178,131 @@ fn go_back_to<const MODE: u8>(
 /// The last place of `c`.
 #[inline]
 fn last_byte(c: u8, str: &[u8]) -> Option<usize> {
-    str.iter().rposition(|&d| d == c)
+    if str.len() >= 16 {
+        crate::simd::rfind_byte(c, str)
+    } else {
+        str.iter().rposition(|&d| d == c)
+    }
+}
+
+/// Outcome of a single-pass `AnyChar(Ml)StarPeekNext` scan from `s`.
+struct PeekRun {
+    /// Position where the loop stopped (`<= str.len()`).
+    e: usize,
+    /// Number of visited character starts whose first byte is `c` (including `e` if `e < end`).
+    times: usize,
+    /// Position of the last such character start (valid when `times > 0`).
+    last: usize,
+    /// Whether every byte equal to `c` in `str[s..last]` is a visited character start, so `PEEK`
+    /// can safely step back with `last_byte`.
+    can_back: bool,
+}
+
+#[inline(never)]
+fn peek_run(enc: Encoding, ml: bool, str: &[u8], s: usize, c: u8) -> PeekRun {
+    if enc == Encoding::Utf8 {
+        if ml {
+            peek_run_utf8::<true>(str, s, c)
+        } else {
+            peek_run_utf8::<false>(str, s, c)
+        }
+    } else if ml {
+        peek_run_ascii::<true>(str, s, c)
+    } else {
+        peek_run_ascii::<false>(str, s, c)
+    }
+}
+
+#[inline(always)]
+fn peek_run_utf8<const ML: bool>(str: &[u8], s: usize, c: u8) -> PeekRun {
+    let end = str.len();
+    let rest = str.get(s..).unwrap_or_default();
+    let mut off = 0;
+    let mut times = 0;
+    let mut last = 0;
+    let mut all_one_byte = true;
+    let mut is_clean = true;
+
+    if rest.len() >= 16 {
+        if c & 0xc0 != 0x80 {
+            let (done, count, found) = crate::simd::scan_utf8_peek(rest, c, ML);
+            off = done;
+            times = count;
+            if let Some(pos) = found {
+                last = s + pos;
+            }
+        } else {
+            let (done, _) = crate::simd::scan_utf8_any(rest, if ML { None } else { Some(b'\n') });
+            off = done;
+        }
+        if off > 0 {
+            all_one_byte = false;
+        }
+    }
+
+    let mut p = s + off;
+    while p < end {
+        let b = byte(str, p);
+        if b == c {
+            times += 1;
+            last = p;
+        }
+        if b < 0x80 {
+            if !ML && b == b'\n' {
+                break;
+            }
+            p += 1;
+        } else {
+            let len = match str[p..end] {
+                [0xc0..=0xdf, 0x80..=0xbf, ..] => 2,
+                [0xe0..=0xef, 0x80..=0xbf, 0x80..=0xbf, ..] => 3,
+                [0xf0..=0xf4, 0x80..=0xbf, 0x80..=0xbf, 0x80..=0xbf, ..] => 4,
+                _ => {
+                    let len = crate::enc::utf8::mbc_enc_len(b);
+                    if p + len > end {
+                        break;
+                    }
+                    is_clean = false;
+                    if len > 1 {
+                        all_one_byte = false;
+                    }
+                    p += len;
+                    continue;
+                }
+            };
+            all_one_byte = false;
+            p += len;
+        }
+    }
+    let can_back = times <= 1 || all_one_byte || (is_clean && c & 0xc0 != 0x80);
+    PeekRun {
+        e: p,
+        times,
+        last,
+        can_back,
+    }
+}
+
+#[inline(always)]
+fn peek_run_ascii<const ML: bool>(str: &[u8], s: usize, c: u8) -> PeekRun {
+    let end = str.len();
+    let rest = str.get(s..).unwrap_or_default();
+    let e = if ML {
+        end
+    } else {
+        match crate::simd::find_byte(b'\n', rest) {
+            Some(off) => s + off,
+            None => end,
+        }
+    };
+    let looked_at = str.get(s..end.min(e + 1)).unwrap_or_default();
+    let (times, last) = crate::simd::count_and_last_byte(c, looked_at);
+    PeekRun {
+        e,
+        times,
+        last: last.map_or(0, |off| s + off),
+        can_back: true,
+    }
 }
 
 /// The step of an operation that takes one character.
@@ -2195,30 +2325,37 @@ pub(super) fn step_one(body: &Op, enc: Encoding, str: &[u8], s: usize) -> Option
     }
 }
 
-/// Up to where `body` can be repeated from `s` on, and how often.
+/// Up to where `body` can be repeated from `s` on, how often, and whether every character
+/// consumed is structurally clean UTF-8 (or ASCII) so `char_before` finds its starts.
 #[inline(always)]
-fn body_run(body: Option<&Op>, enc: Encoding, str: &[u8], s: usize) -> (usize, usize) {
+fn body_run(body: Option<&Op>, enc: Encoding, str: &[u8], s: usize) -> (usize, usize, bool) {
     match body {
         Some(Op::Str1 { c, .. }) => {
             let e = skip_byte(*c, str, s, str.len());
-            (e, e - s)
+            (e, e - s, true)
         }
         Some(body) => match ascii_of(body) {
             Some(ascii) => run_of(body, ascii, enc, str, s),
-            None => (s, 0),
+            None => (s, 0, true),
         },
-        None => (s, 0),
+        None => (s, 0, true),
     }
 }
 
 /// The same, for an operation that takes the ASCII characters `ascii`, as of `ascii_of`.
 #[inline(always)]
-fn run_of(body: &Op, ascii: (&Ascii, u32), enc: Encoding, str: &[u8], s: usize) -> (usize, usize) {
+fn run_of(
+    body: &Op,
+    ascii: (&Ascii, u32),
+    enc: Encoding,
+    str: &[u8],
+    s: usize,
+) -> (usize, usize, bool) {
     let e = skip_ascii(ascii.0, ascii.1, str, s, str.len());
     if e < str.len() && byte(str, e) >= 0x80 {
         run_on(body, ascii, enc, str, e, e - s)
     } else {
-        (e, e - s)
+        (e, e - s, true)
     }
 }
 
@@ -2231,13 +2368,14 @@ fn run_on(
     str: &[u8],
     mut s: usize,
     mut n: usize,
-) -> (usize, usize) {
+) -> (usize, usize, bool) {
     let end = str.len();
+    let mut clean = true;
     loop {
         let (e, more) = chars(body, enc, str, s, end);
         (s, n) = (e, n + more);
         if s >= end || byte(str, s) < 0x80 {
-            return (s, n);
+            return (s, n, clean);
         }
         // not well-formed, or not one that it takes
         let next = match body {
@@ -2247,13 +2385,14 @@ fn run_on(
             _ => step_other(body, enc, str, s, end),
         };
         let Some(next) = next else {
-            return (s, n);
+            return (s, n, clean);
         };
+        clean = false;
         let e = skip_ascii(set, invert, str, next, end);
         n += 1 + e.saturating_sub(next);
         s = e.max(next);
         if s >= end || byte(str, s) < 0x80 {
-            return (s, n);
+            return (s, n, clean);
         }
     }
 }

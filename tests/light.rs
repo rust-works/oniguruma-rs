@@ -8,6 +8,7 @@
 use oniguruma_rs::error::ONIGERR_RETRY_LIMIT_IN_MATCH_OVER;
 use oniguruma_rs::types::{
     ONIG_OPTION_CAPTURE_GROUP, ONIG_OPTION_FIND_LONGEST, ONIG_OPTION_IGNORECASE,
+    ONIG_OPTION_MULTILINE,
 };
 use oniguruma_rs::{Regex, Scratch, Span};
 
@@ -646,6 +647,244 @@ fn lazy_loops_that_meet_the_limit() {
                 .chain(near - 4..near + 5)
             {
                 agree(&re, pattern, subject.as_bytes(), retries, 0);
+            }
+        }
+    }
+}
+
+/// `AnyChar(Ml)StarPeekNext` with malformed UTF-8, lead peek bytes (`0xc0..=0xf4`), invalid raw
+/// peek bytes (`0xf5..=0xff`), continuation-byte classes (`[\x80]`), newlines, and block-straddling
+/// UTF-8 characters.
+#[test]
+fn utf8_anychar_peek_edge_cases() {
+    let patterns: &[(&str, &[u8], u32)] = &[
+        ("dot-x", b".*x", ONIG_OPTION_CAPTURE_GROUP),
+        (
+            "dot-x-ml",
+            b".*x",
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_MULTILINE,
+        ),
+        ("dot-e-acute", ".*é".as_bytes(), ONIG_OPTION_CAPTURE_GROUP),
+        ("dot-kanji", ".*漢字".as_bytes(), ONIG_OPTION_CAPTURE_GROUP),
+        (
+            "dot-kanji-ml",
+            ".*漢字".as_bytes(),
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_MULTILINE,
+        ),
+        ("dot-emoji", ".*😀".as_bytes(), ONIG_OPTION_CAPTURE_GROUP),
+        ("dot-nl", b".*\\n", ONIG_OPTION_CAPTURE_GROUP),
+        (
+            "dot-nl-ml",
+            b".*\\n",
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_MULTILINE,
+        ),
+        ("dot-cont-80", b".*[\\x80]", ONIG_OPTION_CAPTURE_GROUP),
+        (
+            "dot-cont-80-ml",
+            b".*[\\x80]",
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_MULTILINE,
+        ),
+        ("dot-bad-f5", b".*\\xf5", ONIG_OPTION_CAPTURE_GROUP),
+        ("dot-bad-ff", b".*\\xff", ONIG_OPTION_CAPTURE_GROUP),
+        (
+            "dot-bad-ff-ml",
+            b".*\\xff",
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_MULTILINE,
+        ),
+    ];
+
+    let mut subjects: Vec<Vec<u8>> = vec![
+        // Continuation byte 0x80 inside valid 2-byte UTF-8 U+0080 (`[0xc2, 0x80]`).
+        // Must NOT match `.*[\x80]` inside the character!
+        "\u{0080}".repeat(20).into_bytes(),
+        // Lone continuation bytes (all 1-byte malformed) and mixed with valid UTF-8.
+        vec![0x80, 0x80],
+        [&b"a".repeat(20)[..], &[0x80], "漢字".as_bytes(), &[0x80]].concat(),
+        // Malformed multi-byte sequence hiding ASCII `x` inside its continuation slots.
+        vec![0xc2, b'x'],
+        vec![0xe6, b'x', b'y'],
+        vec![0xf0, b'x', b'y', b'z'],
+        [&"あ".repeat(12).into_bytes()[..], &[0xc2, b'x']].concat(),
+        vec![b'x', 0xc2, b'x', b'x'],
+        [
+            &"あ".repeat(10).into_bytes()[..],
+            &[b'x', 0xe6, b'x', b'y', b'x'],
+        ]
+        .concat(),
+        // Truncated lead byte at end (matching peek byte 0xe6 and non-matching 0xe3).
+        [&b"a".repeat(15)[..], &[0xe6]].concat(),
+        [&b"a".repeat(31)[..], &[0xe6]].concat(),
+        [&"漢字".repeat(6).into_bytes()[..], &[0xe6]].concat(),
+        [&"漢字".repeat(6).into_bytes()[..], &[0xe6, 0x80]].concat(),
+        [&"あ".repeat(10).into_bytes()[..], &[0xe3]].concat(),
+        // Char starting with 0xe6 straddling 16-byte boundary, followed by newline or malformed byte.
+        [&b"a".repeat(15)[..], "漢字\nあ".as_bytes()].concat(),
+        [&b"a".repeat(15)[..], &[0xe6, b'x', b'y']].concat(),
+        // Overlong, surrogate, and 0xf5 / 0xff bytes.
+        [
+            &[0xc0, 0x80],
+            "漢字".as_bytes(),
+            &[0xed, 0xa0, 0x80, 0xf5, 0xff],
+        ]
+        .concat(),
+        [&b"a".repeat(20)[..], &[0xf5, b'a', 0xff, b'\n', 0xff]].concat(),
+        // Long valid UTF-8 with newlines and multiple `漢` without `漢字`.
+        format!("{}\n{}", "あ漢é😀".repeat(10), "あ漢そ".repeat(10)).into_bytes(),
+    ];
+    // Add straddling cases at every byte offset 13..=18.
+    for pad in 13..=18 {
+        let mut v = vec![b'a'; pad];
+        v.extend_from_slice("漢あ漢字😀".as_bytes());
+        subjects.push(v);
+    }
+
+    for &(name, pat, opts) in patterns {
+        let re = Regex::new(pat, opts).unwrap();
+        // Warm up so one_pass is enabled.
+        let mut warm = Scratch::new();
+        let long = [b'z'; 300];
+        let _ = re.search_in(&mut warm, &long, 0);
+        let _ = re.search_in(&mut warm, &long, 0);
+        for subject in &subjects {
+            for (retries, stack) in [(1000, 0), (5, 0), (1000, 3), (1000, 10)] {
+                agree(&re, name, subject, retries, stack);
+            }
+        }
+    }
+
+    // Explicit regression check: `.*[\x80]` must NOT match inside valid `\u{0080}` (`[0xc2, 0x80]`).
+    let re = Regex::new(b".*[\\x80]", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let mut scratch = Scratch::new();
+    let subject = "\u{0080}".repeat(20);
+    for _ in 0..3 {
+        assert_eq!(search(&re, &mut scratch, subject.as_bytes(), 0), Ok(None));
+    }
+}
+
+/// `AnyChar(Ml)StarPeekNext` under `Encoding::Ascii` (where high bytes `0x80..=0xff` are single-byte
+/// characters and `\n` is the only stop for non-multiline).
+#[test]
+fn ascii_anychar_peek_edge_cases() {
+    use oniguruma_rs::compile::onig_new;
+    use oniguruma_rs::enc::Encoding;
+    use oniguruma_rs::exec::{onig_search_with_param, MatchParam, Region};
+    use oniguruma_rs::syntax::ONIG_SYNTAX_PERL_NG;
+
+    let patterns: &[(&[u8], u32)] = &[
+        (b".*x", ONIG_OPTION_CAPTURE_GROUP),
+        (b".*x", ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_MULTILINE),
+        (b".*\\x80", ONIG_OPTION_CAPTURE_GROUP),
+        (
+            b".*\\x80",
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_MULTILINE,
+        ),
+        (b".*\\n", ONIG_OPTION_CAPTURE_GROUP),
+    ];
+    let subjects: &[&[u8]] = &[
+        b"abcdef\x80ghix\njkl\x80mno",
+        &[0x80; 40],
+        &[b'a'; 40],
+        b"aaaaaaaaaaaaaaaa\x80bbbbbbbbbbbbbbbb\nccccccccccccccccx",
+    ];
+    for &(pat, opts) in patterns {
+        let re = onig_new(pat, opts, Encoding::Ascii, &ONIG_SYNTAX_PERL_NG, 0).unwrap();
+        let mut light_mp = MatchParam::new();
+        let mut full_mp = MatchParam::new();
+        full_mp.retry_limit_in_search = u64::MAX;
+        let mut r1 = Region::new();
+        let mut r2 = Region::new();
+        let warm = [b'z'; 300];
+        let _ = onig_search_with_param(&re, &warm, 0, warm.len(), Some(&mut r1), 0, &mut light_mp);
+        let _ = onig_search_with_param(&re, &warm, 0, warm.len(), Some(&mut r1), 0, &mut light_mp);
+        for &subject in subjects {
+            for start in 0..=subject.len().min(10) {
+                let a = onig_search_with_param(
+                    &re,
+                    subject,
+                    start,
+                    subject.len(),
+                    Some(&mut r1),
+                    0,
+                    &mut light_mp,
+                );
+                let b = onig_search_with_param(
+                    &re,
+                    subject,
+                    start,
+                    subject.len(),
+                    Some(&mut r2),
+                    0,
+                    &mut full_mp,
+                );
+                assert_eq!(a, b);
+                if matches!(a, Ok(Some(_))) {
+                    assert_eq!((r1.beg[0], r1.end[0]), (r2.beg[0], r2.end[0]));
+                }
+            }
+        }
+    }
+}
+
+/// `last_char` (both `RUN_CHARS` in `one_pass` and `STK_ALT_RUN_CHARS` in `vm`) with non-ASCII
+/// UTF-8 lead bytes in `follow.set` and `then`, including sparse, dense, continuation-only, and
+/// boundary matches at `lo`.
+#[test]
+fn non_ascii_last_char() {
+    let patterns = [
+        // Sparse non-ASCII follow.set and then
+        r"[^z]+(?:漢字|x)",
+        r"[^z]+(?:漢漢|x)",
+        r".*(?:漢字|そ)",
+        r"(?s).*(?:漢字|そ)",
+        // Dense follow.set (`.`) + sparse non-ASCII `then` (`漢`)
+        r"[^z]+.漢",
+        // Sparse non-ASCII follow.set (`漢`) + wider ASCII `then` (`[a-z]`)
+        r"[^z]+漢[a-z]",
+        // Sparse non-ASCII follow.set (`あ`) + single ASCII `then` (`a`)
+        r"[^z]+あa",
+        // Continuation-only follow.set (`[\x80\x81]`) -> empty start set in clean UTF-8
+        r"[^z]+[\x80\x81]",
+        // > 4 non-ASCII lead bytes -> scalar fallback in last_char
+        r"[^z]+(?:a|é|あ|漢|字|😀)",
+        // RepeatOne with non-ASCII
+        r"[^z]{2,80}(?:漢字|x)",
+    ];
+
+    let subjects: Vec<Vec<u8>> = vec![
+        // Match right at `lo` (start of subject), with > BY_ONE chars after it
+        format!("漢字{}", "あいうえお".repeat(8)).into_bytes(),
+        format!("あ漢{}", "いうえおか".repeat(8)).into_bytes(),
+        format!("漢a{}", "いうえおか".repeat(8)).into_bytes(),
+        format!("あa{}", "いうえおか".repeat(8)).into_bytes(),
+        // Match in the middle, with false-positive `漢` after it
+        format!(
+            "{}漢字{}漢{}",
+            "あ".repeat(12),
+            "い".repeat(12),
+            "う".repeat(12)
+        )
+        .into_bytes(),
+        // No match at all (scans all the way down to `lo`)
+        "あいうえおかきくけこ漢é😀".repeat(6).into_bytes(),
+        // Newline inside subject (tests both `.` and `(?s).`)
+        format!("{}漢字\n{}", "あ".repeat(15), "い".repeat(15)).into_bytes(),
+        // Valid UTF-8 containing 0x80 and 0x81 as continuation bytes
+        "\u{0080}\u{0081}あいうえお".repeat(10).into_bytes(),
+        // Malformed UTF-8 mixed in (must bail cleanly to C behavior)
+        [
+            &"あ".repeat(10).into_bytes()[..],
+            &[0xc2, b'a', 0xe6, 0x80],
+            "漢字".as_bytes(),
+            &"い".repeat(10).into_bytes()[..],
+        ]
+        .concat(),
+    ];
+
+    for pattern in patterns {
+        let re = compile(pattern, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for subject in &subjects {
+            for (retries, stack) in [(10_000, 0), (15, 0), (10_000, 20)] {
+                agree(&re, pattern, subject, retries, stack);
             }
         }
     }
