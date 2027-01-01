@@ -14,6 +14,7 @@ mod optimize;
 mod passes;
 mod tune;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 
@@ -121,6 +122,9 @@ pub struct Program {
     pub exact_pair: (u8, u8),
     /// The character map as a set, when `optimize` is `Map`.
     pub map_set: BitSet,
+    /// Slim Teddy multi-literal SIMD prefilter when `optimize == Map`, `dist_min == 0`,
+    /// `dist_max == 0`, and no callouts are present.
+    pub(crate) teddy: Option<Box<crate::simd::Teddy>>,
     pub dist_min: OnigLen,
     pub dist_max: OnigLen,
 }
@@ -374,6 +378,7 @@ impl Program {
             exact: Exact::default(),
             exact_pair: (0, 0),
             map_set: BitSet::default(),
+            teddy: None,
             dist_min: 0,
             dist_max: 0,
         }

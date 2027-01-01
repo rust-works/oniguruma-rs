@@ -172,3 +172,75 @@ pub(super) fn scan_utf8_set(hay: &[u8], stop: &BitSet) -> (usize, usize) {
     let start = super::utf8_rollback(hay, off);
     (start, total - usize::from(start < off))
 }
+
+/// Slim Teddy multi-literal search (`k` in `2..=3`); `places = hay.len() - (k - 1) >= BLOCK`.
+#[target_feature(enable = "ssse3")]
+pub(super) fn find_teddy(teddy: &super::Teddy, hay: &[u8]) -> Option<usize> {
+    let k = teddy.len();
+    let places = hay.len().checked_sub(k - 1)?;
+    debug_assert!(k == 2 || k == 3);
+    debug_assert!(places >= BLOCK);
+
+    let nib = _mm_set1_epi8(0x0f);
+    let zero = _mm_setzero_si128();
+    let lo0 = load(&teddy.lo[0]);
+    let hi0 = load(&teddy.hi[0]);
+    let lo1 = load(&teddy.lo[1]);
+    let hi1 = load(&teddy.hi[1]);
+    let s0 = &hay[..places];
+    let s1 = &hay[1..1 + places];
+
+    let step = |lo: __m128i, hi: __m128i, b: &[u8; BLOCK]| {
+        let v = load(b);
+        let lo_idx = _mm_and_si128(v, nib);
+        let hi_idx = _mm_and_si128(_mm_srli_epi16::<4>(v), nib);
+        _mm_and_si128(_mm_shuffle_epi8(lo, lo_idx), _mm_shuffle_epi8(hi, hi_idx))
+    };
+    let first_hit = |cand: __m128i| -> Option<usize> {
+        let m = (_mm_movemask_epi8(_mm_cmpeq_epi8(cand, zero)) as u32) ^ 0xffff;
+        (m != 0).then(|| m.trailing_zeros() as usize)
+    };
+
+    if k == 2 {
+        let cand2 =
+            |a: &[u8; BLOCK], b: &[u8; BLOCK]| _mm_and_si128(step(lo0, hi0, a), step(lo1, hi1, b));
+        let (blocks0, _) = s0.as_chunks::<BLOCK>();
+        let (blocks1, _) = s1.as_chunks::<BLOCK>();
+        for (i, (a, b)) in blocks0.iter().zip(blocks1).enumerate() {
+            if let Some(at) = first_hit(cand2(a, b)) {
+                return Some(i * BLOCK + at);
+            }
+        }
+        if blocks0.len() * BLOCK < places {
+            if let Some(at) = first_hit(cand2(s0.last_chunk()?, s1.last_chunk()?)) {
+                return Some(places - BLOCK + at);
+            }
+        }
+        None
+    } else {
+        let lo2 = load(&teddy.lo[2]);
+        let hi2 = load(&teddy.hi[2]);
+        let s2 = &hay[2..2 + places];
+        let cand3 = |a: &[u8; BLOCK], b: &[u8; BLOCK], c: &[u8; BLOCK]| {
+            _mm_and_si128(
+                _mm_and_si128(step(lo0, hi0, a), step(lo1, hi1, b)),
+                step(lo2, hi2, c),
+            )
+        };
+        let (blocks0, _) = s0.as_chunks::<BLOCK>();
+        let (blocks1, _) = s1.as_chunks::<BLOCK>();
+        let (blocks2, _) = s2.as_chunks::<BLOCK>();
+        for (i, ((a, b), c)) in blocks0.iter().zip(blocks1).zip(blocks2).enumerate() {
+            if let Some(at) = first_hit(cand3(a, b, c)) {
+                return Some(i * BLOCK + at);
+            }
+        }
+        if blocks0.len() * BLOCK < places {
+            if let Some(at) = first_hit(cand3(s0.last_chunk()?, s1.last_chunk()?, s2.last_chunk()?))
+            {
+                return Some(places - BLOCK + at);
+            }
+        }
+        None
+    }
+}

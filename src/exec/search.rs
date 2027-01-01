@@ -317,6 +317,45 @@ fn map_search(reg: &Regex, str: &[u8], text: usize, text_range: usize) -> Option
     }
 }
 
+/// The first character at `text` or after it and before `text_range` where `teddy` matches,
+/// stepping over characters as C does so that in malformed UTF-8 a match inside a character is
+/// skipped.
+pub(crate) fn teddy_search(
+    reg: &Regex,
+    teddy: &simd::Teddy,
+    str: &[u8],
+    text: usize,
+    text_range: usize,
+) -> Option<usize> {
+    const NEAR: usize = 4;
+
+    let enc = reg.enc;
+    let k = teddy.len();
+    let limit = str.len().checked_sub(k - 1)?.min(text_range);
+    let mut s = text;
+    loop {
+        for _ in 0..NEAR {
+            if s >= limit {
+                return None;
+            }
+            if teddy.matches_at(&str[s..]) {
+                return Some(s);
+            }
+            s += enc.mbc_enc_len(str, s);
+        }
+        let places = limit.checked_sub(s)?;
+        if places == 0 {
+            return None;
+        }
+        let hay = &str[s..s + places + k - 1];
+        let p = s + simd::find_teddy(teddy, hay)?;
+        s = char_head_from(enc, str, s, p);
+        if s == p {
+            return Some(p);
+        }
+    }
+}
+
 /// Where going from character to character from `s`, which is not above `p`, first gets to `p`
 /// or past it.
 #[inline(always)]
@@ -446,7 +485,10 @@ fn forward_search(reg: &Regex, str: &[u8], start: usize, range: usize) -> Option
             OptimizeType::StrFastStepForward => {
                 sunday_quick_search_step_forward(reg, &reg.exact, str, p, range)
             }
-            OptimizeType::Map => map_search(reg, str, p, range),
+            OptimizeType::Map => match reg.teddy.as_deref() {
+                Some(teddy) => teddy_search(reg, teddy, str, p, range),
+                None => map_search(reg, str, p, range),
+            },
             OptimizeType::None => Some(p),
         };
         p = found.filter(|&p| p < range)?;
@@ -989,7 +1031,11 @@ fn search_body<'a, R: SearchRegion<'a>>(
                 places
             } else if is_plain_map {
                 // all of `forward_search` that there is for it
-                match map_search(reg, str, start, str.len()) {
+                let found = match reg.teddy.as_deref() {
+                    Some(teddy) => teddy_search(reg, teddy, str, start, str.len()),
+                    None => map_search(reg, str, start, str.len()),
+                };
+                match found {
                     Some(p) => starts_of(reg, str, start, p),
                     None => return Ok(None),
                 }
@@ -1440,7 +1486,8 @@ fn light_first<'a, R: SearchRegion<'a>>(
         (Some(_), Some(s))
             if (way.mode() == Mode::SOME
                 // else an attempt that goes on by itself is quicker
-                || way.mode() == Mode::NONE && reg.optimize == OptimizeType::StrFast)
+                || way.mode() == Mode::NONE
+                    && (reg.optimize == OptimizeType::StrFast || reg.teddy.is_some()))
                 && reg.finds_start()
                 && s < area.range =>
         {
@@ -1892,6 +1939,8 @@ struct Area {
 fn find_start(reg: &Regex, str: &[u8], s: usize, range: usize) -> Option<usize> {
     if reg.optimize == OptimizeType::StrFast {
         find_exact(&reg.exact, reg.exact_pair, str, s, range)
+    } else if let Some(teddy) = reg.teddy.as_deref() {
+        teddy_search(reg, teddy, str, s, range)
     } else {
         map_search(reg, str, s, range)
     }
@@ -1984,11 +2033,13 @@ fn light_more_starts(
             return (MISMATCH, 0);
         }
         if reg.optimize == OptimizeType::Map {
-            // two bytes tell more than the map
+            // two bytes tell more than the map; Teddy already checks 2-3 bytes
             if let Some(first) = &starts {
-                s = next_start(first, reg.enc, str, s, range);
-                if s >= range {
-                    return (MISMATCH, 0);
+                if reg.teddy.is_none() || first.of_line {
+                    s = next_start(first, reg.enc, str, s, range);
+                    if s >= range {
+                        return (MISMATCH, 0);
+                    }
                 }
             }
         }
@@ -2047,6 +2098,7 @@ fn light_search(
         });
     }
     let is_by_map = reg.optimize == OptimizeType::Map
+        && reg.teddy.is_none()
         && reg.sub_anchor == 0
         && reg.dist_max != INFINITE_LEN
         && reg.dist_min <= MOST
@@ -2155,6 +2207,15 @@ fn search_loop(
                     let is_there = if reg.optimize == OptimizeType::StrFast {
                         str.get(s..)
                             .is_some_and(|t| simd::starts_with(t, &reg.exact))
+                    } else if let Some(teddy) = reg.teddy.as_deref() {
+                        if reg.is_of_line() {
+                            s = next(s, range);
+                            if s >= range {
+                                return MISMATCH;
+                            }
+                        }
+                        str.get(s..)
+                            .is_some_and(|t| t.len() >= teddy.len() && teddy.matches_at(t))
                     } else {
                         // two bytes tell more than the map
                         s = next(s, range);
@@ -2193,7 +2254,8 @@ fn search_loop(
                     // goes on from there as it would from here if `s..to` is valid UTF-8 (so
                     // `next` skipped no byte that `left_adjust_char_head` could land on) and, when
                     // `dist_min != 0`, the bytes covering `dist_min` are ASCII.
-                    let is_weak = reg.optimize == OptimizeType::Map || reg.exact.len() == 1;
+                    let is_weak = (reg.optimize == OptimizeType::Map && reg.teddy.is_none())
+                        || reg.exact.len() == 1;
                     // Not before the first attempt: that leaves its stack for the next search.
                     if !is_first && s < range && (is_weak || reg.is_of_line()) {
                         let to = next(s, range);
@@ -2566,6 +2628,54 @@ mod tests {
                         "{enc:?} {pattern} {text} {adjust_text} {text_start} {str:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// `teddy_search` against stepping a character at a time in malformed UTF-8.
+    #[test]
+    fn teddy_search_finds_what_c_does_in_text_that_is_not_valid_too() {
+        let mut x = 77777u32;
+        let mut next = |n: usize| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (x >> 16) as usize % n
+        };
+        let bytes = [
+            b'.', b'f', b'o', b'b', b'a', b'r', b'q', b'u', b'c', b'F', b'Q', 0x80, 0x81, 0xc3,
+            0xe3, 0xf0, 0xff,
+        ];
+        for (pattern, opt) in [
+            ("foo|bar|baz", ONIG_OPTION_NONE),
+            ("fo|ba", ONIG_OPTION_NONE),
+            ("foo|bar|baz", ONIG_OPTION_IGNORECASE),
+            ("QUUX|CORGE|GRAULT|GARPLY", ONIG_OPTION_IGNORECASE),
+        ] {
+            let reg = onig_new(
+                pattern.as_bytes(),
+                opt,
+                Encoding::Utf8,
+                &ONIG_SYNTAX_PERL_NG,
+                0,
+            )
+            .unwrap();
+            let teddy = reg.teddy.as_deref().expect(pattern);
+            let k = teddy.len();
+            for _ in 0..if cfg!(miri) { 20 } else { 20_000 } {
+                let kinds = 1 + next(bytes.len());
+                let str: alloc::vec::Vec<u8> = (0..next(150)).map(|_| bytes[next(kinds)]).collect();
+                let text = next(str.len() + 1);
+                let range = text + next(str.len() - text + 1);
+                let limit = str.len().saturating_sub(k - 1).min(range);
+                let mut want = text;
+                while want < limit && !teddy.matches_at(&str[want..]) {
+                    want += reg.enc.mbc_enc_len(&str, want);
+                }
+                let want = (want < limit).then_some(want);
+                assert_eq!(
+                    teddy_search(&reg, teddy, &str, text, range),
+                    want,
+                    "{pattern} {text} {range} {str:?}"
+                );
             }
         }
     }

@@ -663,3 +663,126 @@ pub(super) fn scan_utf8_peek(hay: &[u8], c: u8, stop: Option<u8>) -> (usize, usi
         (start, times, last)
     }
 }
+
+/// Slim Teddy multi-literal search (`k` in `2..=3`); `places = hay.len() - (k - 1) >= BLOCK`.
+#[target_feature(enable = "neon")]
+pub(super) fn find_teddy(teddy: &super::Teddy, hay: &[u8]) -> Option<usize> {
+    let k = teddy.len();
+    let places = hay.len().checked_sub(k - 1)?;
+    debug_assert!(k == 2 || k == 3);
+    debug_assert!(places >= BLOCK);
+
+    let nib = vdupq_n_u8(0x0f);
+    let lo0 = load(&teddy.lo[0]);
+    let hi0 = load(&teddy.hi[0]);
+    let lo1 = load(&teddy.lo[1]);
+    let hi1 = load(&teddy.hi[1]);
+    let s0 = &hay[..places];
+    let s1 = &hay[1..1 + places];
+
+    let step = |lo: uint8x16_t, hi: uint8x16_t, b: &[u8; BLOCK]| {
+        let v = load(b);
+        vandq_u8(
+            vqtbl1q_u8(lo, vandq_u8(v, nib)),
+            vqtbl1q_u8(hi, vshrq_n_u8::<4>(v)),
+        )
+    };
+    let first_hit = |cand: uint8x16_t| -> Option<usize> {
+        let m = mask(vtstq_u8(cand, cand));
+        (m != 0).then(|| m.trailing_zeros() as usize / PER_BYTE)
+    };
+
+    if k == 2 {
+        let cand2 =
+            |a: &[u8; BLOCK], b: &[u8; BLOCK]| vandq_u8(step(lo0, hi0, a), step(lo1, hi1, b));
+        if let Some(at) = first_hit(cand2(s0.first_chunk()?, s1.first_chunk()?)) {
+            return Some(at);
+        }
+        let (all0, _) = s0[BLOCK..].as_chunks::<BLOCK>();
+        let (all1, _) = s1[BLOCK..].as_chunks::<BLOCK>();
+        let (quads0, tail0) = all0.as_chunks::<4>();
+        let (quads1, tail1) = all1.as_chunks::<4>();
+        let mut off = BLOCK;
+        for ([a0, a1, a2, a3], [b0, b1, b2, b3]) in quads0.iter().zip(quads1) {
+            let c0 = cand2(a0, b0);
+            let c1 = cand2(a1, b1);
+            let c2 = cand2(a2, b2);
+            let c3 = cand2(a3, b3);
+            let any = vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3));
+            if vmaxvq_u8(any) != 0 {
+                for (j, c) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    if let Some(at) = first_hit(c) {
+                        return Some(off + j * BLOCK + at);
+                    }
+                }
+            }
+            off += 4 * BLOCK;
+        }
+        for (a, b) in tail0.iter().zip(tail1) {
+            if let Some(at) = first_hit(cand2(a, b)) {
+                return Some(off + at);
+            }
+            off += BLOCK;
+        }
+        if off < places {
+            if let Some(at) = first_hit(cand2(s0.last_chunk()?, s1.last_chunk()?)) {
+                return Some(places - BLOCK + at);
+            }
+        }
+        None
+    } else {
+        let lo2 = load(&teddy.lo[2]);
+        let hi2 = load(&teddy.hi[2]);
+        let s2 = &hay[2..2 + places];
+        let cand3 = |a: &[u8; BLOCK], b: &[u8; BLOCK], c: &[u8; BLOCK]| {
+            vandq_u8(
+                vandq_u8(step(lo0, hi0, a), step(lo1, hi1, b)),
+                step(lo2, hi2, c),
+            )
+        };
+        if let Some(at) = first_hit(cand3(
+            s0.first_chunk()?,
+            s1.first_chunk()?,
+            s2.first_chunk()?,
+        )) {
+            return Some(at);
+        }
+        let (all0, _) = s0[BLOCK..].as_chunks::<BLOCK>();
+        let (all1, _) = s1[BLOCK..].as_chunks::<BLOCK>();
+        let (all2, _) = s2[BLOCK..].as_chunks::<BLOCK>();
+        let (quads0, tail0) = all0.as_chunks::<4>();
+        let (quads1, tail1) = all1.as_chunks::<4>();
+        let (quads2, tail2) = all2.as_chunks::<4>();
+        let mut off = BLOCK;
+        for (([a0, a1, a2, a3], [b0, b1, b2, b3]), [d0, d1, d2, d3]) in
+            quads0.iter().zip(quads1).zip(quads2)
+        {
+            let c0 = cand3(a0, b0, d0);
+            let c1 = cand3(a1, b1, d1);
+            let c2 = cand3(a2, b2, d2);
+            let c3 = cand3(a3, b3, d3);
+            let any = vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3));
+            if vmaxvq_u8(any) != 0 {
+                for (j, c) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    if let Some(at) = first_hit(c) {
+                        return Some(off + j * BLOCK + at);
+                    }
+                }
+            }
+            off += 4 * BLOCK;
+        }
+        for ((a, b), d) in tail0.iter().zip(tail1).zip(tail2) {
+            if let Some(at) = first_hit(cand3(a, b, d)) {
+                return Some(off + at);
+            }
+            off += BLOCK;
+        }
+        if off < places {
+            if let Some(at) = first_hit(cand3(s0.last_chunk()?, s1.last_chunk()?, s2.last_chunk()?))
+            {
+                return Some(places - BLOCK + at);
+            }
+        }
+        None
+    }
+}

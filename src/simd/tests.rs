@@ -977,3 +977,139 @@ fn avx512_utf8_scanners_straddling_boundaries() {
         }
     }
 }
+
+#[test]
+fn teddy_kernels_agree_with_scalar_across_lengths_and_edges() {
+    fn check_all_kernels(teddy: &Teddy, hay: &[u8]) {
+        let want = teddy::find_scalar(teddy, hay);
+        assert_eq!(find_teddy(teddy, hay), want, "dispatch len={}", hay.len());
+        #[cfg(any(
+            all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon",
+                not(miri)
+            ),
+            all(target_arch = "x86_64", target_feature = "sse2", not(miri))
+        ))]
+        let places = hay.len().saturating_sub(teddy.len() - 1);
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            not(miri)
+        ))]
+        if places >= neon::BLOCK {
+            #[allow(unsafe_code)]
+            // SAFETY: the target has NEON.
+            let got = unsafe { neon::find_teddy(teddy, hay) };
+            assert_eq!(got, want, "neon k={} len={}", teddy.len(), hay.len());
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+        {
+            let level = x86::level();
+            if level >= x86::SSSE3 && places >= ssse3::BLOCK {
+                #[allow(unsafe_code)]
+                // SAFETY: the processor has SSSE3.
+                let got = unsafe { ssse3::find_teddy(teddy, hay) };
+                assert_eq!(got, want, "ssse3 k={} len={}", teddy.len(), hay.len());
+            }
+            if level >= x86::AVX2 && places >= avx2::BLOCK {
+                #[allow(unsafe_code)]
+                // SAFETY: the processor has AVX2 and the system saves its registers.
+                let got = unsafe { avx2::find_teddy(teddy, hay) };
+                assert_eq!(got, want, "avx2 k={} len={}", teddy.len(), hay.len());
+            }
+        }
+    }
+
+    // Exercise every bucket bit `0..8` (especially bit 0 = 0x01 and bit 7 = 0x80) for k=2 and k=3.
+    for k in [2u8, 3] {
+        let mut teddy = Teddy::new(k);
+        let needles: [&[u8]; 8] = [
+            b"abc",
+            b"def",
+            b"ghi",
+            b"jkl",
+            b"mno",
+            b"pqr",
+            b"\x00\x7f\x80",
+            b"\xc3\xbf\xff",
+        ];
+        for (bucket, needle) in needles.iter().enumerate() {
+            for pos in 0..usize::from(k) {
+                teddy.add_byte(pos, needle[pos], bucket as u8);
+            }
+        }
+
+        let max_len = if cfg!(miri) { 48 } else { 300 };
+        for len in 0..=max_len {
+            let mut hay = alloc::vec![b'.'; len];
+            check_all_kernels(&teddy, &hay);
+            let k_usize = usize::from(k);
+            // Partial match at the very end must return None.
+            if len >= 1 {
+                hay.fill(b'.');
+                let n = (k_usize - 1).min(len);
+                hay[len - n..].copy_from_slice(&needles[0][..n]);
+                check_all_kernels(&teddy, &hay);
+            }
+            if len >= k_usize {
+                let last = len - k_usize;
+                for &at in &[
+                    0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65, 79, 80, 127, 128, 159,
+                    160, last,
+                ] {
+                    if at <= last {
+                        let needle = needles[(at + len) % needles.len()];
+                        hay.fill(b'.');
+                        hay[at..at + k_usize].copy_from_slice(&needle[..k_usize]);
+                        check_all_kernels(&teddy, &hay);
+                    }
+                }
+            }
+        }
+
+        // Case-insensitive nibble sets across multiple buckets (including high bit 7).
+        let mut ci_table = Teddy::new(k);
+        for pos in 0..usize::from(k) {
+            ci_table.add_byte(pos, b"quu"[pos], 0);
+            ci_table.add_byte(pos, b"QUU"[pos], 0);
+            ci_table.add_byte(pos, b"cor"[pos], 7);
+            ci_table.add_byte(pos, b"COR"[pos], 7);
+        }
+        for &len in &[0usize, 1, 2, 3, 16, 17, 18, 32, 33, 34, 80, 165] {
+            let mut hay = alloc::vec![b'x'; len];
+            check_all_kernels(&ci_table, &hay);
+            if len >= usize::from(k) {
+                let at = len - usize::from(k);
+                hay[at] = b'c';
+                hay[at + 1] = b'O';
+                if k == 3 {
+                    hay[at + 2] = b'r';
+                }
+                check_all_kernels(&ci_table, &hay);
+            }
+        }
+    }
+
+    // Randomized comparison against scalar.
+    let mut x = 24681u32;
+    let mut next = || {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        x >> 16
+    };
+    for iter in 0..if cfg!(miri) { 40 } else { 4_000 } {
+        let k = if iter % 2 == 0 { 2u8 } else { 3u8 };
+        let mut teddy = Teddy::new(k);
+        let n_buckets = 1 + (next() as usize % 8);
+        for b in 0..n_buckets {
+            for pos in 0..usize::from(k) {
+                teddy.add_byte(pos, next() as u8, b as u8);
+            }
+        }
+        let len = next() as usize % if cfg!(miri) { 48 } else { 220 };
+        let hay: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+        check_all_kernels(&teddy, &hay);
+    }
+}
