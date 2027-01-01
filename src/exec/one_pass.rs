@@ -394,6 +394,10 @@ struct Known {
     span: usize,
     /// Number of active `u64` words in `bits`.
     words: usize,
+    /// Maximum position `s` covered by `bits[..words]` (`str.len() + max_enc_len - 1`, covering
+    /// `s > str.len()` after a truncated UTF-8 character). Positions beyond `max_s` are ignored
+    /// as defense-in-depth against stale words in `bits`.
+    max_s: usize,
     /// True when `code[from..]` reads a capture group fixed before `from`, so failed states depend
     /// on the attempt's `start` and `bits` must be cleared per attempt.
     per_attempt: bool,
@@ -412,7 +416,8 @@ impl Known {
         if span == 0 {
             return Ok(false);
         }
-        let Some(bits) = (str.len() + 1).checked_mul(span) else {
+        let max_s = str.len().saturating_add(reg.enc.max_enc_len() - 1);
+        let Some(bits) = max_s.checked_add(1).and_then(|n| n.checked_mul(span)) else {
             return Ok(false);
         };
         if bits > MOST_KNOWN_BITS {
@@ -429,12 +434,16 @@ impl Known {
         self.from = from;
         self.span = span;
         self.words = words;
+        self.max_s = max_s;
         self.per_attempt = per_attempt;
         Ok(true)
     }
 
     #[inline(always)]
     fn is_failed(&self, i: usize, s: usize) -> bool {
+        if s > self.max_s {
+            return false;
+        }
         let idx = s * self.span + (i - self.from);
         self.bits
             .get(idx >> 6)
@@ -443,6 +452,9 @@ impl Known {
 
     #[inline(always)]
     fn mark_failed(&mut self, i: usize, s: usize) {
+        if s > self.max_s {
+            return;
+        }
         let idx = s * self.span + (i - self.from);
         if let Some(w) = self.bits.get_mut(idx >> 6) {
             *w |= 1u64 << (idx & 63);
@@ -1301,6 +1313,24 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         }
                         Op::AnyCharStarPeekNext { c } | Op::AnyCharMlStarPeekNext { c } => {
                             let ml = matches!(op, Op::AnyCharMlStarPeekNext { .. });
+                            if MODE == Mode::KNOWN && i >= known.from {
+                                while s < end {
+                                    if known.is_failed(i, s) {
+                                        break 'fail;
+                                    }
+                                    back!(FAILED, i, s, 0, 0);
+                                    if byte(str, s) == *c {
+                                        back!(ALT, i + 1, s, 0, 1);
+                                    }
+                                    let next = s + enc.mbc_enc_len(str, s);
+                                    if next > end || (!ml && byte(str, s) == b'\n') {
+                                        break 'fail;
+                                    }
+                                    s = next;
+                                }
+                                i += 1;
+                                continue;
+                            }
                             let PeekRun {
                                 e,
                                 times,
@@ -1718,6 +1748,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     if str.get(s..s + 2) == Some(&[*c, *d][..]) {
                                         other_way!(exit);
                                         s += 2;
+                                        if MODE == Mode::KNOWN && i >= known.from {
+                                            before = i + 1;
+                                        }
                                         i = after(i + 1, *next);
                                     } else {
                                         failed_for_all!(1);
@@ -2101,6 +2134,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             return retry_err();
                         }
                     }
+                    before = usize::MAX;
                 } else {
                     returns += 1;
                     if others > retry_limit {
@@ -2140,6 +2174,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
         };
 
         if MODE == Mode::KNOWN {
+            if bounds.retry_limit_in_search != 0 {
+                light.search_retries = light.search_retries.saturating_add(prefix_returns);
+            }
             return r;
         }
         if MODE >= Mode::SOME && others != 0 {
