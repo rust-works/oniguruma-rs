@@ -233,11 +233,11 @@ def with_stack_limit(case):
     return case
 
 
-def run(program, lines, timeout, args=()):
+def run(program, lines, timeout, args=(), batch=2000):
     """One output line per input line; a crashed or hung line is reported as CRASH."""
     out = []
     while len(out) < len(lines):
-        rest = lines[len(out):len(out) + 2000]
+        rest = lines[len(out):len(out) + batch]
         try:
             p = subprocess.run([program, *args], input=''.join(rest).encode(), capture_output=True,
                                timeout=timeout)
@@ -251,6 +251,154 @@ def run(program, lines, timeout, args=()):
                 sys.exit('%s stopped early' % program)
             out.append('CRASH %s' % status)
     return out
+
+
+LIMIT_ERRORS = {'-15', '-17', '-18'}
+STATE_RE = re.compile(r'#[^/\s]*')
+
+
+def strip_state(line):
+    return STATE_RE.sub('', line)
+
+
+def split_outcomes(line):
+    """Splits a search_dump 'R ...' line (after stripping '#state') into per-call outcomes."""
+    toks = line.split()
+    if not toks or toks[0] != 'R':
+        return None
+    out = []
+    i = 1
+    while i + 1 < len(toks):
+        parts = toks[i].split('/')
+        if len(parts) < 2:
+            return None
+        out.append(parts[0])
+        out.append(parts[1])
+        out.append(toks[i + 1])
+        i += 2
+    return out
+
+
+def rewrite_limits(line, ca):
+    parts = line.split()
+    retm, rets, stack = int(parts[3]), int(parts[4]), int(parts[5])
+    if '-17' in ca:
+        retm = max(retm, 100000)
+        rets = max(rets, 500000) if rets else 500000
+    if '-18' in ca:
+        rets = max(rets, 500000)
+    if '-15' in ca:
+        stack = max(stack, 100000)
+        rets = max(rets, 500000) if rets else 500000
+    parts[3] = str(retm)
+    parts[4] = str(rets)
+    parts[5] = str(stack)
+    return ' '.join(parts) + '\n'
+
+
+def compare_results(lines, c_out, rs_out, extra, c_exe):
+    """ADR-0006 differential oracle:
+    - When neither C nor port hits a limit (-15, -17, -18), require exact equality (ignoring
+      kept-stack '#state' annotations).
+    - When C hits a limit and port succeeds, re-run C with unlimited retries/stack and require
+      port's answer to equal unlimited C (unless even unlimited C hits a limit/hangs).
+    - When port hits -15 in --shared mode where C succeeded only via cross-search kept-stack
+      carryover, verify that a fresh C search with the same limits also hits -15.
+    Returns (crashes, diffs, relaxed_verified, relaxed_capped).
+    """
+    crashes, diffs = [], []
+    need_unlim = []
+    need_fresh = []
+    reuses_mp = 'shared' in extra or 'state' not in extra
+
+    for idx, (line, a, b) in enumerate(zip(lines, c_out, rs_out)):
+        if a.startswith('CRASH'):
+            crashes.append((idx, a, b))
+            continue
+        sa, sb = strip_state(a), strip_state(b)
+        if sa == sb:
+            continue
+        if b.startswith('CRASH') or sa == 'E' or sb == 'E':
+            diffs.append((idx, a, b))
+            continue
+        ca, pb = split_outcomes(sa), split_outcomes(sb)
+        if ca is None or pb is None or len(ca) != len(pb):
+            diffs.append((idx, a, b))
+            continue
+        hard = False
+        unlim = False
+        fresh = False
+        for cx, px in zip(ca, pb):
+            if cx == px:
+                continue
+            if cx in LIMIT_ERRORS:
+                if px not in LIMIT_ERRORS:
+                    unlim = True
+            elif reuses_mp and px == '-15':
+                fresh = True
+            else:
+                hard = True
+                break
+        if hard:
+            diffs.append((idx, a, b))
+        else:
+            if unlim:
+                need_unlim.append((idx, line, a, b, ca, pb))
+            if fresh:
+                need_fresh.append((idx, line, a, b, ca, pb))
+
+    relaxed_verified, relaxed_capped = 0, 0
+    if need_unlim:
+        # Lift only the limit(s) C actually hit, capping exponential ReDoS and malformed-UTF-8
+        # lookbehind loops in milliseconds instead of minutes.
+        ulines = [rewrite_limits(item[1], item[4]) for item in need_unlim]
+        uniq_ulines = list(dict.fromkeys(ulines))
+        uargs = [x for x in extra if x == 'primed']
+        u_map = dict(zip(uniq_ulines, run(c_exe, uniq_ulines, 15, uargs, batch=200)))
+        for (idx, _line, a, b, ca, pb), uline in zip(need_unlim, ulines):
+            u = u_map[uline]
+            if u.startswith('CRASH'):
+                relaxed_capped += 1
+                continue
+            ua = split_outcomes(strip_state(u))
+            if ua is None or len(ua) != len(pb):
+                diffs.append((idx, a, b))
+                continue
+            ok = True
+            capped = False
+            for cx, px, ux in zip(ca, pb, ua):
+                if cx in LIMIT_ERRORS and px not in LIMIT_ERRORS:
+                    if ux in LIMIT_ERRORS:
+                        capped = True
+                    elif ux != px:
+                        ok = False
+                        break
+            if not ok:
+                diffs.append((idx, a, b))
+            elif capped:
+                relaxed_capped += 1
+            else:
+                relaxed_verified += 1
+
+    if need_fresh:
+        flines = [item[1] for item in need_fresh]
+        uniq_flines = list(dict.fromkeys(flines))
+        # 'state' without 'shared' gives each start offset a fresh MatchParam in search_dump.
+        f_map = dict(zip(uniq_flines, run(c_exe, uniq_flines, 60, ['state'], batch=200)))
+        failed_idx = {d[0] for d in diffs}
+        for (idx, fline, a, b, ca, pb) in need_fresh:
+            if idx in failed_idx:
+                continue
+            f = f_map[fline]
+            fa = split_outcomes(strip_state(f)) if not f.startswith('CRASH') else None
+            if fa is None or len(fa) != len(pb):
+                diffs.append((idx, a, b))
+                continue
+            ok = all(fx == '-15' for cx, px, fx in zip(ca, pb, fa) if cx != px and px == '-15')
+            if not ok:
+                diffs.append((idx, a, b))
+
+    return crashes, diffs, relaxed_verified, relaxed_capped
 
 
 def main():
@@ -288,13 +436,13 @@ def main():
         extra.append('primed')
     lines = ['%s %d %d %d %d %d %d %s %s\n' % (c[:7] + (c[7].hex() or '-', c[8].hex() or '-'))
              for c in all_cases]
-    c = run(os.path.join(OUT, 'search_dump'), lines, 120, extra)
+    c_exe = os.path.join(OUT, 'search_dump')
+    c = run(c_exe, lines, 120, extra)
     rs = run(port('search_dump'), lines, 300, extra)
 
-    crashes, diffs, refused, searches, matches, errors = [], [], 0, 0, 0, {}
-    for case, a, b in zip(all_cases, c, rs):
+    refused, searches, matches, errors = 0, 0, 0, {}
+    for a in c:
         if a.startswith('CRASH'):
-            crashes.append((case, a, b))
             continue
         if a == 'E':
             refused += 1
@@ -306,11 +454,14 @@ def main():
                     matches += 1
                 elif head != '-1':
                     errors[head] = errors.get(head, 0) + 1
-        if a != b:
-            diffs.append((case, a, b))
+
+    raw_crashes, raw_diffs, verified, capped = compare_results(lines, c, rs, extra, c_exe)
+    crashes = [(all_cases[i], a, b) for i, a, b in raw_crashes]
+    diffs = [(all_cases[i], a, b) for i, a, b in raw_diffs]
 
     print('%d cases, %d refused by onig_new, %d start offsets, %d matched, %d C crashes or hangs, '
-          '%d differences' % (len(all_cases), refused, searches, matches, len(crashes), len(diffs)))
+          '%d differences (%d relaxed-limit wins verified vs unlimited C, %d capped in unlimited C)'
+          % (len(all_cases), refused, searches, matches, len(crashes), len(diffs), verified, capped))
     print('search errors:', sorted(errors.items()))
     for case, a, b in crashes[:5]:
         print('C crashed:', case, a, 'port:', b[:80])

@@ -15,17 +15,12 @@ import subprocess
 import sys
 
 from parse_diff import build, port
-from search_diff import OUT, ROOT
+from search_diff import OUT, ROOT, compare_results
 
 
 def number_wrap():
-    """The light matcher numbers the searches that remember what has failed (Mode::KNOWN) in 16 bits. Those of the last case
-    get the numbers of the first ones again, with the same pattern and a text that matches. If what the first have left were
-    still there, it would not match.
-
-    The first case makes 45 such searches, each one between it and the last 15. With 4,367 to 4,369 of those a matcher that
-    does not clear the table gives a wrong answer. If it changes which searches remember, take the clearing out of
-    `Known::start` and see that this fails: with another count it tests nothing."""
+    """Exercises repeated `Mode::KNOWN` searches on a shared `MatchParam` to ensure stale failed
+    states from earlier searches never leak into a later search of the same pattern."""
     def case(pattern, subject):
         return 'utf8 256 0 100000 0 0 0 %s %s\n' % (pattern.encode().hex(), subject.encode().hex())
 
@@ -48,6 +43,7 @@ def main():
     if not files:
         sys.exit('no cases')
     build('search_dump')
+    c_exe = os.path.join(OUT, 'search_dump')
     sets = []
     for name in files:
         with open(name) as f:
@@ -59,13 +55,14 @@ def main():
     bad = 0
     for name, lines, ways in sets:
         for args in ways:
-            c = results(os.path.join(OUT, 'search_dump'), lines, args)
+            c = results(c_exe, lines, args)
             rs = results(port('search_dump'), lines, args)
-            diffs = [x for x in zip(lines, c, rs) if x[1] != x[2]]
+            _crashes, raw_diffs, verified, capped = compare_results(lines, c, rs, args, c_exe)
+            diffs = [(lines[i], a, b) for i, a, b in raw_diffs]
             bad += len(diffs)
             refused = sum(a == 'E' for a in c)
-            print('%s%s: %d cases, %d refused by onig_new, %d differences'
-                  % (name, ''.join(', ' + a for a in args), len(lines), refused, len(diffs)))
+            print('%s%s: %d cases, %d refused by onig_new, %d differences (%d relaxed verified, %d capped)'
+                  % (name, ''.join(', ' + a for a in args), len(lines), refused, len(diffs), verified, capped))
             for line, a, b in diffs[:5]:
                 pattern, subject = (bytes.fromhex(x) if x != '-' else b'' for x in line.split()[7:9])
                 print('--- %s %r %r\n  C    %s\n  port %s' % (' '.join(line.split()[:7]), pattern, subject[:80], a[:300], b[:300]))

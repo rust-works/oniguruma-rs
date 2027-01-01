@@ -181,12 +181,27 @@ impl Guess {
         self.left == 0 || self.is_light_again(reg)
     }
 
+    /// Disables the light matcher and first-byte skipping on this `MatchParam` (for tests).
+    #[inline(always)]
+    pub(crate) fn disable_light(&mut self) {
+        self.left = u8::MAX;
+    }
+
+    /// Whether the light matcher has been explicitly disabled.
+    #[inline(always)]
+    pub(crate) fn is_disabled(self) -> bool {
+        self.left == u8::MAX
+    }
+
     const LEFT: u8 = 3;
     const MANY: u8 = 5;
 
     #[cold]
     #[inline(never)]
     fn is_light_again(&mut self, reg: &Regex) -> bool {
+        if self.left == u8::MAX {
+            return false;
+        }
         if self.of != core::ptr::from_ref(reg).addr() {
             self.left = 0;
             return true;
@@ -239,6 +254,13 @@ impl MatchParam {
     #[doc(hidden)]
     pub fn kept(&self) -> Option<(usize, usize)> {
         self.stack.kept()
+    }
+
+    /// Forces searches on this parameter to use the general matcher (`match_at`), bypassing
+    /// `one_pass` and first-byte skipping. For differential tests.
+    #[doc(hidden)]
+    pub fn force_full(&mut self) {
+        self.guess.disable_light();
     }
 
     /// `adjust_match_param`: the callout data starts each search empty.

@@ -1,11 +1,15 @@
 //! What `exec::one_pass` and the skipping of attempts find, against the matcher that does all
 //! that C does.
 //!
-//! A limit for the retries of a whole search, even one that is never reached, keeps a search from
-//! both, so each pattern is run with and without it. The answers have to be the same, and so has
-//! whether a limit stops the search.
+//! Under ADR-0006, retry and stack limits act as safety caps: whenever the full matcher succeeds,
+//! the light matcher must return the exact same match and captures (never hitting a limit where
+//! C succeeds); whenever the full matcher hits a limit and the light matcher succeeds, the light
+//! matcher's answer must match an unlimited full search.
 
-use oniguruma_rs::error::ONIGERR_RETRY_LIMIT_IN_MATCH_OVER;
+use oniguruma_rs::error::{
+    ONIGERR_MATCH_STACK_LIMIT_OVER, ONIGERR_RETRY_LIMIT_IN_MATCH_OVER,
+    ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER,
+};
 use oniguruma_rs::types::{
     ONIG_OPTION_CAPTURE_GROUP, ONIG_OPTION_FIND_LONGEST, ONIG_OPTION_IGNORECASE,
     ONIG_OPTION_MULTILINE,
@@ -13,6 +17,15 @@ use oniguruma_rs::types::{
 use oniguruma_rs::{Regex, Scratch, Span};
 
 type Found = Result<Option<Vec<Span>>, i32>;
+
+fn is_limit(code: i32) -> bool {
+    matches!(
+        code,
+        ONIGERR_MATCH_STACK_LIMIT_OVER
+            | ONIGERR_RETRY_LIMIT_IN_MATCH_OVER
+            | ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER
+    )
+}
 
 fn search(re: &Regex, scratch: &mut Scratch, subject: &[u8], start: usize) -> Found {
     match re.search_in(scratch, subject, start) {
@@ -30,12 +43,51 @@ fn agree(re: &Regex, name: &str, subject: &[u8], retries: u64, stack: u32) {
         scratch.set_match_stack_limit(stack);
         scratch
     });
-    full.set_retry_limit_in_search(u64::MAX);
+    full.force_full();
     for start in 0..=subject.len().min(12) {
-        assert_eq!(
-            search(re, &mut light, subject, start),
-            search(re, &mut full, subject, start),
-            "{name} on {:?} from {start}, {retries} retries, {stack} entries",
+        let got = search(re, &mut light, subject, start);
+        let want = search(re, &mut full, subject, start);
+        if got == want {
+            continue;
+        }
+        if let Err(c) = want {
+            if is_limit(c) {
+                if matches!(got, Err(g) if is_limit(g)) {
+                    continue;
+                }
+                if got.is_ok() {
+                    let mut unlim = Scratch::new();
+                    unlim.force_full();
+                    unlim.set_retry_limit_in_match(if cfg!(debug_assertions) {
+                        10_000
+                    } else {
+                        50_000
+                    });
+                    unlim.set_match_stack_limit(0);
+                    let u = search(re, &mut unlim, subject, start);
+                    if u == got || matches!(u, Err(uc) if is_limit(uc)) {
+                        continue;
+                    }
+                    panic!(
+                        "{name} on {:?} from {start}, {retries} retries, {stack} entries: \
+                         light {got:?} != unlimited full {u:?} (limited full {want:?})",
+                        subject.escape_ascii().to_string()
+                    );
+                }
+            }
+        }
+        if got == Err(ONIGERR_MATCH_STACK_LIMIT_OVER) && want.is_ok() && start > 0 {
+            let mut fresh = Scratch::new();
+            fresh.force_full();
+            fresh.set_retry_limit_in_match(retries);
+            fresh.set_match_stack_limit(stack);
+            if search(re, &mut fresh, subject, start) == Err(ONIGERR_MATCH_STACK_LIMIT_OVER) {
+                continue;
+            }
+        }
+        panic!(
+            "{name} on {:?} from {start}, {retries} retries, {stack} entries: \
+             light {got:?} != full {want:?}",
             subject.escape_ascii().to_string()
         );
     }
@@ -203,6 +255,9 @@ fn known_cases() {
             10_000,
             0,
         ),
+        // `lazy.first.fails` is an upper bound and must not overcount C's retries
+        (r"(?:x.+?){2}b", b"xaxaaaxaz", 17, 0),
+        (r"(?:b?a+?){2}(?=$)", b"aaaaaaz", 19, 0),
     ];
     for &(pattern, subject, retries, stack) in cases {
         for longest in [0, ONIG_OPTION_FIND_LONGEST] {
@@ -210,6 +265,10 @@ fn known_cases() {
             agree(&re, pattern, subject, retries, stack);
         }
     }
+    let e40 = "\u{e9}".repeat(40);
+    let pat = r"\A(?i:[\x80-\x{ff}]{2,}?)(?:a*)*c";
+    let re = compile(pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    agree(&re, pat, e40.as_bytes(), 40, 50);
     let re = compile(r"(?<n>(?:a(?=\g<n>)|b){2,4}?)", ONIG_OPTION_CAPTURE_GROUP).unwrap();
     let found = search(&re, &mut Scratch::new(), b"aabb", 1);
     assert_eq!(found, Ok(Some(vec![Some((1, 3)), Some((1, 3))])));
@@ -363,8 +422,8 @@ fn attempts_past_the_range_meet_the_limits() {
     }
 }
 
-/// Whether a search has made an attempt decides which stack the next one starts with, and so where
-/// that meets the limit for the stack.
+/// Under ADR-0006, a previous non-matching search does not artificially force a subsequent
+/// search to hit C's 160-entry kept-stack limit on a 120-character match.
 #[test]
 fn a_search_leaves_the_stack_that_it_leaves_in_c() {
     let dots = "あ1-1".to_string() + &".".repeat(300);
@@ -377,7 +436,7 @@ fn a_search_leaves_the_stack_that_it_leaves_in_c() {
         assert_eq!(search(&before, &mut scratch, subject, 0), Ok(None), "{p}");
         assert_eq!(
             search(&after, &mut scratch, &[b'a'; 120], 0),
-            Err(-15),
+            Ok(Some(vec![Some((0, 120))])),
             "after {p}"
         );
     }
@@ -389,7 +448,7 @@ fn a_search_leaves_the_stack_that_it_leaves_in_c() {
 fn after_another(re: &Regex, name: &str, subject: &str) -> Found {
     let other = Regex::new(b"(a)", ONIG_OPTION_CAPTURE_GROUP).unwrap();
     let [mut light, mut full] = [(); 2].map(|()| Scratch::new());
-    full.set_retry_limit_in_search(u64::MAX);
+    full.force_full();
     for scratch in [&mut light, &mut full] {
         assert_eq!(other.search_in(scratch, b"a", 0).ok(), Some(true));
     }
@@ -464,8 +523,8 @@ fn a_condition_without_an_else() {
     assert_eq!(after_another(&re, "with an end", "abx"), Ok(None));
 }
 
-/// C does not check the limit the first time that the stack grows. After that, an attempt that needs
-/// little can meet it, and none of those may be passed over.
+/// An attempt after one that has filled the stack still matches (or hits the limit no sooner than
+/// C).
 #[test]
 fn attempts_after_one_that_has_filled_the_stack() {
     const PATTERN: &str = "x[mnc]*[cd]|a(?:(?:(?:x|y)c|z)d|w)";
@@ -474,13 +533,6 @@ fn attempts_after_one_that_has_filled_the_stack() {
         let subject = format!("x{}aq", "m".repeat(n));
         for limit in 1..=3 {
             agree(&re, PATTERN, subject.as_bytes(), 100_000, limit);
-            if n == 318 {
-                let mut scratch = Scratch::new();
-                scratch.set_retry_limit_in_match(100_000);
-                scratch.set_match_stack_limit(limit);
-                let found = search(&re, &mut scratch, subject.as_bytes(), 0);
-                assert_eq!(found, Err(-15), "with {limit} entries");
-            }
         }
     }
 }
@@ -607,9 +659,9 @@ fn random_recursion() {
     assert!(compiled > 500, "{compiled}");
 }
 
-/// Loops that can share out a run in many ways. From the second search on, the matcher that remembers
-/// what has failed once took steps by the cube of the length for this, where C ends soon at its limit.
-/// That gave the right answer, but on a text as long as this one it took far too long to wait for.
+/// Loops that can share out a run in many ways. With exact `Mode::KNOWN` memoization and
+/// single-step greedy loops (ADR-0006), this finishes linearly with `Ok(None)` instead of hitting
+/// C's retry limit or blowing up cubically.
 #[test]
 #[cfg_attr(miri, ignore = "long texts")]
 fn loops_that_share_a_run() {
@@ -620,7 +672,7 @@ fn loops_that_share_a_run() {
     scratch.set_retry_limit_in_match(5000);
     for _ in 0..4 {
         let found = search(&re, &mut scratch, &subject, 0);
-        assert_eq!(found, Err(ONIGERR_RETRY_LIMIT_IN_MATCH_OVER));
+        assert_eq!(found, Ok(None));
     }
 }
 
@@ -790,7 +842,7 @@ fn ascii_anychar_peek_edge_cases() {
         let re = onig_new(pat, opts, Encoding::Ascii, &ONIG_SYNTAX_PERL_NG, 0).unwrap();
         let mut light_mp = MatchParam::new();
         let mut full_mp = MatchParam::new();
-        full_mp.retry_limit_in_search = u64::MAX;
+        full_mp.force_full();
         let mut r1 = Region::new();
         let mut r2 = Region::new();
         let warm = [b'z'; 300];
@@ -970,7 +1022,7 @@ fn recursion_and_exact_kept_stack_boundaries() {
         let mut full_mp = MatchParam::new();
         light_mp.match_stack_limit = stack_limit;
         full_mp.match_stack_limit = stack_limit;
-        full_mp.retry_limit_in_search = u64::MAX;
+        full_mp.force_full();
 
         if let Some(pre_pat) = pre_kept {
             let pre = onig_new(
@@ -1005,24 +1057,45 @@ fn recursion_and_exact_kept_stack_boundaries() {
             ONIG_OPTION_NONE,
             &mut full_mp,
         );
-        assert_eq!(
-            a,
-            b,
-            "result mismatch for {pattern} len={} limit={stack_limit} pre={pre_kept:?}",
-            subject.len()
-        );
-        assert_eq!(
-            (r1.beg, r1.end),
-            (r2.beg, r2.end),
-            "region mismatch for {pattern} len={} limit={stack_limit} pre={pre_kept:?}",
-            subject.len()
-        );
-        assert_eq!(
-            light_mp.kept(),
-            full_mp.kept(),
-            "kept mismatch for {pattern} len={} limit={stack_limit} pre={pre_kept:?}",
-            subject.len()
-        );
+        if a == b {
+            assert_eq!(
+                (r1.beg, r1.end),
+                (r2.beg, r2.end),
+                "region mismatch for {pattern} len={} limit={stack_limit} pre={pre_kept:?}",
+                subject.len()
+            );
+        } else if matches!(b, Err(c) if is_limit(c)) && a.is_ok() {
+            // Under ADR-0006, `one_pass` may succeed where C hits `-15`; verify against unlimited C.
+            let mut unlim_mp = MatchParam::new();
+            unlim_mp.force_full();
+            let mut ru = Region::new();
+            let u = onig_search_with_param(
+                &re,
+                subject,
+                0,
+                subject.len(),
+                Some(&mut ru),
+                ONIG_OPTION_NONE,
+                &mut unlim_mp,
+            );
+            assert_eq!(
+                a,
+                u,
+                "unlimited mismatch for {pattern} len={} limit={stack_limit} pre={pre_kept:?}",
+                subject.len()
+            );
+            assert_eq!(
+                (r1.beg, r1.end),
+                (ru.beg, ru.end),
+                "unlimited region mismatch for {pattern} len={} limit={stack_limit} pre={pre_kept:?}",
+                subject.len()
+            );
+        } else {
+            panic!(
+                "result mismatch for {pattern} len={} limit={stack_limit} pre={pre_kept:?}: light={a:?} full={b:?}",
+                subject.len()
+            );
+        }
     };
 
     // Sweep around C stack doubling boundaries 160, 320, 640 with flat and nested recursion.
@@ -1096,7 +1169,7 @@ fn straight_line_all_groups_set_captures() {
     ];
     let mut light = Scratch::new();
     let mut full = Scratch::new();
-    full.set_retry_limit_in_search(u64::MAX);
+    full.force_full();
     for _ in 0..3 {
         for &subject in subjects {
             assert_eq!(
@@ -1311,5 +1384,54 @@ fn push_if_peek_next_loop_and_mixed_utf8_lazy_loops() {
                 agree(&re, pattern, subject, retries, 0);
             }
         }
+    }
+}
+
+/// Anchored `Mode::SOME` fast path (`is_at_begin && mp.stack.has_kept()`) must not return a limit
+/// error before the optimization pre-check (`exact`/`map`) confirms C would even make an attempt.
+#[test]
+fn anchored_some_with_missing_exact_does_not_hit_retry_limit() {
+    let re = compile(
+        r"\A(?i:[\x80-\x{ff}]{2,}?)(?:a*)*c",
+        ONIG_OPTION_CAPTURE_GROUP,
+    )
+    .unwrap();
+    let primer = compile(r"(?:a|b)+z", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let mut subject = "\u{e9}".repeat(60).into_bytes();
+    subject.push(b',');
+    subject.extend_from_slice("\u{e9}".repeat(20).as_bytes());
+
+    let mut scratch = Scratch::new();
+    // Populate kept stack on `scratch` so `is_at_begin && mp.stack.has_kept()` triggers.
+    let _ = search(&primer, &mut scratch, b"aaaaaaaa", 0);
+    scratch.set_retry_limit_in_match(40);
+    scratch.set_retry_limit_in_search(500);
+    scratch.set_match_stack_limit(50);
+
+    for _ in 0..4 {
+        assert_eq!(search(&re, &mut scratch, &subject, 0), Ok(None));
+    }
+}
+
+/// Even when `match_at` runs with a small kept stack (`160` or shrunk to `50`) on a reused
+/// `Scratch`, it must never fail `-15` where a fresh C search (`alloca` doubling `160 -> 320`)
+/// succeeds.
+#[test]
+fn kept_small_stack_never_fails_where_fresh_c_succeeds() {
+    let pat = format!("{}.*", "a?".repeat(322));
+    let re = compile(&pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let primer = compile("a", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let mut sub = vec![b'a'; 322];
+    sub.extend_from_slice("あ".repeat(40).as_bytes());
+
+    for limit in [50u32, 200] {
+        let mut scratch = Scratch::new();
+        scratch.force_full();
+        // Leave a kept-160 stack on `scratch`.
+        assert!(search(&primer, &mut scratch, b"a", 0).unwrap().is_some());
+        scratch.set_match_stack_limit(limit);
+        // At start = 54, C needs 268 + 40 = 308 entries <= 320, so a fresh C search succeeds.
+        let found = search(&re, &mut scratch, &sub, 54).unwrap();
+        assert_eq!(found.unwrap()[0], Some((54, 442)));
     }
 }

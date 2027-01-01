@@ -22,8 +22,7 @@ use super::vm::{
 };
 use super::{fill, lengthen, stack::INVALID, Region};
 use crate::compile::{
-    First, Follow, Lazy, Mode, Next, OnePass, Op, Regex, TextSegmentBoundaryType, MOST_LOOKED_AT,
-    MOST_REPEATS, MOST_TRIED, MOST_TRIED_OPS,
+    First, Follow, Lazy, Mode, Next, OnePass, Op, Regex, TextSegmentBoundaryType, MOST_REPEATS,
 };
 use crate::enc::{onigenc_get_prev_char_head, onigenc_step_back, Encoding};
 use crate::types::*;
@@ -33,70 +32,52 @@ pub(super) const LEFT: isize = isize::MIN;
 /// The same of `Mode::ALL`, because it goes back often: `Mode::KNOWN` may be better at it.
 pub(super) const OFTEN: isize = LEFT + 1;
 
-/// How much C's stack may hold and how many backtracks it may make without anything to notice.
+/// Safety limits and search-start anchor for `exec::one_pass`.
 #[derive(Clone, Copy)]
 pub(super) struct Bounds {
-    /// The first is the entries that stay, the other the choices there may be, for no more than
-    /// `MOST_LOOKED_AT` backtracks each.
-    stack: usize,
-    choices: u64,
     /// `retry_limit_in_match`.
-    backtracks: u64,
+    retry_limit_in_match: u64,
+    /// `retry_limit_in_search`, or 0 if unlimited.
+    retry_limit_in_search: u64,
     /// Where the search started, for `\\G`.
     from: usize,
-    /// `OnePass::room`: max temporary C stack entries above `height` (including `FINISH`).
-    room: u8,
-    /// Maximum `height` `Mode::ALL` may reach before bailing to `LEFT`.
-    max_stack: usize,
+    /// Effective stack-entry cap (`usize::MAX` when `match_stack_limit == 0`).
+    stack_limit: usize,
 }
 
 impl Bounds {
     pub(super) fn new(
-        one_pass: OnePass,
-        stack: usize,
-        stack_limit: u32,
-        backtracks: u64,
+        first_cap: usize,
+        match_stack_limit: u32,
+        retry_limit_in_match: u64,
+        retry_limit_in_search: u64,
         from: usize,
     ) -> Self {
-        let room = one_pass.room();
-        let choices = backtracks / u64::from(MOST_LOOKED_AT);
-        match stack.checked_sub(usize::from(room)) {
-            Some(stack_room) => {
-                let max_stack = if stack_limit == 0 {
-                    (u32::MAX as usize) - usize::from(room) - 1
-                } else if (stack_limit as usize) <= stack {
-                    stack_room
-                } else {
-                    (stack_limit as usize).saturating_sub(usize::from(room))
-                };
-                Self {
-                    stack: stack_room,
-                    choices,
-                    backtracks,
-                    from,
-                    room,
-                    max_stack,
-                }
-            }
-            None => Self {
-                stack: 0,
-                choices: 0,
-                backtracks: 0,
-                from,
-                room,
-                max_stack: 0,
-            },
+        // C's initial alloca stack (160) doubles to 320 without checking `match_stack_limit`, and
+        // when `cap > limit` C lets one more push through before failing. Flooring `stack_limit` at
+        // `first_cap.max(2 * INIT_MATCH_STACK_SIZE) + 1` ensures `one_pass` never hits `-15` where
+        // C succeeds, while still capping unbounded stack growth.
+        let floor = first_cap.max(2 * INIT_MATCH_STACK_SIZE).saturating_add(1);
+        let stack_limit = if match_stack_limit == 0 {
+            usize::MAX
+        } else {
+            (match_stack_limit as usize).max(floor)
+        };
+        Self {
+            retry_limit_in_match,
+            retry_limit_in_search,
+            from,
+            stack_limit,
         }
     }
 }
 
 /// An attempt that goes back more often than this is likely to go on for long (`(a+)+b`), and
-/// `Mode::KNOWN` or `match_at` is faster at that. They start the attempt again, so this is also
-/// what can be lost.
+/// `Mode::KNOWN` (if memoizable) is faster at that.
 pub(super) const MOST_RETURNS: u32 = 50;
 /// For a pattern that cannot switch to `Mode::KNOWN`, allow more per-attempt backtracks before
 /// handing off to `match_at`, so moderate backtracking stays in `one_pass` with O(1) `counts`.
-const MOST_RETURNS_UNMEMOIZABLE: u64 = 512;
+const MOST_RETURNS_UNMEMOIZABLE: u32 = 512;
 /// An attempt that goes back no more often than this on the average is faster than one of `match_at`.
 const FEW_RETURNS: u32 = 4;
 /// The same for the bytes that lazy loops have gone through at once, from the start of each attempt:
@@ -180,8 +161,6 @@ impl Ways {
 struct Back {
     b: usize,
     kind: u32,
-    /// How high C's stack was at the most before it.
-    height: u32,
     c: usize,
     a: usize,
 }
@@ -391,57 +370,8 @@ pub(super) fn rounds_far(bs: &BitSet, is_not: bool, c: u8, d: u8, rest: &[u8]) -
 /// search before has made of it later.
 const MIN_BACK: usize = 160;
 
-/// For `Mode::KNOWN`: what has failed, so that it is not tried again.
-///
-/// Without back references, counts and cuts, what comes of an operation at a place of the text
-/// does not depend on how it was reached. If it has failed, it fails again, after as many
-/// backtracks, and with as many entries on the stack. So these only have to be added up, and an
-/// attempt that takes C exponentially many steps, which end at `retry_limit_in_match`, takes no
-/// more than there are places and operations.
-#[derive(Debug, Clone, Default)]
-struct Known {
-    /// Of a power of two, by place and operation; a later one takes the room of an earlier one.
-    failed: Vec<Failed>,
-    /// For each `FAILED` entry of `back`: the counts when it was pushed, and how high the stack
-    /// had been since the one before.
-    open: Vec<(Count, u32)>,
-    /// Operations before this one set groups that a failure does not reset.
-    from: usize,
-    /// In the keys of this search, so that the table need not be cleared for each. Never 0.
-    search: u16,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Failed {
-    /// The search, the operation and the place.
-    key: u64,
-    count: Count,
-    /// By how much the stack was higher at the most.
-    height: u32,
-}
-
-/// Backtracks of C's.
-#[derive(Debug, Clone, Copy, Default)]
-struct Count {
-    /// It has made this many or more.
-    least: u64,
-    /// `others`, which is what is counted of C's.
-    most: u64,
-}
-
-/// An attempt of `Mode::KNOWN` that goes back or round a loop more often than this is left to
-/// `match_at`: so often for each backtrack that C may make and for each place of the text, and in any
-/// case. This is only a net for a fault: `Count::least` is all that C has made, so the attempt ends before,
-/// at C's limit. If it were too small, one could go on for as many steps as the cube of the length. What a
-/// loop goes through at once is not counted: C goes through that too, and often more than once.
-const MOST_STEPS: u64 = 4;
-const LEAST_STEPS: u64 = 4096;
-
-/// More than any count gets to by single steps, so that adding these does not overflow.
-const MOST_COUNTED: u64 = 1 << 60;
-/// How many times fewer the backtracks counted have to be than what C may make.
-const COUNT_MARGIN: u64 = 2;
-const MOST_FAILED: usize = 1 << 13;
+/// Maximum number of `(op, pos)` bits in `Known::bits` (16M bits = 2 MiB max).
+const MOST_KNOWN_BITS: usize = 1 << 24;
 /// A lazy loop that goes on without going round comes to an operation with what has failed once in so
 /// many bytes, at the same places from wherever it starts. Else each attempt would go through the text
 /// that the one before it has gone through. A power of two.
@@ -449,33 +379,74 @@ const LAZY_MARKS: usize = 16;
 /// `MIN_BACK` with the `FAILED` entries.
 const MOST_BACK_KNOWN: usize = 1024;
 
+/// Exact 1-bit-per-`(op, pos)` failed-state set for `Mode::KNOWN`.
+///
+/// For any memoizable suffix `code[from..]`, recording each failed `(i, s)` guarantees linear
+/// `O(|ops| * |str|)` work with zero hash collisions and no simulated C retry/stack accounting.
+#[derive(Debug, Clone, Default)]
+struct Known {
+    /// Bitset of failed `(i - from, s)` pairs for the current search (or current attempt when
+    /// `per_attempt` is true).
+    bits: Vec<u64>,
+    /// Operations before this index are not memoized.
+    from: usize,
+    /// Number of operations in `from..code.len()`.
+    span: usize,
+    /// Number of active `u64` words in `bits`.
+    words: usize,
+    /// True when `code[from..]` reads a capture group fixed before `from`, so failed states depend
+    /// on the attempt's `start` and `bits` must be cleared per attempt.
+    per_attempt: bool,
+}
+
 impl Known {
-    /// Before the first attempt of a search. False if the program or the text is not one for this, or
-    /// there is no memory for it.
+    /// Before the first attempt of a search. `Ok(false)` if the program or the text is not one for
+    /// this; `Err(ONIGERR_MEMORY)` if there is no memory for it.
     #[cold]
     #[inline(never)]
-    fn start(&mut self, reg: &Regex, str: &[u8], back: &mut Vec<Back>) -> bool {
-        let Some(from) = reg.known_from() else {
-            return false;
+    fn start(&mut self, reg: &Regex, str: &[u8], back: &mut Vec<Back>) -> Result<bool, i32> {
+        let Some((from, per_attempt)) = reg.known_from() else {
+            return Ok(false);
         };
-        if str.len() >= u32::MAX as usize || reg.ops.len() > usize::from(u16::MAX) {
-            return false;
+        let span = reg.code().len().saturating_sub(from);
+        if span == 0 {
+            return Ok(false);
         }
-        let places = (str.len() + 1).saturating_mul(reg.ops.len());
-        let n = places.min(MOST_FAILED).next_power_of_two();
+        let Some(bits) = (str.len() + 1).checked_mul(span) else {
+            return Ok(false);
+        };
+        if bits > MOST_KNOWN_BITS {
+            return Ok(false);
+        }
+        let words = bits.div_ceil(64);
+        if self.bits.len() < words && !lengthen(&mut self.bits, words) {
+            return Err(ONIGERR_MEMORY);
+        }
+        if back.len() < MOST_BACK_KNOWN && !lengthen(back, MOST_BACK_KNOWN) {
+            return Err(ONIGERR_MEMORY);
+        }
+        self.bits[..words].fill(0);
         self.from = from;
-        self.search = self.search.wrapping_add(1);
-        if self.search == 0 {
-            self.failed.clear();
-            self.search = 1;
-        }
-        lengthen(&mut self.failed, n) && lengthen(back, MOST_BACK_KNOWN)
+        self.span = span;
+        self.words = words;
+        self.per_attempt = per_attempt;
+        Ok(true)
     }
 
-    fn slot(&mut self, ops: usize, i: usize, s: usize) -> (u64, &mut Failed) {
-        let k = s.wrapping_mul(ops).wrapping_add(i) & (self.failed.len() - 1);
-        let key = u64::from(self.search) << 48 | (i as u64) << 32 | s as u64;
-        (key, &mut self.failed[k])
+    #[inline(always)]
+    fn is_failed(&self, i: usize, s: usize) -> bool {
+        let idx = s * self.span + (i - self.from);
+        self.bits
+            .get(idx >> 6)
+            .is_some_and(|&w| (w >> (idx & 63)) & 1 != 0)
+    }
+
+    #[inline(always)]
+    fn mark_failed(&mut self, i: usize, s: usize) {
+        let idx = s * self.span + (i - self.from);
+        if let Some(w) = self.bits.get_mut(idx >> 6) {
+            *w |= 1u64 << (idx & 63);
+        }
     }
 }
 
@@ -489,13 +460,6 @@ fn grow_back(back: &mut Vec<Back>) -> bool {
     }
     back.resize(back.len() + add, Back::default());
     true
-}
-
-/// Makes room for one more in `list`, which is full. False if there is no memory for it.
-#[cold]
-#[inline(never)]
-fn has_grown<T>(list: &mut Vec<T>) -> bool {
-    list.try_reserve(1).is_ok()
 }
 
 #[inline]
@@ -519,14 +483,12 @@ pub(super) struct Light<'a> {
     most: isize,
     /// What lazy loops have gone through at once in `Mode::ALL`, less `FEW_PASSED` for each attempt.
     passed: usize,
+    /// Actual backtracks accumulated across attempts in this search (for `retry_limit_in_search`).
+    search_retries: u64,
     /// Whether an attempt hit `OFTEN` and could not switch to `Mode::KNOWN`.
     pub(super) left_often: bool,
     /// `OnePass::all_groups_set`: skip clearing `mem[1..]` before each `Mode::NONE` attempt.
     all_groups_set: bool,
-    /// Search-wide `[peak_min, peak_max]` bounds on C's peak stack depth (including `FINISH`)
-    /// across attempts in `Mode::ALL`.
-    pub(super) peak_min: usize,
-    pub(super) peak_max: usize,
 }
 
 /// The places after that of an attempt, for one that fails to go on with. Where many fail soon, that
@@ -570,11 +532,10 @@ impl<'a> Light<'a> {
             best: (ONIG_MISMATCH as isize, 0),
             most: -1,
             passed: 0,
+            search_retries: 0,
             keep: INVALID,
             left_often: false,
             all_groups_set: false,
-            peak_min: 0,
-            peak_max: 0,
         }
     }
 
@@ -615,16 +576,12 @@ impl<'a> Light<'a> {
     #[inline(never)]
     fn attempt_with_all(&mut self, way: OnePass) -> Attempt {
         let enc = self.reg.enc;
-        let room = self.bounds.stack.max(MIN_BACK);
-        if self.work.back.len() < room && !lengthen(&mut self.work.back, room) {
+        if self.work.back.len() < MIN_BACK && !lengthen(&mut self.work.back, MIN_BACK) {
             // `match_at` needs less, or has the error that C has
             return |_, _, _| LEFT;
         }
         if self.reg.options & ONIG_OPTION_FIND_LONGEST != 0 {
-            if way.most() != 0
-                && self.bounds.choices > MOST_TRIED
-                && self.bounds.stack > MOST_TRIED_OPS
-            {
+            if way.most() != 0 {
                 self.most = isize::from(way.most());
             }
             if enc == Encoding::Utf8 {
@@ -655,11 +612,13 @@ impl<'a> Light<'a> {
             (Encoding::Ascii, true) => longest::<false, { Mode::KNOWN }>,
         };
         let Work { back, known } = &mut *self.work;
-        if known.start(self.reg, self.str, back) {
-            (attempt(self, start, None), attempt)
-        } else {
-            self.left_often = true;
-            (LEFT, attempt)
+        match known.start(self.reg, self.str, back) {
+            Ok(true) => (attempt(self, start, None), attempt),
+            Ok(false) => {
+                self.left_often = true;
+                (LEFT, attempt)
+            }
+            Err(code) => (code as isize, attempt),
         }
     }
 }
@@ -729,11 +688,33 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
             fill(&mut mem[1..], [INVALID; 2]);
         }
 
+        let (retry_limit, search_limited) =
+            if MODE >= Mode::SOME && bounds.retry_limit_in_search != 0 {
+                let rem = bounds
+                    .retry_limit_in_search
+                    .saturating_sub(light.search_retries);
+                if rem < bounds.retry_limit_in_match {
+                    (rem, true)
+                } else {
+                    (bounds.retry_limit_in_match, false)
+                }
+            } else {
+                (bounds.retry_limit_in_match, false)
+            };
+        let retry_err = || -> isize {
+            if search_limited {
+                ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER as isize
+            } else {
+                ONIGERR_RETRY_LIMIT_IN_MATCH_OVER as isize
+            }
+        };
+        if MODE == Mode::KNOWN && known.per_attempt {
+            known.bits[..known.words].fill(0);
+        }
+
         let mut s = start;
         let mut i = 0;
-        // the entries C has pushed, if none had come off; and choices that push nothing in the end
-        let mut pushed = 0;
-        let mut others = 0;
+        let mut others = 0u64;
         let mut ways = Ways {
             to: [0; MOST_WAYS],
             n: 0,
@@ -744,49 +725,17 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
         };
         let mut marks = [0; MOST_REPEATS];
         let mut counts = [0u32; MOST_REPEATS];
-        // for `ALL`: the entries of `back`, how high C's stack is at the most, and the longest match
         let mut n_back = 0;
-        let mut height = 0u32;
-        let mut peak = 0u32;
-        let mut exact_height = true;
         let mut longest = ONIG_MISMATCH as isize;
         let mut keep = start;
         let mut calls = Calls {
             last: usize::MAX,
             depth: 0,
         };
-        // for `KNOWN`: the operation before, how often C has gone back at least, and how high the
-        // stack was since the last `FAILED`
+        // for `KNOWN`: the operation before, and prefix backtracks before `known.from`
         let mut before = 0;
-        let mut least = 0u64;
-        let mut high = 0u32;
-        // and how often it has gone back or round a loop, and may
-        let mut steps = 0u64;
-        let mut most_steps = 0;
-        if MODE == Mode::KNOWN {
-            known.open.clear();
-            most_steps = bounds.backtracks.saturating_add(end as u64);
-            most_steps = most_steps.saturating_mul(MOST_STEPS).max(LEAST_STEPS);
-        }
+        let mut prefix_returns = 0u64;
 
-        macro_rules! raise_height {
-            ($n:expr) => {{
-                height = u32::try_from($n).map_or(u32::MAX, |n| height.saturating_add(n));
-                let cap = if MODE == Mode::ALL {
-                    bounds.max_stack
-                } else {
-                    bounds.stack
-                };
-                if height as usize > cap {
-                    return LEFT;
-                }
-                if MODE == Mode::ALL {
-                    peak = peak.max(height);
-                } else if MODE == Mode::KNOWN {
-                    high = high.max(height);
-                }
-            }};
-        }
         macro_rules! other_way {
             ($to:expr) => {
                 if MODE >= Mode::ALL {
@@ -796,21 +745,21 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                 }
             };
         }
-        // For `$n` entries of C's.
         macro_rules! back {
-            ($kind:expr, $a:expr, $b:expr, $c:expr, $n:expr) => {{
-                if n_back == back.len() && (MODE == Mode::KNOWN || !grow_back(back)) {
-                    return LEFT;
+            ($kind:expr, $a:expr, $b:expr, $c:expr, $_n:expr) => {{
+                if MODE == Mode::ALL && n_back >= bounds.stack_limit {
+                    return ONIGERR_MATCH_STACK_LIMIT_OVER as isize;
+                }
+                if n_back == back.len() && !grow_back(back) {
+                    return ONIGERR_MEMORY as isize;
                 }
                 back[n_back] = Back {
                     kind: $kind,
-                    height,
                     a: $a,
                     b: $b,
                     c: $c,
                 };
                 n_back += 1;
-                raise_height!($n);
             }};
         }
         // After a loop at `i`, which goes on at `$exit` from each of the `$n` places from `$lo` on.
@@ -823,9 +772,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     } else if n == e - lo {
                         back!(RUN, i, lo, e - 1, n * $each);
                     } else if $clean {
-                        if MODE == Mode::ALL {
-                            exact_height = false;
-                        }
                         back!(RUN_CHARS, i, lo, char_before(str, e), n * $each);
                     } else {
                         return LEFT;
@@ -834,43 +780,34 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
             }};
         }
 
-        // Ways that C has pushed and that have failed at once, where `ALL` and `KNOWN` count that,
+        // Ways that C has pushed and that have failed at once: not needed under ADR-0006.
         macro_rules! failed {
             ($n:expr) => {
-                if MODE >= Mode::ALL {
-                    let n: u64 = $n;
-                    others += n;
-                    if MODE == Mode::KNOWN {
-                        least += n;
-                    }
-                }
+                let _ = $n;
             };
         }
         // and where all do.
         macro_rules! failed_for_all {
             ($n:expr) => {
-                others += $n;
-                if MODE == Mode::KNOWN {
-                    least += $n;
+                if MODE >= Mode::SOME && MODE != Mode::KNOWN {
+                    others += $n;
                 }
             };
         }
 
-        // A lazy loop has gone on through the text at once: no further than the limit lets C go.
+        // A lazy loop has gone on through the text at once: no further than the retry limit lets it go.
         macro_rules! lazy_limit {
             () => {
-                if MODE == Mode::KNOWN {
-                    // as after a failure
-                    if least > bounds.backtracks.saturating_add(2) {
-                        return ONIGERR_RETRY_LIMIT_IN_MATCH_OVER as isize;
+                if MODE == Mode::ALL {
+                    if others > retry_limit {
+                        return if reg.known_from().is_some() {
+                            OFTEN
+                        } else {
+                            retry_err()
+                        };
                     }
-                } else if MODE == Mode::ALL {
-                    if others >= bounds.backtracks {
-                        return OFTEN;
-                    }
-                } else if others >= bounds.choices {
-                    // it would be left in the end, and may come here for each place
-                    return LEFT;
+                } else if MODE == Mode::SOME && others > retry_limit {
+                    return retry_err();
                 }
             };
         }
@@ -929,40 +866,14 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     }};
                 }
                 loop {
-                    if MODE == Mode::KNOWN {
+                    if MODE == Mode::KNOWN && i >= known.from {
                         let is_back = i < before;
                         before = i;
                         if is_back {
-                            // Round a loop, or after a failure.
-                            steps += 1;
-                            if i < known.from {
-                                return LEFT;
-                            }
-                            let (key, failed) = known.slot(ops.len(), i, s);
-                            if failed.key == key {
-                                let Failed {
-                                    count, height: h, ..
-                                } = *failed;
-                                let there = height.saturating_add(h);
-                                if there as usize > bounds.stack {
-                                    return LEFT;
-                                }
-                                high = high.max(there);
-                                least = (least + count.least).min(MOST_COUNTED);
-                                others = (others + count.most).min(MOST_COUNTED);
+                            // Round a loop, or after a failure: exact failed-state lookup.
+                            if known.is_failed(i, s) {
                                 break 'fail;
                             }
-                            let count = Count {
-                                least,
-                                most: others,
-                            };
-                            if known.open.len() == known.open.capacity()
-                                && !has_grown(&mut known.open)
-                            {
-                                return LEFT;
-                            }
-                            known.open.push((count, high));
-                            high = height;
                             back!(FAILED, i, s, 0, 0);
                         }
                     }
@@ -980,7 +891,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 longest = longest.max(n);
                                 break 'fail;
                             }
-                            if MODE == Mode::ALL {
+                            if MODE >= Mode::ALL {
                                 light.keep = keep.min(s);
                             }
                             break 'run n;
@@ -1099,7 +1010,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                         let exit = i.wrapping_add_signed(*addr as isize);
                                         loop {
                                             other_way!(exit);
-                                            pushed += 1;
                                             let there = s + n as usize <= end
                                                 && byte(str, s) == byte(str, beg)
                                                 && (n == 1 || same_bytes(str, s, beg, n));
@@ -1138,7 +1048,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 back!(START | (*num as u32) << KIND_BITS, s, b, c, 1);
                             }
                             mem[*num as usize] = [s, INVALID];
-                            pushed += 1;
                             i += 1;
                             go_straight!();
                         }
@@ -1152,16 +1061,13 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 back!(END | (*num as u32) << KIND_BITS, 0, b, c, 1);
                             }
                             mem[*num as usize][1] = s;
-                            pushed += 1;
                             i = after(i, *next);
                         }
                         Op::Jump { addr } => i = i.wrapping_add_signed(*addr as isize),
 
                         Op::Call { addr } if MODE == Mode::ALL && NEST => {
-                            if others >= bounds.backtracks {
-                                // It would be left in the end, as `others` never gets smaller here.
-                                // With many calls that is late, and `match_at` does all of it again.
-                                return LEFT;
+                            if others > retry_limit {
+                                return retry_err();
                             }
                             if calls.depth == MAX_NEST_LEVEL {
                                 break 'fail;
@@ -1175,7 +1081,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 let [b, c] = mem[*num as usize];
                                 back!(START | (*num as u32) << KIND_BITS, s, b, c, 1);
                                 mem[*num as usize] = [s, INVALID];
-                                pushed += 1;
                                 i += 1;
                             }
                             go_straight!();
@@ -1185,10 +1090,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 return LEFT;
                             };
                             if reg.repeat_range.is_empty() && n_back == calls.last + 1 {
-                                // Nothing was pushed during this call: collapse `[CALL, RETURN]` in
-                                // `back` while still accounting for C's `+1` `STK_RETURN` on `height`.
                                 n_back = calls.last;
-                                raise_height!(1);
                             } else {
                                 if !reg.repeat_range.is_empty() {
                                     // `repeat_count` does not see what has been counted in the call
@@ -1217,13 +1119,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             if let (Some(Op::Return), true) =
                                 (ops.get(i + 1), reg.repeat_range.is_empty())
                             {
-                                let Some(&Back {
-                                    a,
-                                    b,
-                                    height: call_height,
-                                    ..
-                                }) = back.get(calls.last)
-                                else {
+                                let Some(&Back { a, b, .. }) = back.get(calls.last) else {
                                     return LEFT;
                                 };
                                 let start_kind = START | (*num as u32) << KIND_BITS;
@@ -1232,8 +1128,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 {
                                     let st = back[calls.last + 1];
                                     mem[*num as usize] = [st.a, s];
-                                    // C pushes `STK_MEM_END_MARK` (+1) and `STK_RETURN` (+1).
-                                    raise_height!(2);
                                     let coalesce = calls.last > 0 && {
                                         let pk = back[calls.last - 1].kind;
                                         pk >> KIND_BITS == *num as u32
@@ -1244,7 +1138,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     } else {
                                         back[calls.last] = Back {
                                             kind: RESTORE | (*num as u32) << KIND_BITS,
-                                            height: call_height,
                                             a: 0,
                                             b: st.b,
                                             c: st.c,
@@ -1293,12 +1186,33 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         }
 
                         Op::PushLoop { addr, .. } => {
+                            let exit = i.wrapping_add_signed(*addr as isize);
+                            if MODE == Mode::KNOWN && i >= known.from {
+                                // Step char-by-char and memoize every `(i, s)` so nested greedy
+                                // loops stay strictly O(|ops| * |str|).
+                                let mut hit = false;
+                                if let Some(body) = ops.get(i + 1) {
+                                    while let Some(next) = step_one(body, enc, str, s) {
+                                        if known.is_failed(i, s) {
+                                            hit = true;
+                                            break;
+                                        }
+                                        back!(FAILED, i, s, 0, 0);
+                                        back!(ALT, exit, s, 0, 1);
+                                        s = next;
+                                    }
+                                }
+                                if hit {
+                                    break 'fail;
+                                }
+                                i = exit;
+                                continue;
+                            }
                             let (e, n, clean) = body_run(ops.get(i + 1), enc, str, s);
-                            back_run!(s, e, n, clean, 1, i.wrapping_add_signed(*addr as isize));
+                            back_run!(s, e, n, clean, 1, exit);
                             failed!(1);
                             s = e;
-                            pushed += n + 1;
-                            i = i.wrapping_add_signed(*addr as isize);
+                            i = exit;
                         }
                         Op::PushPopLoop { addr } => {
                             (s, _, _) = body_run(ops.get(i + 1), enc, str, s);
@@ -1306,26 +1220,83 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             i = i.wrapping_add_signed(*addr as isize);
                         }
                         Op::PushOrJumpLoop { addr, c, .. } => {
+                            let exit = i.wrapping_add_signed(*addr as isize);
+                            if MODE == Mode::KNOWN && i >= known.from {
+                                let mut hit = false;
+                                while s < end && byte(str, s) == *c {
+                                    if known.is_failed(i, s) {
+                                        hit = true;
+                                        break;
+                                    }
+                                    back!(FAILED, i, s, 0, 0);
+                                    back!(ALT, exit, s, 0, 1);
+                                    s += 1;
+                                }
+                                if hit {
+                                    break 'fail;
+                                }
+                                i = exit;
+                                continue;
+                            }
                             let e = skip_byte(*c, str, s, end);
-                            back_run!(s, e, e - s, true, 1, i.wrapping_add_signed(*addr as isize));
-                            pushed += e - s;
+                            back_run!(s, e, e - s, true, 1, exit);
                             s = e;
-                            i = i.wrapping_add_signed(*addr as isize);
+                            i = exit;
                         }
                         Op::AnyCharStar { .. } => {
+                            if MODE == Mode::KNOWN && i >= known.from {
+                                let mut hit = false;
+                                while s < end && byte(str, s) != b'\n' {
+                                    let next = s + enc.mbc_enc_len(str, s);
+                                    if next > end {
+                                        break;
+                                    }
+                                    if known.is_failed(i, s) {
+                                        hit = true;
+                                        break;
+                                    }
+                                    back!(FAILED, i, s, 0, 0);
+                                    back!(ALT, i + 1, s, 0, 1);
+                                    s = next;
+                                }
+                                if hit {
+                                    break 'fail;
+                                }
+                                i += 1;
+                                continue;
+                            }
                             let (e, n, clean) = run_of(op, (&ASCII_NOT_NEWLINE, 0), enc, str, s);
                             back_run!(s, e, n, clean, 1, i + 1);
                             failed!(u64::from(e < end));
                             s = e;
-                            pushed += n + 1;
                             i += 1;
                         }
                         Op::AnyCharMlStar { .. } => {
+                            if MODE == Mode::KNOWN && i >= known.from {
+                                let mut hit = false;
+                                while s < end {
+                                    let next = s + enc.mbc_enc_len(str, s);
+                                    if next > end {
+                                        break;
+                                    }
+                                    if known.is_failed(i, s) {
+                                        hit = true;
+                                        break;
+                                    }
+                                    back!(FAILED, i, s, 0, 0);
+                                    back!(ALT, i + 1, s, 0, 1);
+                                    s = next;
+                                }
+                                if hit {
+                                    break 'fail;
+                                }
+                                i += 1;
+                                continue;
+                            }
                             let (e, n, clean) = run_of(op, (&ASCII_ALL, 0), enc, str, s);
                             back_run!(s, e, n, clean, 1, i + 1);
                             failed!(u64::from(e < end));
                             s = e;
-                            pushed += n + 1;
                             i += 1;
                         }
                         Op::AnyCharStarPeekNext { c } | Op::AnyCharMlStarPeekNext { c } => {
@@ -1342,7 +1313,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 }
                                 let kind = PEEK | (times as u32 - 1) << KIND_BITS;
                                 back!(kind, i + 1, s, last, times);
-                                pushed += times;
                             }
                             if e < end {
                                 break 'fail;
@@ -1353,16 +1323,36 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         Op::RepeatOne {
                             addr, lower, upper, ..
                         } => {
-                            let (e, n) = up_to(ops.get(i + 1), *upper as usize, enc, str, s);
-                            if MODE >= Mode::ALL {
-                                if MODE == Mode::ALL {
-                                    exact_height = false;
+                            let exit = i.wrapping_add_signed(*addr as isize);
+                            if MODE == Mode::KNOWN
+                                && i >= known.from
+                                && *upper == INFINITE_REPEAT as u32
+                            {
+                                let (lo, n) = up_to(ops.get(i + 1), *lower as usize, enc, str, s);
+                                if n < *lower as usize {
+                                    break 'fail;
                                 }
-                                // for the count and for what comes before there is a place to go on from
-                                raise_height!(2 * (n as u32).min(*lower) + 2);
+                                s = lo;
+                                let mut hit = false;
+                                if let Some(body) = ops.get(i + 1) {
+                                    while let Some(next) = step_one(body, enc, str, s) {
+                                        if known.is_failed(i, s) {
+                                            hit = true;
+                                            break;
+                                        }
+                                        back!(FAILED, i, s, 0, 0);
+                                        back!(ALT, exit, s, 0, 1);
+                                        s = next;
+                                    }
+                                }
+                                if hit {
+                                    break 'fail;
+                                }
+                                i = exit;
+                                continue;
                             }
+                            let (e, n) = up_to(ops.get(i + 1), *upper as usize, enc, str, s);
                             if n < *lower as usize {
-                                pushed += n;
                                 break 'fail;
                             }
                             if MODE >= Mode::ALL {
@@ -1382,13 +1372,12 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     str.get(lo..e)
                                         .is_some_and(|t| core::str::from_utf8(t).is_ok()),
                                     2,
-                                    i.wrapping_add_signed(*addr as isize)
+                                    exit
                                 );
                                 failed!(u64::from(n < *upper as usize));
                             }
                             s = e;
-                            pushed += 2 * n + 2;
-                            i = i.wrapping_add_signed(*addr as isize);
+                            i = exit;
                         }
 
                         Op::PushStr1 { addr, c, next } => {
@@ -1396,7 +1385,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 if MODE >= Mode::ALL {
                                     other_way!(i.wrapping_add_signed(*addr as isize));
                                 }
-                                pushed += 1;
                                 s += 1;
                                 i = after(i, *next);
                             } else {
@@ -1409,7 +1397,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 if MODE >= Mode::ALL {
                                     other_way!(i.wrapping_add_signed(*addr as isize));
                                 }
-                                pushed += 1;
                                 i += 1;
                             } else {
                                 i = i.wrapping_add_signed(*addr as isize);
@@ -1428,7 +1415,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     let [b, c] = mem[*num as usize];
                                     back!(START | (*num as u32) << KIND_BITS, s, b, c, 1);
                                 }
-                                pushed += 2;
                                 mem[*num as usize] = [s, INVALID];
                                 s += usize::from(*takes);
                                 i = after(i, *next);
@@ -1445,12 +1431,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                         && !bitset_at(&first.set, u32::from(*c))
                                     {
                                         // neither way of that can match, and this is the last
-                                        others += u64::from(first.fails) + 2;
+                                        others += 2;
                                         i = i.wrapping_add_signed(*addr as isize);
                                         continue;
                                     }
                                 }
-                                pushed += 1;
                                 other_way!(i.wrapping_add_signed(*addr as isize));
                             } else if MODE == Mode::ALL && NEST {
                                 if let Some(Op::PushSet {
@@ -1464,7 +1449,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                         && !bitset_at(&first.set, u32::from(*d))
                                     {
                                         // only the other branch of that
-                                        others += u64::from(first.fails);
+                                        others += 1;
                                         i = (i + 1).wrapping_add_signed(*addr as isize);
                                         continue;
                                     }
@@ -1472,9 +1457,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 let n = rounds(ops, i, *c, str.get(s..).unwrap_or_default());
                                 if n != 0 {
                                     s += n;
-                                    pushed += n;
-                                    others += n as u64;
-                                    raise_height!(n);
                                     // here again, where the next character may be `c`
                                     continue;
                                 }
@@ -1497,10 +1479,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         } if MODE >= Mode::ALL => {
                             let (e, _, _) = body_run(ops.get(i + 1), enc, str, s);
                             if e < end && byte(str, e) == *c {
-                                raise_height!(1);
-                                height -= 1;
                                 failed_for_all!(1);
-                                pushed += 1;
                                 s = e;
                                 i = i.wrapping_add_signed(*addr as isize);
                             } else {
@@ -1513,6 +1492,24 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             disjoint: false,
                         } if MODE >= Mode::ALL => {
                             let exit = i.wrapping_add_signed(*addr as isize);
+                            if MODE == Mode::KNOWN && i >= known.from {
+                                loop {
+                                    if known.is_failed(i, s) {
+                                        break 'fail;
+                                    }
+                                    back!(FAILED, i, s, 0, 0);
+                                    if s < end && byte(str, s) == *c {
+                                        back!(ALT, exit, s, 0, 1);
+                                    }
+                                    match ops
+                                        .get(i + 1)
+                                        .and_then(|body| step_one(body, enc, str, s))
+                                    {
+                                        Some(next) => s = next,
+                                        None => break 'fail,
+                                    }
+                                }
+                            }
                             if let Some(peek) = ops
                                 .get(i + 1)
                                 .and_then(|body| peek_body_run(body, enc, str, s, end, *c))
@@ -1521,10 +1518,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     break 'fail;
                                 }
                                 if peek.times == 1 {
-                                    raise_height!(1);
-                                    height -= 1;
                                     failed_for_all!(1);
-                                    pushed += 1;
                                     s = peek.last;
                                     i = exit;
                                     continue;
@@ -1538,11 +1532,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     };
                                     let left = peek.times - 1;
                                     let kind = PEEK | (left as u32 - 1) << KIND_BITS;
-                                    raise_height!(peek.times);
-                                    height -= peek.times as u32;
                                     back!(kind, exit, s, s + prev_off, left);
                                     failed_for_all!(1);
-                                    pushed += peek.times;
                                     s = peek.last;
                                     i = exit;
                                     continue;
@@ -1550,7 +1541,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                             loop {
                                 if s < end && byte(str, s) == *c {
-                                    pushed += 1;
                                     other_way!(exit);
                                 }
                                 match ops.get(i + 1).and_then(|body| step_one(body, enc, str, s)) {
@@ -1570,30 +1560,23 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                         }
                         Op::Push { addr } if MODE != Mode::NONE => {
-                            pushed += 1;
                             other_way!(i.wrapping_add_signed(*addr as isize));
                             i += 1;
                         }
                         Op::PushLazy { addr, next, lazy } if MODE != Mode::NONE => {
                             let first = &lazy.first;
-                            let fails = u64::from(first.fails);
-                            // for certain at least one, as `first` may say more than there are
-                            let least_fails = if lazy.is_exact { fails } else { 1 };
                             let by_character = i.wrapping_add_signed(*addr as isize);
                             // where to look whether it has failed, and to remember that it has
                             let mark = (s | (LAZY_MARKS - 1)) + 1;
                             let is_here = goes_on_here(reg, first, str, s, end);
-                            let limit = if MODE == Mode::ALL {
-                                bounds.backtracks
-                            } else {
-                                bounds.choices
-                            };
                             if !is_here && lazy.after.steps() == 0 {
                                 let to = match MODE {
                                     Mode::KNOWN => mark,
-                                    // the last byte of `near` may not be passed
                                     _ => s
-                                        .saturating_add(few_enough(limit, others))
+                                        .saturating_add(few_enough(
+                                            retry_limit.saturating_add(1),
+                                            others,
+                                        ))
                                         .saturating_add(1),
                                 };
                                 let near = &str[..end.min(to)];
@@ -1602,12 +1585,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     e = skip_to_two(reg, lazy, near, e);
                                 }
                                 if e != s {
-                                    // what these leave of the groups is as what comes next leaves it
-                                    others += (e - s) as u64 * fails;
-                                    if MODE == Mode::KNOWN {
-                                        // with `least` too small an attempt goes on for long that can no
-                                        // longer be of use
-                                        least += (e - s) as u64 * least_fails;
+                                    if MODE != Mode::KNOWN {
+                                        others += (e - s) as u64;
                                     }
                                     if MODE == Mode::ALL {
                                         light.passed = light.passed.saturating_add(e - s);
@@ -1631,22 +1610,14 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 None => (first.at_end, false),
                             };
                             if goes_on {
-                                pushed += 1;
-                                if takes || MODE == Mode::KNOWN {
+                                if takes {
                                     other_way!(by_character);
-                                } else {
-                                    // C comes back to it for nothing
-                                    others += 1;
-                                    if MODE == Mode::ALL {
-                                        raise_height!(1);
-                                    }
                                 }
                                 i = after(i, *next);
                                 continue;
                             }
-                            others += fails;
-                            if MODE == Mode::KNOWN {
-                                least += least_fails;
+                            if MODE != Mode::KNOWN {
+                                others += 1;
                             }
                             lazy_groups(lazy, mem, &counts, s);
                             if !takes {
@@ -1677,9 +1648,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 {
                                     continue;
                                 }
-                                others += fails;
-                                if MODE == Mode::KNOWN {
-                                    least += least_fails;
+                                if MODE != Mode::KNOWN {
+                                    others += 1;
                                 }
                                 lazy_groups(lazy, mem, &counts, s);
                                 if !bitset_at(&lazy.takes, u32::from(c)) {
@@ -1689,25 +1659,26 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 let (e, passed, can) = if MODE == Mode::KNOWN {
                                     lazy_run::<true>(reg, body, lazy, str, s, end, mark)
                                 } else {
-                                    let most = few_enough(limit, others);
+                                    let most = few_enough(retry_limit.saturating_add(1), others);
                                     lazy_run::<false>(reg, body, lazy, str, s, end, most)
                                 };
-                                others += passed as u64 * fails;
                                 if MODE == Mode::KNOWN {
-                                    least += passed as u64 * least_fails;
                                     if e >= mark {
                                         before = usize::MAX;
                                     }
-                                } else if MODE == Mode::ALL {
-                                    let bytes = if matches!(
-                                        body,
-                                        Op::AnyChar | Op::AnyCharMl | Op::CClassNot { .. }
-                                    ) {
-                                        e.saturating_sub(s)
-                                    } else {
-                                        passed.saturating_mul(CHARACTER_PASSED)
-                                    };
-                                    light.passed = light.passed.saturating_add(bytes);
+                                } else {
+                                    others += passed as u64;
+                                    if MODE == Mode::ALL {
+                                        let bytes = if matches!(
+                                            body,
+                                            Op::AnyChar | Op::AnyCharMl | Op::CClassNot { .. }
+                                        ) {
+                                            e.saturating_sub(s)
+                                        } else {
+                                            passed.saturating_mul(CHARACTER_PASSED)
+                                        };
+                                        light.passed = light.passed.saturating_add(bytes);
+                                    }
                                 }
                                 lazy_limit!();
                                 s = e;
@@ -1754,17 +1725,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     }
                                     continue;
                                 }
-                                pushed += 1;
                                 match other {
                                     Some(c)
                                         if MODE == Mode::ALL
                                             && NEST
-                                            && (s >= end || byte(str, s) != *c) =>
-                                    {
-                                        // C pushes it, and comes back to it for nothing
-                                        others += 1;
-                                        raise_height!(1);
-                                    }
+                                            && (s >= end || byte(str, s) != *c) => {}
                                     _ => other_way!(exit),
                                 }
                                 i += 1;
@@ -1776,12 +1741,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     i += 1;
                                 }
                             } else {
-                                let fails = if MODE >= Mode::ALL {
-                                    u64::from(first.fails)
-                                } else {
-                                    1
-                                };
-                                failed_for_all!(fails);
+                                failed_for_all!(1);
                                 if MODE == Mode::ALL
                                     && NEST
                                     && other.is_some_and(|c| s >= end || byte(str, s) != c)
@@ -1804,7 +1764,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 other_way!(after(i, branches[j + 1]));
                             }
                             // the last has no push before it
-                            pushed += usize::from(j != last);
                             i = after(i, branches[j]) + usize::from(j != last);
                             if MODE >= Mode::ALL && s < end {
                                 if let Some(Op::Str1 { c, next }) = ops.get(i) {
@@ -1823,7 +1782,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 back!(COUNT, id, counts[id] as usize, 0, 1);
                             }
                             counts[id] = 0;
-                            pushed += 2;
                             if reg.repeat_range[id].lower == 0 {
                                 other_way!(i.wrapping_add_signed(*addr as isize));
                             }
@@ -1832,9 +1790,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         Op::RepeatInc { id } if MODE != Mode::NONE => {
                             let id = *id as usize;
                             if MODE >= Mode::ALL {
-                                if MODE == Mode::ALL {
-                                    exact_height = false;
-                                }
                                 back!(COUNT, id, counts[id] as usize, 0, 1);
                             } else if !ways.count(id, counts[id], s) {
                                 return LEFT;
@@ -1842,7 +1797,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             let range = &reg.repeat_range[id];
                             let n = counts[id] + 1;
                             counts[id] = n;
-                            pushed += 2;
                             if i64::from(n) >= i64::from(range.upper) {
                                 i += 1;
                             } else {
@@ -1853,7 +1807,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                         }
 
-                        Op::RepeatNg { id, addr } if MODE == Mode::ALL => {
+                        Op::RepeatNg { id, addr } if MODE >= Mode::ALL => {
                             let id = *id as usize;
                             let range = &reg.repeat_range[id];
                             if let (Some(body), Some(Op::RepeatIncNg { id: end }), 1..) =
@@ -1885,7 +1839,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 i += 1;
                             }
                         }
-                        Op::RepeatIncNg { id } if MODE == Mode::ALL => {
+                        Op::RepeatIncNg { id } if MODE >= Mode::ALL => {
                             let id = *id as usize;
                             back!(COUNT, id, counts[id] as usize, 0, 1);
                             let range = &reg.repeat_range[id];
@@ -1901,25 +1855,16 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                         }
 
-                        Op::Mark { id, save_pos } if MODE != Mode::KNOWN => {
+                        Op::Mark { id, save_pos } => {
                             if *save_pos {
                                 if let Some(c) = OnePass::fused_lookahead(ops, i) {
-                                    if MODE < Mode::ALL {
-                                        pushed += 1;
-                                    }
                                     if s >= end || byte(str, s) != c {
                                         break 'fail;
-                                    }
-                                    if MODE == Mode::ALL {
-                                        raise_height!(1);
                                     }
                                     i += 3;
                                     continue;
                                 }
                             } else if let Some(c) = OnePass::fused_lookbehind(ops, i) {
-                                if MODE < Mode::ALL {
-                                    pushed += 1;
-                                }
                                 if s == 0 {
                                     break 'fail;
                                 }
@@ -1935,32 +1880,26 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                         break 'fail;
                                     }
                                 }
-                                if MODE == Mode::ALL {
-                                    raise_height!(1);
-                                }
                                 i += 4;
                                 continue;
                             }
-                            if MODE == Mode::ALL {
+                            if MODE >= Mode::ALL {
                                 back!(MARK, *id as usize, s, 0, 1);
                                 i += 1;
                             } else if MODE == Mode::SOME {
                                 if let Some((is_set, to)) = condition(ops, i, mem) {
-                                    // it is known which way it goes: C's mark and its choice
-                                    pushed += 2;
                                     others += u64::from(!is_set);
                                     i = to;
                                     continue;
                                 }
                                 marks[*id as usize] = s;
                                 ways.mark(*id as usize);
-                                pushed += 1;
                                 i += 1;
                             } else {
                                 return LEFT;
                             }
                         }
-                        Op::CutToMark { id, restore_pos } if MODE == Mode::ALL => {
+                        Op::CutToMark { id, restore_pos } if MODE >= Mode::ALL => {
                             let Some(at) = cut(back, &mut n_back, *id as usize) else {
                                 return LEFT;
                             };
@@ -1969,24 +1908,23 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                             i += 1;
                         }
-                        Op::PopToMark { id } if MODE == Mode::ALL => loop {
+                        Op::PopToMark { id } if MODE >= Mode::ALL => loop {
                             let Some(k) = n_back.checked_sub(1) else {
                                 return LEFT;
                             };
                             n_back = k;
                             let e = back[k];
                             if e.kind == MARK && e.a == *id as usize {
-                                height = e.height;
                                 i += 1;
                                 break;
                             }
                             undo(&e, mem, &mut counts, &mut calls);
                         },
-                        Op::EmptyCheckStart { mem } if MODE == Mode::ALL => {
+                        Op::EmptyCheckStart { mem } if MODE >= Mode::ALL => {
                             back!(EMPTY, *mem as usize, s, 0, 1);
                             i += 1;
                         }
-                        Op::EmptyCheckEnd { mem } if MODE == Mode::ALL => {
+                        Op::EmptyCheckEnd { mem } if MODE >= Mode::ALL => {
                             let id = *mem as usize;
                             let mut down = back[..n_back].iter().rev();
                             let Some(e) = down.find(|e| e.kind == EMPTY && e.a == id) else {
@@ -1995,11 +1933,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             // an empty loop skips the next operation
                             i += if e.b == s { 2 } else { 1 };
                         }
-                        Op::SaveVal { .. } if MODE == Mode::ALL => {
+                        Op::SaveVal { .. } if MODE >= Mode::ALL => {
                             back!(KEEP, 0, s, 0, 1);
                             i += 1;
                         }
-                        Op::UpdateVar { .. } if MODE == Mode::ALL => {
+                        Op::UpdateVar { .. } if MODE >= Mode::ALL => {
                             // a failure does not restore it
                             if let Some(e) = back[..n_back].iter().rev().find(|e| e.kind == KEEP) {
                                 keep = e.b;
@@ -2024,7 +1962,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         Op::Pop => {
                             if MODE >= Mode::ALL {
                                 n_back = n_back.saturating_sub(1);
-                                height = back[n_back].height;
                             } else if MODE == Mode::SOME && !matches!(ops[i - 1], Op::Fail) {
                                 ways.n = ways.n.saturating_sub(1);
                                 ways.before_count = ways.before_count.min(ways.n);
@@ -2074,6 +2011,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
             // Single `'fail` handler: an operation failed, so backtrack or end the attempt.
             if MODE >= Mode::ALL {
                 let found = loop {
+                    let prev = n_back;
                     let hit_far = loop {
                         let Some(k) = n_back.checked_sub(1) else {
                             break None;
@@ -2083,11 +2021,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         };
                         if e.kind == ALT {
                             n_back = k;
-                            height = e.height;
                             others += 1;
-                            if MODE == Mode::KNOWN {
-                                least += 1;
-                            }
                             break Some(Some((e.a, e.b)));
                         }
                         match e.kind & KIND {
@@ -2097,15 +2031,14 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                             RUN => {
                                 n_back = k;
-                                let Some((addr, follow, each)) = loop_at(reg, e.a) else {
+                                let Some((addr, follow)) = loop_at(reg, e.a) else {
                                     break Some(None);
                                 };
                                 let (lo, hi) = (e.b, e.c);
                                 let place = last_place_apart(reg, follow, str, lo, hi, end);
-                                let passed = place.map_or(hi - lo + 1, |p| hi - p);
-                                others += passed as u64 * u64::from(follow.fails);
-                                if MODE == Mode::KNOWN {
-                                    least += passed as u64 * u64::from(follow.fails);
+                                if MODE != Mode::KNOWN {
+                                    let passed = place.map_or(hi - lo + 1, |p| hi - p);
+                                    others += passed as u64;
                                 }
                                 let Some(p) = place else {
                                     if follow.mem_end != 0 {
@@ -2114,12 +2047,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     continue;
                                 };
                                 others += 1;
-                                if MODE == Mode::KNOWN {
-                                    least += 1;
-                                }
-                                height = e.height;
                                 if p > lo {
-                                    height += (p - lo) as u32 * each;
                                     e.c = p - 1;
                                     n_back = k + 1;
                                 }
@@ -2136,12 +2064,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         Some(found) => found,
                         None if n_back == 0 => None,
                         None => {
-                            let at = Way {
-                                n_back,
-                                height,
-                                others,
-                                least,
-                            };
+                            let at = Way { n_back, others };
                             let (found, way) = go_back_far::<MODE>(
                                 reg,
                                 str,
@@ -2151,28 +2074,18 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 back,
                                 at,
                             );
-                            (n_back, height) = (way.n_back, way.height);
-                            (others, least) = (way.others, way.least);
+                            (n_back, others) = (way.n_back, way.others);
                             found
                         }
                     };
                     if MODE == Mode::ALL {
                         break found;
                     }
-                    // the entry is still there
-                    let e = back.get(n_back);
-                    if let (Mode::KNOWN, None, Some(&e)) = (MODE, found, e) {
-                        if let (FAILED, Some((then, higher))) = (e.kind, known.open.pop()) {
-                            let (key, failed) = known.slot(ops.len(), e.a, e.b);
-                            *failed = Failed {
-                                key,
-                                count: Count {
-                                    least: least - then.least,
-                                    most: others - then.most,
-                                },
-                                height: high - e.height,
-                            };
-                            high = high.max(higher);
+                    // Only mark `FAILED` when an entry was actually popped.
+                    if let (Mode::KNOWN, None, true) = (MODE, found, n_back < prev) {
+                        let e = back[n_back];
+                        if e.kind == FAILED {
+                            known.mark_failed(e.a, e.b);
                             continue;
                         }
                     }
@@ -2182,25 +2095,28 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     break 'run longest;
                 };
                 if MODE == Mode::KNOWN {
-                    // more than enough to be sure of it
-                    if least > bounds.backtracks.saturating_add(2) {
-                        return ONIGERR_RETRY_LIMIT_IN_MATCH_OVER as isize;
-                    }
-                    // rounds of a loop as well; from one failure to the next these come to an end
-                    steps += 1;
-                    if steps > most_steps {
-                        return LEFT;
+                    if to.0 < known.from {
+                        prefix_returns += 1;
+                        if prefix_returns > retry_limit {
+                            return retry_err();
+                        }
                     }
                 } else {
                     returns += 1;
+                    if others > retry_limit {
+                        return if reg.known_from().is_some() {
+                            OFTEN
+                        } else {
+                            retry_err()
+                        };
+                    }
                     if returns > MOST_RETURNS {
                         if reg.known_from().is_some() {
                             return OFTEN;
                         }
-                        if others >= bounds.backtracks || others > MOST_RETURNS_UNMEMOIZABLE {
+                        if returns > MOST_RETURNS_UNMEMOIZABLE {
                             return LEFT;
                         }
-                        returns = 0;
                     }
                 }
                 (i, s) = to;
@@ -2218,26 +2134,25 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                 ways.before_count = 0;
             }
             others += 1;
+            if others > retry_limit {
+                return retry_err();
+            }
         };
 
         if MODE == Mode::KNOWN {
-            // The last failure is one as well. These are all that C makes, but it is not counted on.
-            if (others + 1) * COUNT_MARGIN > bounds.backtracks {
-                return LEFT;
-            }
             return r;
         }
-        // of `ALL`, both stack height and backtracks are tracked tightly
-        if MODE == Mode::ALL {
-            if others >= bounds.backtracks {
-                return LEFT;
+        if MODE >= Mode::SOME && others != 0 {
+            if bounds.retry_limit_in_search != 0 {
+                light.search_retries = light.search_retries.saturating_add(others);
             }
-            let p_max = (peak as usize).saturating_add(usize::from(bounds.room));
-            let p_min = if exact_height { peak as usize + 1 } else { 1 };
-            light.peak_max = light.peak_max.max(p_max);
-            light.peak_min = light.peak_min.max(p_min);
-        } else if pushed > bounds.stack || pushed as u64 + others >= bounds.choices {
-            return LEFT;
+            if others > retry_limit {
+                return if MODE == Mode::ALL && reg.known_from().is_some() {
+                    OFTEN
+                } else {
+                    retry_err()
+                };
+            }
         }
         if let (true, true, Some(more)) = (MORE, r == ONIG_MISMATCH as isize, more) {
             let next = start + enc.mbc_enc_len(str, start);
@@ -2403,15 +2318,13 @@ fn skip_to_two(reg: &Regex, lazy: &Lazy, str: &[u8], mut s: usize) -> usize {
     s
 }
 
-/// Of the loop at `i`: where it goes on, by what, and how many entries each of its places has.
+/// Of the loop at `i`: where it goes on, and by what.
 #[inline(always)]
-fn loop_at(reg: &Regex, i: usize) -> Option<(i32, &Follow, u32)> {
+fn loop_at(reg: &Regex, i: usize) -> Option<(i32, &Follow)> {
     Some(match reg.ops.get(i)? {
-        Op::PushLoop { addr, follow } | Op::PushOrJumpLoop { addr, follow, .. } => {
-            (*addr, follow, 1)
-        }
-        Op::AnyCharStar { follow } | Op::AnyCharMlStar { follow } => (1, follow, 1),
-        Op::RepeatOne { addr, follow, .. } => (*addr, follow, 2),
+        Op::PushLoop { addr, follow } | Op::PushOrJumpLoop { addr, follow, .. } => (*addr, follow),
+        Op::AnyCharStar { follow } | Op::AnyCharMlStar { follow } => (1, follow),
+        Op::RepeatOne { addr, follow, .. } => (*addr, follow),
         _ => return None,
     })
 }
@@ -2419,12 +2332,8 @@ fn loop_at(reg: &Regex, i: usize) -> Option<(i32, &Follow, u32)> {
 /// How far `run` has come, of what a failure changes.
 #[derive(Clone, Copy)]
 struct Way {
-    /// The entries of `back`, and of C's stack at the most.
     n_back: usize,
-    height: u32,
-    /// The choices that push nothing in the end, and how often C has gone back at least.
     others: u64,
-    least: u64,
 }
 
 /// `go_back`, for entries of all kinds. `at` is passed by value, so that it need not be in memory in `run`.
@@ -2454,30 +2363,21 @@ fn go_back_to<const MODE: u8>(
     back: &mut [Back],
     at: &mut Way,
 ) -> Option<(usize, usize)> {
-    let Way {
-        n_back,
-        height,
-        others,
-        least,
-    } = at;
+    let Way { n_back, others } = at;
     loop {
         let k = n_back.checked_sub(1)?;
         let e = back.get_mut(k)?;
         *n_back = k;
         // the one there is most of
         if e.kind == ALT {
-            *height = e.height;
             *others += 1;
-            if MODE == Mode::KNOWN {
-                *least += 1;
-            }
             return Some((e.a, e.b));
         }
         match e.kind & KIND {
             // `run` sees to it
             FAILED => return None,
             RUN | RUN_CHARS => {
-                let (addr, follow, each) = loop_at(reg, e.a)?;
+                let (addr, follow) = loop_at(reg, e.a)?;
                 let (lo, hi) = (e.b, e.c);
                 let (place, passed) = if e.kind == RUN {
                     let place = last_place_apart(reg, follow, str, lo, hi, str.len());
@@ -2485,9 +2385,8 @@ fn go_back_to<const MODE: u8>(
                 } else {
                     last_char(reg, follow, str, lo, hi, str.len())
                 };
-                *others += passed as u64 * u64::from(follow.fails);
-                if MODE == Mode::KNOWN {
-                    *least += passed as u64 * u64::from(follow.fails);
+                if MODE != Mode::KNOWN {
+                    *others += passed as u64;
                 }
                 let Some(p) = place else {
                     // what the last failure leaves
@@ -2497,13 +2396,7 @@ fn go_back_to<const MODE: u8>(
                     continue;
                 };
                 *others += 1;
-                if MODE == Mode::KNOWN {
-                    *least += 1;
-                }
-                *height = e.height;
                 if p > lo {
-                    // no more than there are bytes
-                    *height += (p - lo) as u32 * each;
                     e.c = if e.kind == RUN {
                         p - 1
                     } else {
@@ -2516,10 +2409,6 @@ fn go_back_to<const MODE: u8>(
             PEEK => {
                 let (p, left) = (e.c, e.kind >> KIND_BITS);
                 *others += 1;
-                if MODE == Mode::KNOWN {
-                    *least += 1;
-                }
-                *height = e.height + left;
                 if left != 0 {
                     e.kind -= 1 << KIND_BITS;
                     e.c = e.b + last_byte(byte(str, p), str.get(e.b..p)?)?;

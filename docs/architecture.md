@@ -27,11 +27,12 @@ Only what `src/lib.rs` documents is public API. The other modules are `#[doc(hid
 ## Two matchers
 
 The general matcher (`match_at` in `src/exec/vm.rs`) is C's: it interprets the program and keeps a stack of what it can go back to.
-Most programs are run by a second, lighter one (`src/exec/one_pass.rs`), which keeps fewer entries and counts what C would have done.
-If it meets something that it does not know, or a count could come near a limit, it gives up and the general matcher makes the attempt again.
-So the limits on stack and backtracks are reached exactly where C reaches them.
+Most programs are run by a second, lighter one (`src/exec/one_pass.rs`), which keeps fewer entries, grows dynamically, and switches
+to exact `(op, pos)` suffix memoization (`Mode::KNOWN`) after heavy backtracking so memoizable patterns finish in linear time.
+Retry and stack limits act as safety caps at least as generous as C ([ADR-0006](adrs/adr-0006.md)); every non-limit match, capture,
+refusal, and error matches C exactly.
 
-[PORTING.md](../PORTING.md#faster-than-c) lists every place where the port takes another way than the C, and why nobody can tell from the answers.
+[PORTING.md](../PORTING.md#faster-than-c) lists every place where the port takes another way than the C.
 
 ## Why the unchecked code is sound
 

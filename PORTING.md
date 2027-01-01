@@ -24,9 +24,9 @@ Translate; do not redesign. Keep quirks and upstream bugs, and keep function nam
 - Positions are byte offsets (`usize`), never pointers. Subjects and patterns are `&[u8]`.
 - No global mutable state: what C keeps in globals becomes a parameter or a field.
 - Unicode tables are generated from `reference/src` by a script in `tools/`, and the output is committed.
-- Where C's algorithm is only a slower way to the same answer, it may be another one, if nothing that can be observed changes: not
-  the answer, and not the backtracks counted or the stack used, which the limits make visible. The function says so. "Faster than C"
-  below lists them.
+- Where C's algorithm is only a slower way to the same answer, it may be another one, if nothing that can be observed changes:
+  matches, captures, refusals and non-limit errors must match C exactly. Retry and match-stack limits act as safety caps at least
+  as generous as C (see [ADR-0006](docs/adrs/adr-0006.md)). "Faster than C" below lists them.
 - C that can read past a buffer or relies on undefined behaviour: keep the observable result, and say so in a comment.
 
 ## Faster than C
@@ -41,12 +41,13 @@ What is done in another way than in C, and where it is argued that nobody can te
 - **Skipping attempts** (`compile::one_pass::First`): what the first two bytes of a match can be is worked out once, and attempts at other
   places are not made. C makes them, but they take a bounded number of backtracks and entries, which the limits have to have room for.
 - **The light matcher** (`src/exec/one_pass.rs`, analysis in `src/compile/one_pass.rs`): most programs are run by a second matcher that
-  keeps no `StackType` entries but counts how high C's stack gets and how many backtracks it makes. It gives an attempt up, and
-  `match_at` makes it again, if a count could come near a limit or it meets something that it does not know. Its modes, `Mode`, are
-  `NONE` (no failure can lead to a match, so there is nothing to go back to), `SOME`, `ALL` (goes back as C does, over fewer entries) and
-  `KNOWN` (`ALL` after 50 returns in an attempt: what has failed at a place is remembered with what it cost, so that `(a+)+b`
-  is linear; it still ends with the error of the retry limit where C does). An attempt that fails goes on with the next place
-  itself (`More`) if one is likely to be near.
+  keeps fewer entries than C's `StackType` stack and enforces retry and stack limits directly as safety caps (see
+  [ADR-0006](docs/adrs/adr-0006.md)). It hands off to `match_at` only if it meets an unsupported operation or an unmemoizable pattern
+  that backtracks heavily. Its modes, `Mode`, are `NONE` (no failure can lead to a match, so there is nothing to go back to), `SOME`,
+  `ALL` (goes back as C does, over fewer entries, growing dynamically) and `KNOWN` (`ALL` after 64 returns in an attempt: an exact
+  1-bit-per-`(op, pos)` bitset remembers failed suffix states so memoizable patterns, including tails past leading atomic groups,
+  lookarounds, `\K`, and straight-line prefix backreferences, finish in linear time instead of hitting C's retry limit). An attempt
+  that fails goes on with the next place itself (`More`) if one is likely to be near.
 - **What the searches before were like** (`Guess` in `src/exec/mod.rs`): whether to try first where a search starts, and whether the light
   matcher is of use, is taken from what became of it in the last searches with the same `Scratch`. Only the time depends on it.
 - **Near an anchor** (`lacks_exact` in `src/exec/search.rs`): what the optimization looks for is first looked for in the few bytes that the
@@ -61,8 +62,9 @@ What is done in another way than in C, and where it is argued that nobody can te
 - **`ONIG_OPTION_FIND_LONGEST`** ends once a match is as long as any can be (`Program::most_bytes`).
 - **ASCII first**: in classes, `\w`, `\b` and `\X`, tables are only looked at for other characters.
 
-A search with a limit for all its retries (`retry_limit_in_search`) uses neither the light matcher nor the skipping. `tests/light.rs`
-runs patterns both ways and compares.
+Searches with `retry_limit_in_search != 0` also use the light matcher and first-byte skipping, tracking accumulated backtracks across
+attempts. `tests/light.rs` runs patterns against `match_at` (`Scratch::force_full`) and verifies exact parity for every non-limit
+result and against unlimited `match_at` whenever the light matcher succeeds where C hits a limit.
 
 ## Working
 
