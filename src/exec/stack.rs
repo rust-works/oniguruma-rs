@@ -154,6 +154,15 @@ impl Stack {
         }
     }
 
+    /// Whether the search starts on C's `alloca` stack (where the first `stack_double` is not
+    /// checked against `match_stack_limit`).
+    pub(super) fn first_is_alloca(&self, ptr_num: usize) -> bool {
+        match self.kept {
+            Some((_, kept_ptr_num)) if kept_ptr_num == ptr_num => false,
+            _ => ptr_num <= ALLOCA_PTR_NUM_LIMIT,
+        }
+    }
+
     /// What is kept for the next search: the size of the stack, and for which `ptr_num`.
     pub(super) fn kept(&self) -> Option<(usize, usize)> {
         self.kept
@@ -168,6 +177,18 @@ impl Stack {
     /// `match_start`, `match_end` and `search_end`.
     pub(super) fn search_without_growing(&mut self, ptr_num: usize) {
         self.kept.get_or_insert((INIT_MATCH_STACK_SIZE, ptr_num));
+    }
+
+    /// What a search leaves when its stack ended at `cap` entries: `search_start`, doubling to
+    /// `cap`, and `search_end`.
+    pub(super) fn search_with_cap(&mut self, ptr_num: usize, cap: usize) {
+        match self.kept {
+            None => self.kept = Some((cap, ptr_num)),
+            Some((_, kept_ptr_num)) if kept_ptr_num == ptr_num => {
+                self.kept = Some((cap, ptr_num));
+            }
+            Some(_) => {}
+        }
     }
 
     /// What an attempt leaves for which the stack never had to grow.

@@ -5,7 +5,9 @@ use super::one_pass::{self, Bounds, Light, More};
 use super::stack::INVALID;
 use super::vm::{match_at, ptr_num, MatchArg, Now};
 use super::{lengthen, MatchParam, Region};
-use crate::compile::{First, Literal, Mode, OnePass, OptimizeType, Regex, MOST_BEFORE, SHORT};
+use crate::compile::{
+    First, Literal, Mode, OnePass, OptimizeType, Regex, MOST_BEFORE, MOST_LOOKED_AT, SHORT,
+};
 use crate::enc::{
     onigenc_get_prev_char_head, onigenc_get_right_adjust_char_head, onigenc_step_back, Encoding,
 };
@@ -319,21 +321,33 @@ fn map_search(reg: &Regex, str: &[u8], text: usize, text_range: usize) -> Option
 
 /// Where going from character to character from `s`, which is not above `p`, first gets to `p`
 /// or past it.
+#[inline(always)]
 fn char_head_from(enc: Encoding, str: &[u8], s: usize, p: usize) -> usize {
-    let longest = enc.max_enc_len();
-    let before = &str[s.max(p.saturating_sub(longest - 1))..p];
-    if before.iter().all(|&c| c < 0x80) {
+    if enc == Encoding::Ascii {
         return p;
     }
+    let n = p - s;
+    let over = (n >= 1 && matches!(str[p - 1], 0xc0..=0xf4))
+        || (n >= 2 && matches!(str[p - 2], 0xe0..=0xf4))
+        || (n >= 3 && matches!(str[p - 3], 0xf0..=0xf4));
+    if !over {
+        return p;
+    }
+    char_head_from_slow(str, s, p)
+}
+
+#[cold]
+#[inline(never)]
+fn char_head_from_slow(str: &[u8], s: usize, p: usize) -> usize {
     // Back to a place that no byte before it reaches over: the way from `s` goes through it.
     let mut q = p;
     while let Some(over) =
-        (s.max(q.saturating_sub(longest - 1))..q).find(|&i| i + enc.mbc_enc_len(str, i) > q)
+        (s.max(q.saturating_sub(3))..q).find(|&i| i + Encoding::Utf8.mbc_enc_len(str, i) > q)
     {
         q = over;
     }
     while q < p {
-        q += enc.mbc_enc_len(str, q);
+        q += Encoding::Utf8.mbc_enc_len(str, q);
     }
     q
 }
@@ -625,8 +639,10 @@ pub fn onig_search_with_param(
     let data_range = if range > start { range } else { str.len() };
     let is_plain =
         option == ONIG_OPTION_NONE && data_range == str.len() && mp.retry_limit_in_search == 0;
-    let mut one_pass = if is_plain && mp.guess.is_light(reg) {
-        reg.one_pass(str.len())
+    let mut one_pass = if is_plain && mp.retry_limit_in_match >= 2 && mp.guess.is_light(reg) {
+        reg.one_pass(str.len()).filter(|way| {
+            way.mode() >= Mode::ALL || mp.retry_limit_in_match >= u64::from(MOST_LOOKED_AT)
+        })
     } else {
         None
     };
@@ -1175,7 +1191,13 @@ fn light_first(
 ) -> Result<Result<Option<usize>, i32>, usize> {
     let ptr_num = ptr_num(reg);
     let first_cap = mp.stack.first_cap(ptr_num);
-    let bounds = Bounds::new(way, first_cap, mp.retry_limit_in_match, area.from);
+    let bounds = Bounds::new(
+        way,
+        first_cap,
+        mp.match_stack_limit,
+        mp.retry_limit_in_match,
+        area.from,
+    );
     let n = reg.num_mem as usize + 1;
     if !has_room_for(&mut mp.mem, n) {
         return Err(0);
@@ -1216,10 +1238,32 @@ fn light_first(
         if light.left_often || at.is_some_and(|at| s.saturating_sub(at) <= NEAR) {
             mp.guess.light_left_it(reg);
         }
-        return Err(if is_longest { 0 } else { s });
+        return Err(if is_longest || light.peak_max > first_cap {
+            0
+        } else {
+            s
+        });
     }
+    let final_cap = if light.peak_max <= first_cap {
+        first_cap
+    } else {
+        match resolve_kept_cap(
+            first_cap,
+            mp.stack.first_is_alloca(ptr_num),
+            mp.match_stack_limit,
+            light.peak_min,
+            light.peak_max,
+        ) {
+            Some(cap) => cap,
+            None => return Err(0),
+        }
+    };
     if any {
-        mp.stack.search_without_growing(ptr_num);
+        if final_cap == first_cap {
+            mp.stack.search_without_growing(ptr_num);
+        } else {
+            mp.stack.search_with_cap(ptr_num, final_cap);
+        }
     }
     if is_longest {
         (r, s) = light.best;
@@ -1236,6 +1280,58 @@ fn light_first(
         put_match(region, &mp.mem[..n], keep, s, r);
     }
     Ok(Ok(Some(s)))
+}
+
+/// The final C stack capacity after doubling from `cap` to hold `peak` entries, or `None` if C
+/// would hit `match_stack_limit`, overflow, or clamp `cap` below `peak`.
+fn c_final_cap(mut cap: usize, mut is_alloca: bool, limit: u32, peak: usize) -> Option<usize> {
+    while peak > cap {
+        let mut n = cap.checked_mul(2)?;
+        if n > u32::MAX as usize {
+            return None;
+        }
+        if is_alloca {
+            is_alloca = false;
+        } else if limit != 0 && n > limit as usize {
+            if cap == limit as usize {
+                return None;
+            }
+            n = limit as usize;
+            if peak > n {
+                return None;
+            }
+        }
+        cap = n;
+    }
+    Some(cap)
+}
+
+/// Exact kept stack capacity when C's peak stack depth is known to lie in `[peak_min, peak_max]`,
+/// or `None` if the interval straddles a doubling boundary or `match_stack_limit`.
+#[cold]
+#[inline(never)]
+fn resolve_kept_cap(
+    first_cap: usize,
+    is_alloca: bool,
+    limit: u32,
+    peak_min: usize,
+    peak_max: usize,
+) -> Option<usize> {
+    let cap_max = c_final_cap(first_cap, is_alloca, limit, peak_max)?;
+    let cap_min = c_final_cap(first_cap, is_alloca, limit, peak_min)?;
+    if cap_max != cap_min {
+        return None;
+    }
+    // After the first attempt's `STACK_SAVE`, `is_alloca` becomes false; with a nonzero limit,
+    // require both paths to agree on the exact same capacity.
+    if is_alloca && limit != 0 {
+        let cap_max2 = c_final_cap(first_cap, false, limit, peak_max)?;
+        let cap_min2 = c_final_cap(first_cap, false, limit, peak_min)?;
+        if cap_max2 != cap_max || cap_min2 != cap_max {
+            return None;
+        }
+    }
+    Some(cap_max)
 }
 
 /// A match of the light matcher at `s`, of `r` bytes.
@@ -1588,12 +1684,6 @@ fn next_start_of_line(
     mut s: usize,
     range: usize,
 ) -> usize {
-    const NEWLINE: BitSet = {
-        let mut set = [0; BITSET_REAL_SIZE];
-        set[0] = 1 << b'\n';
-        set
-    };
-
     while s < range {
         let before = onigenc_get_prev_char_head(enc, str, 0, s);
         let is_start = before.is_none_or(|p| enc.is_mbc_newline(str, p, str.len()));
@@ -1605,7 +1695,7 @@ fn next_start_of_line(
             s += enc.mbc_enc_len(str, s);
             continue;
         }
-        let newline = simd::find(&NEWLINE, &str[s..range]);
+        let newline = simd::find_byte(b'\n', &str[s..range]);
         let p = newline.map_or(range, |i| s + i);
         s = char_head_from(enc, str, s, p);
         if s == p && newline.is_some() {
@@ -1963,7 +2053,6 @@ fn search_loop(
             if reg.dist_max != INFINITE_LEN {
                 let LowHigh { mut low, mut high } = places;
                 let mut is_first = true;
-                let mut can_jump = true;
                 loop {
                     if s < low {
                         s = low;
@@ -1976,17 +2065,36 @@ fn search_loop(
                         s += enc.mbc_enc_len(str, s);
                     }
                     // So do they than one, or whether it is the start of a line. The optimization
-                    // goes on from there as it would from here if all are characters of one byte.
+                    // goes on from there as it would from here if `s..to` is valid UTF-8 (so
+                    // `next` skipped no byte that `left_adjust_char_head` could land on) and, when
+                    // `dist_min != 0`, the bytes covering `dist_min` are ASCII.
                     let is_weak = reg.optimize == OptimizeType::Map || reg.exact.len() == 1;
                     // Not before the first attempt: that leaves its stack for the next search.
-                    if can_jump && !is_first && s < range && (is_weak || reg.is_of_line()) {
+                    if !is_first && s < range && (is_weak || reg.is_of_line()) {
                         let to = next(s, range);
-                        let past = to.saturating_add(reg.dist_min as usize + 1).min(end);
-                        can_jump = str[s..past].is_ascii();
-                        if can_jump {
+                        if to < range || range == end {
+                            let valid_gap = enc == Encoding::Ascii
+                                || (to <= end && core::str::from_utf8(&str[s..to]).is_ok());
+                            let ok = valid_gap
+                                && if reg.dist_min == 0 {
+                                    to >= end || str[to] & 0xc0 != 0x80
+                                } else {
+                                    to >= end
+                                        || str[to..to
+                                            .saturating_add(reg.dist_min as usize + 1)
+                                            .min(end)]
+                                            .is_ascii()
+                                };
+                            if ok {
+                                s = to;
+                            }
+                        } else {
                             // From the last place before `range` C goes on up to `high`, which can
                             // be past it. No match starts there, but an attempt can meet a limit.
-                            s = if range < end { to.min(range - 1) } else { to };
+                            let past = range.saturating_add(reg.dist_min as usize).min(end);
+                            if str[s..past].is_ascii() {
+                                s = range - 1;
+                            }
                         }
                     }
                     if s >= range {

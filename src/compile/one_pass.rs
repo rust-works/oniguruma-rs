@@ -86,6 +86,50 @@ impl OnePass {
     pub(crate) fn is_nested(self) -> bool {
         self.0 & Found::NESTED != 0
     }
+
+    /// Whether `Mode::NONE` unconditionally sets every capture group `1..=num_mem` before `Op::End`
+    /// without reading any group, so `mem[1..]` need not be cleared before each attempt.
+    #[inline(always)]
+    pub(crate) fn all_groups_set(self) -> bool {
+        self.0 & Found::ALL_GROUPS_SET != 0
+    }
+
+    /// If `ops[i..]` is a fused 1-byte positive lookahead
+    /// `[Mark { id, save_pos: true }, Str1 { c, next: +1 }, CutToMark { id, restore_pos: true }]`,
+    /// returns `Some(c)`.
+    #[inline(always)]
+    pub(crate) fn fused_lookahead(ops: &[Op], i: usize) -> Option<u8> {
+        let [Op::Mark { id, save_pos: true }, Op::Str1 { c, next }, Op::CutToMark {
+            id: id2,
+            restore_pos: true,
+        }, ..] = ops.get(i..)?
+        else {
+            return None;
+        };
+        (*id == *id2 && *next == Next::default()).then_some(*c)
+    }
+
+    /// If `ops[i..]` is a fused 1-byte ASCII positive lookbehind
+    /// `[Mark { id, save_pos: false }, StepBackStart { initial: 1, remaining: 0 }, Str1 { c < 0x80, next: +1 }, CutToMark { id, restore_pos: false }]`,
+    /// returns `Some(c)`.
+    #[inline(always)]
+    pub(crate) fn fused_lookbehind(ops: &[Op], i: usize) -> Option<u8> {
+        let [Op::Mark {
+            id,
+            save_pos: false,
+        }, Op::StepBackStart {
+            initial: 1,
+            remaining: 0,
+            ..
+        }, Op::Str1 { c, next }, Op::CutToMark {
+            id: id2,
+            restore_pos: false,
+        }, ..] = ops.get(i..)?
+        else {
+            return None;
+        };
+        (*id == *id2 && *next == Next::default() && *c < 0x80).then_some(*c)
+    }
 }
 
 /// What `exec::one_pass` has to know of what it has passed.
@@ -187,6 +231,8 @@ impl Found {
     const ROOM: u32 = 1 << 8;
     const MOST: u32 = 1 << 16;
     const CAN_LACK: u32 = 1 << 24;
+    /// `OnePass::all_groups_set`.
+    const ALL_GROUPS_SET: u32 = 1 << 25;
     /// `OnePass::is_simple`.
     const SIMPLE: u32 = 1 << 26;
     /// `OnePass::is_one_char`.
@@ -469,12 +515,18 @@ impl Program {
                         && matches!(self.optimize, OptimizeType::StrFast | OptimizeType::Map);
                     let is_one_char =
                         is_simple && matches!(&self.ops[..], [op, Op::End] if takes_one(op));
+                    let all_groups_set = one.mode() == Mode::NONE && self.all_groups_set();
                     one.0
                         | if is_simple { Found::SIMPLE } else { 0 }
                         | if is_one_char { Found::ONE_CHAR } else { 0 }
                         | if is_near { Found::NEAR } else { 0 }
                         | if is_to_end { Found::TO_END } else { 0 }
                         | if nested { Found::NESTED } else { 0 }
+                        | if all_groups_set {
+                            Found::ALL_GROUPS_SET
+                        } else {
+                            0
+                        }
                         | lack
                 }
             }
@@ -770,23 +822,35 @@ impl Program {
             has_table |= matches!(op, Op::PushTable { .. });
             has_loop_by_character |= look.is_loop_by_character;
             room = room.max(look.room);
+            let is_fused_mark = match op {
+                Op::Mark { .. } => {
+                    OnePass::fused_lookahead(&self.ops, i).is_some()
+                        || OnePass::fused_lookbehind(&self.ops, i).is_some()
+                }
+                Op::CutToMark { .. } => {
+                    (i >= 2 && OnePass::fused_lookahead(&self.ops, i - 2).is_some())
+                        || (i >= 3 && OnePass::fused_lookbehind(&self.ops, i - 3).is_some())
+                }
+                _ => false,
+            };
             has_ways |= look.has_ways
-                || matches!(
-                    op,
-                    Op::Push { .. }
-                        | Op::PushLazy { .. }
-                        | Op::Repeat { .. }
-                        | Op::RepeatInc { .. }
-                        | Op::Mark { .. }
-                        | Op::CutToMark { .. }
-                        | Op::PopToMark { .. }
-                        | Op::CheckPosition { .. }
-                        | Op::BackrefCheck { .. }
-                        | Op::Backref1
-                        | Op::Backref2
-                        | Op::BackrefN { .. }
-                        | Op::BackrefNIc { .. }
-                );
+                || (!is_fused_mark
+                    && matches!(
+                        op,
+                        Op::Push { .. }
+                            | Op::PushLazy { .. }
+                            | Op::Repeat { .. }
+                            | Op::RepeatInc { .. }
+                            | Op::Mark { .. }
+                            | Op::CutToMark { .. }
+                            | Op::PopToMark { .. }
+                            | Op::CheckPosition { .. }
+                            | Op::BackrefCheck { .. }
+                            | Op::Backref1
+                            | Op::Backref2
+                            | Op::BackrefN { .. }
+                            | Op::BackrefNIc { .. }
+                    ));
         }
         let mode = if has_ways || has_table && has_loop_by_character {
             Mode::SOME
@@ -794,6 +858,83 @@ impl Program {
             Mode::NONE
         };
         Some((OnePass::of(u8::try_from(room + 2).ok()?, mode, 0), lack))
+    }
+
+    /// Whether a `Mode::NONE` program has `num_mem > 0`, reads no groups, and unconditionally sets
+    /// both ends of every group `1..=num_mem` on the straight-line path to `Op::End`.
+    fn all_groups_set(&self) -> bool {
+        let num_mem = self.num_mem as usize;
+        if num_mem == 0 || num_mem > 64 {
+            return false;
+        }
+        let want = if num_mem == 64 {
+            u64::MAX
+        } else {
+            (1u64 << num_mem) - 1
+        };
+        let mut started = 0u64;
+        let mut ended = 0u64;
+        let len = self.ops.len();
+        let mut i = 0;
+        for _ in 0..len {
+            let Some(op) = self.ops.get(i) else {
+                return false;
+            };
+            match *op {
+                Op::End => return started == want && ended == want,
+                Op::MemStart { num } => {
+                    if let Some(bit) = (num as usize).checked_sub(1) {
+                        if bit < num_mem {
+                            started |= 1u64 << bit;
+                        }
+                    }
+                    i += 1;
+                }
+                Op::MemStartPush { num } => {
+                    if let Some(bit) = (num as usize).checked_sub(1) {
+                        if bit < num_mem {
+                            started |= 1u64 << bit;
+                            ended &= !(1u64 << bit);
+                        }
+                    }
+                    i += 1;
+                }
+                Op::MemEnd { num, next } | Op::MemEndPush { num, next } => {
+                    if let Some(bit) = (num as usize).checked_sub(1) {
+                        if bit < num_mem {
+                            ended |= 1u64 << bit;
+                        }
+                    }
+                    let Some(to) = next.target(i, len) else {
+                        return false;
+                    };
+                    i = to;
+                }
+                Op::Jump { addr }
+                | Op::PushLoop { addr, .. }
+                | Op::PushPopLoop { addr }
+                | Op::PushOrJumpLoop { addr, .. }
+                | Op::RepeatOne { addr, .. } => {
+                    let Some(to) = target(i, addr, len) else {
+                        return false;
+                    };
+                    i = to;
+                }
+                Op::AnyCharStar { .. }
+                | Op::AnyCharMlStar { .. }
+                | Op::StepBackStart { remaining: 0, .. }
+                | Op::Mark { .. }
+                | Op::CutToMark { .. } => i += 1,
+                ref op if is_test(op) && !matches!(op, Op::BackrefCheck { .. }) => {
+                    let Some(to) = next_of(op).target(i, len) else {
+                        return false;
+                    };
+                    i = to;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Whether all operations are ones that `exec::one_pass` can come back from: `Mode::ALL`,
@@ -1064,8 +1205,15 @@ impl Program {
             }
             // of a loop, which does it itself, or where a look ahead or behind has not matched
             Op::Pop => true,
-            Op::Mark { id, .. } | Op::CutToMark { id, .. } => {
-                usize::try_from(id).is_ok_and(|id| id < MOST_REPEATS)
+            Op::Mark { id, .. } => {
+                OnePass::fused_lookahead(&self.ops, i).is_some()
+                    || OnePass::fused_lookbehind(&self.ops, i).is_some()
+                    || usize::try_from(id).is_ok_and(|id| id < MOST_REPEATS)
+            }
+            Op::CutToMark { id, .. } => {
+                (i >= 2 && OnePass::fused_lookahead(&self.ops, i - 2).is_some())
+                    || (i >= 3 && OnePass::fused_lookbehind(&self.ops, i - 3).is_some())
+                    || usize::try_from(id).is_ok_and(|id| id < MOST_REPEATS)
             }
 
             Op::PushLoop { addr, .. } | Op::RepeatOne { addr, .. } => {
@@ -1915,6 +2063,41 @@ mod tests {
                 .iter()
                 .any(|op| matches!(op, Op::BackrefCheck { .. })));
             assert_eq!(re.how(), "SOME", "{pattern}");
+        }
+    }
+
+    #[test]
+    fn fused_lookarounds_stay_in_mode_none() {
+        for pattern in [
+            r"(?<= )\w+(?= )",
+            r"(?<= )(\w+)(?= )",
+            r"(?=a)a",
+            r"(?<=a)b",
+            r"(?<=a)(?<=a)(?<=a)(?<=a)(?<=a)b",
+        ] {
+            let re = regex(pattern);
+            assert_eq!(re.how(), "NONE", "{pattern}");
+        }
+    }
+
+    #[test]
+    fn all_groups_set_flag_is_exact() {
+        for pattern in [
+            r"([a-z])([0-9])",
+            r"(\w+)-(\d+)-(\w+)",
+            r"(?<= )(\w+)(?= )",
+            r"^(\d{4})-(\d{2})-(\d{2})$",
+        ] {
+            let re = regex(pattern);
+            let way = re.one_pass(LONG).expect(pattern);
+            assert_eq!(way.mode(), Mode::NONE, "{pattern}");
+            assert!(way.all_groups_set(), "{pattern}");
+        }
+        for pattern in [r"\w+", r"(a)(b)?", r"(a)|(b)", r"(a)\1", r"(a)?(?(1)b|c)"] {
+            let re = regex(pattern);
+            if let Some(way) = re.one_pass(LONG) {
+                assert!(!way.all_groups_set(), "{pattern}");
+            }
         }
     }
 
