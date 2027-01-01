@@ -11,6 +11,7 @@ A difference that is not listed here is a bug: please [report it](https://github
 |----------------------------------------|--------------------------------------------|--------------------------------------------------|
 | No memory while a pattern is compiled  | returns `ONIGERR_MEMORY`                   | aborts the process, as is usual in Rust          |
 | Input on which the C reads past a buffer or otherwise has undefined behaviour | anything can happen | the result that the C gives if zeros follow the text, without the invalid read |
+| Retry and match-stack limits           | counts C's own backtracks and stack entries | acts as a safety cap: the port may finish and return the true match or mismatch where C aborts with a limit error (see [ADR-0006](adrs/adr-0006.md)) |
 
 A search that runs out of memory returns `ONIGERR_MEMORY`, as in C.
 

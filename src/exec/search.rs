@@ -338,7 +338,7 @@ pub(crate) fn teddy_search(
             if s >= limit {
                 return None;
             }
-            if teddy.matches_at(&str[s..]) {
+            if bitset_at(&reg.map_set, u32::from(str[s])) && teddy.matches_at(&str[s..]) {
                 return Some(s);
             }
             s += enc.mbc_enc_len(str, s);
@@ -351,7 +351,10 @@ pub(crate) fn teddy_search(
         let p = s + simd::find_teddy(teddy, hay)?;
         s = char_head_from(enc, str, s, p);
         if s == p {
-            return Some(p);
+            if bitset_at(&reg.map_set, u32::from(str[p])) {
+                return Some(p);
+            }
+            s += enc.mbc_enc_len(str, s);
         }
     }
 }
@@ -1610,7 +1613,7 @@ fn general_search(
         now: Now::default(),
     };
 
-    msa.stack.search_start(ptr_num(reg));
+    msa.stack.search_start(ptr_num(reg), left_at > 0);
     let found = if str.is_empty() {
         msa.start = 0;
         let r = match_at(&mut msa, 0, 0);
@@ -2224,8 +2227,11 @@ fn search_loop(
                                 return MISMATCH;
                             }
                         }
-                        str.get(s..)
-                            .is_some_and(|t| t.len() >= teddy.len() && teddy.matches_at(t))
+                        str.get(s..).is_some_and(|t| {
+                            t.len() >= teddy.len()
+                                && bitset_at(&reg.map_set, u32::from(t[0]))
+                                && teddy.matches_at(t)
+                        })
                     } else {
                         // two bytes tell more than the map
                         s = next(s, range);

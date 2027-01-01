@@ -388,20 +388,50 @@ impl Parser<'_, '_> {
             let alpha = (cc.bs[2] | cc.bs[3]) & ASCII_ALPHA_MASK;
             cc.bs[2] |= alpha;
             cc.bs[3] |= alpha;
+            // Collect all `UNICODE_FOLDS1` group indices touched by the class (including ASCII
+            // `'k'`/`'s'`, which have non-ASCII unfolds `U+212A`/`U+017F`), then sort and
+            // deduplicate so groups replay in C's exact `UNICODE_FOLDS1` table order.
+            let mut groups = [0usize; 130];
+            let mut group_len = 0usize;
             if flag & ONIGENC_CASE_FOLD_ASCII_ONLY == 0 {
-                if alpha & BIT_S != 0 {
-                    cclass::add_code_into_cc(&mut cc, 0x017f, enc);
-                }
                 if alpha & BIT_K != 0 {
-                    cclass::add_code_into_cc(&mut cc, 0x212a, enc);
+                    if let Some(idx) =
+                        crate::enc::unicode::unicode_fold1_group(OnigCodePoint::from(b'k'), flag)
+                    {
+                        groups[group_len] = idx;
+                        group_len += 1;
+                    }
+                }
+                if alpha & BIT_S != 0 {
+                    if let Some(idx) =
+                        crate::enc::unicode::unicode_fold1_group(OnigCodePoint::from(b's'), flag)
+                    {
+                        groups[group_len] = idx;
+                        group_len += 1;
+                    }
                 }
             }
             for &c in &small_codes[..small_len] {
-                crate::enc::unicode::unicode_fold1_equivalents(c, flag, |eq| {
-                    if (0x00df..=0xfb17).contains(&eq) {
-                        overlaps_multi = true;
+                if let Some(idx) = crate::enc::unicode::unicode_fold1_group(c, flag) {
+                    groups[group_len] = idx;
+                    group_len += 1;
+                }
+            }
+            let g = &mut groups[..group_len];
+            g.sort_unstable();
+            let mut prev = usize::MAX;
+            for &idx in g.iter() {
+                if idx == prev {
+                    continue;
+                }
+                prev = idx;
+                crate::enc::unicode::unicode_fold1_apply_group(idx, flag, |from, to| {
+                    if onig_is_code_in_cc(enc, from, &cc) != cc.is_not() {
+                        if (0x00df..=0xfb17).contains(&to) {
+                            overlaps_multi = true;
+                        }
+                        cclass::add_code_into_cc(&mut cc, to, enc);
                     }
-                    cclass::add_code_into_cc(&mut cc, eq, enc);
                 });
             }
             if overlaps_multi && flag & INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR != 0 {

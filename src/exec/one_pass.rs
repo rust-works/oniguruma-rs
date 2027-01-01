@@ -208,6 +208,18 @@ const RESTORE: u32 = 15;
 const KIND_BITS: u32 = 8;
 const KIND: u32 = (1 << KIND_BITS) - 1;
 
+/// Counts non-memoization `Back` entries against `cap`. Returns `None` if the stack limit is
+/// reached, or `Some(next_check)` with the next `n_back` threshold (amortized O(1) per push).
+#[cold]
+#[inline(never)]
+fn check_stack_limit(back: &[Back], cap: usize) -> Option<usize> {
+    let real = back.iter().filter(|e| e.kind != FAILED).count();
+    if real >= cap {
+        return None;
+    }
+    Some(back.len().saturating_add((cap - real).max(back.len() / 2)))
+}
+
 /// `CutToMark`: voids what can be gone back to since mark `id` was set, and that. Returns where
 /// that was. C's stack stays as high as it is.
 #[inline]
@@ -760,6 +772,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
         let mut marks = [0; MOST_REPEATS];
         let mut counts = [0u32; MOST_REPEATS];
         let mut n_back = 0;
+        let mut next_stack_check = bounds.stack_limit;
         let mut longest = ONIG_MISMATCH as isize;
         let mut keep = start;
         let mut calls = Calls {
@@ -783,6 +796,12 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
             ($kind:expr, $a:expr, $b:expr, $c:expr, $_n:expr) => {{
                 if MODE == Mode::ALL && n_back >= bounds.stack_limit {
                     return ONIGERR_MATCH_STACK_LIMIT_OVER as isize;
+                }
+                if MODE == Mode::KNOWN && n_back >= next_stack_check {
+                    match check_stack_limit(&back[..n_back], bounds.stack_limit) {
+                        Some(next) => next_stack_check = next,
+                        None => return ONIGERR_MATCH_STACK_LIMIT_OVER as isize,
+                    }
                 }
                 if n_back == back.len() && !grow_back(back) {
                     return ONIGERR_MEMORY as isize;
@@ -1991,13 +2010,12 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         }
                         Op::RepeatInc { id } if MODE != Mode::NONE => {
                             let id = *id as usize;
-                            if MODE >= Mode::ALL {
-                                back!(COUNT, id, counts[id] as usize, 0, 1);
-                            } else if !ways.count(id, counts[id], s) {
+                            let prev = counts[id];
+                            if MODE < Mode::ALL && !ways.count(id, prev, s) {
                                 return LEFT;
                             }
                             let range = &reg.repeat_range[id];
-                            let n = counts[id] + 1;
+                            let n = prev + 1;
                             counts[id] = n;
                             if i64::from(n) >= i64::from(range.upper) {
                                 i += 1;
@@ -2006,6 +2024,12 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     other_way!(i + 1);
                                 }
                                 i = range.pcode;
+                            }
+                            // Match C's stack order (`STK_ALT` below `STK_REPEAT_INC`) so popping
+                            // `ALT` on loop exit also pops `COUNT` instead of accumulating an
+                            // extra entry per exited repeat loop.
+                            if MODE >= Mode::ALL {
+                                back!(COUNT, id, prev as usize, 0, 1);
                             }
                         }
 
@@ -2310,6 +2334,13 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             return retry_err();
                         }
                     }
+                    if known.per_attempt
+                        && bounds.retry_limit_in_search != 0
+                        && light.search_retries.saturating_add(others)
+                            > bounds.retry_limit_in_search
+                    {
+                        return ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER as isize;
+                    }
                     before = usize::MAX;
                 } else {
                     returns += 1;
@@ -2351,7 +2382,12 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
 
         if MODE == Mode::KNOWN {
             if bounds.retry_limit_in_search != 0 {
-                light.search_retries = light.search_retries.saturating_add(prefix_returns);
+                let retries = if known.per_attempt {
+                    others
+                } else {
+                    prefix_returns
+                };
+                light.search_retries = light.search_retries.saturating_add(retries);
             }
             return r;
         }

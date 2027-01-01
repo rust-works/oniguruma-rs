@@ -273,31 +273,44 @@ fn apply_case_fold_multi(
     0
 }
 
-/// Calls `f` for every code point in the same `UNICODE_FOLDS1` equivalence class as `code`
-/// (excluding `code` itself). Used to fold small UTF-8 character classes in O(1) per code point.
-pub(crate) fn unicode_fold1_equivalents(
-    code: OnigCodePoint,
-    flag: OnigCaseFoldType,
-    mut f: impl FnMut(OnigCodePoint),
-) {
+/// Returns the `UNICODE_FOLDS1` group start index for `code`, or `None` if `code` has no
+/// single-character fold (or is excluded by `ONIGENC_CASE_FOLD_ASCII_ONLY`).
+pub(crate) fn unicode_fold1_group(code: OnigCodePoint, flag: OnigCaseFoldType) -> Option<usize> {
     if ascii_only(flag) && !is_ascii(code) {
-        return;
+        return None;
     }
-    if let Some((index, 1)) = unfold_key(code) {
-        let fold = UNICODE_FOLDS1[index];
-        if !ascii_only(flag) || is_ascii(fold) {
-            f(fold);
+    let index = match unfold_key(code) {
+        Some((index, 1)) => index,
+        _ => onigenc_unicode_fold1_key(code)?,
+    };
+    if ascii_only(flag) && !is_ascii(UNICODE_FOLDS1[index]) {
+        return None;
+    }
+    Some(index)
+}
+
+/// Replays `apply_case_fold1`'s exact `(from, to)` pair sequence for the single `UNICODE_FOLDS1`
+/// equivalence group starting at `index`. Calling this on sorted, deduplicated group indices
+/// preserves C's exact `add_code_range_to_buf` range-coalescing order.
+pub(crate) fn unicode_fold1_apply_group(
+    index: usize,
+    flag: OnigCaseFoldType,
+    mut f: impl FnMut(OnigCodePoint, OnigCodePoint),
+) {
+    let fold = UNICODE_FOLDS1[index];
+    let list = unfolds(&UNICODE_FOLDS1, 1, index);
+    for (j, &unfold) in list.iter().enumerate() {
+        if ascii_only(flag) && !is_ascii(unfold) {
+            continue;
         }
-        for &u in unfolds(&UNICODE_FOLDS1, 1, index) {
-            if u != code && (!ascii_only(flag) || is_ascii(u)) {
-                f(u);
+        f(fold, unfold);
+        f(unfold, fold);
+        for &unfold2 in &list[..j] {
+            if ascii_only(flag) && !is_ascii(unfold2) {
+                continue;
             }
-        }
-    } else if let Some(index) = onigenc_unicode_fold1_key(code) {
-        for &u in unfolds(&UNICODE_FOLDS1, 1, index) {
-            if !ascii_only(flag) || is_ascii(u) {
-                f(u);
-            }
+            f(unfold, unfold2);
+            f(unfold2, unfold);
         }
     }
 }
@@ -1725,9 +1738,13 @@ mod tests {
         );
         for (&code, want) in &expected {
             let mut got = alloc::collections::BTreeSet::new();
-            unicode_fold1_equivalents(code, 0, |eq| {
-                got.insert(eq);
-            });
+            if let Some(idx) = unicode_fold1_group(code, 0) {
+                unicode_fold1_apply_group(idx, 0, |from, to| {
+                    if from == code {
+                        got.insert(to);
+                    }
+                });
+            }
             assert_eq!(&got, want, "fold1 equivalents for {code:#x}");
         }
     }
