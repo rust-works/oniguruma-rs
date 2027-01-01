@@ -289,3 +289,201 @@ fn push_if_peek_next_and_mixed_lazy() {
     }
     assert!(matched > 10, "{matched}");
 }
+
+/// Exercises `STK_ALT_PEEK`, multibyte `Op::RepeatOne`, `lazy_run` 2-byte `find_pair`, SWAR
+/// `string_cmp_ic`, `StepBackStart`, `WordBoundary`/`WordAscii`/`WordBegin`/`WordEnd`, and
+/// outlined cold ops directly in `vm::run`.
+#[test]
+fn round3_vm_paths_in_vm() {
+    let mut scratch = Scratch::new();
+    // Force `vm::run` (disables `one_pass`).
+    scratch.set_retry_limit_in_search(100_000);
+
+    // 1. `STK_ALT_PEEK` in `AnyChar(Ml)StarPeekNext` and `PushIfPeekNextLoop { disjoint: false }`
+    for (pat, sub, want) in [
+        (".*bx", "aaaaabaaaaabaaaaabx", true),
+        (".*by", "aaaaabaaaaabaaaaab\naa", false),
+        ("(?m).*bx", "aaaaab\naaaaabaaaaabx", true),
+        ("(?m).*by", "aaaaab\naaaaabaaaaab", false),
+        ("(?>.*b)y", "aaaaabaaaaabaaaaaby", true),
+        ("(?>.*b)z", "aaaaabaaaaabaaaaaby", false),
+        ("(?!.*bz).*bx", "aaaaabaaaaabaaaaabx", true),
+        ("[a-z]+ax", "bbbabbbabbbabbbax", true),
+        ("[a-z]+az", "bbbabbbabbbabbba", false),
+    ] {
+        let re = Regex::new(pat.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        assert_eq!(
+            re.search_in(&mut scratch, sub.as_bytes(), 0),
+            Ok(want),
+            "{pat} on {sub:?}"
+        );
+    }
+
+    // 2. Multibyte UTF-8 `Op::RepeatOne` (`lower == 0` and `lower > 0`, plus malformed fallback)
+    for (pat, sub, want) in [
+        (".{0,6}x", "あいうえおx" as &str, true),
+        (".{2,6}x", "あいうえおx", true),
+        (".{2,6}x", "aあいうx", true),
+        (".{2,6}x", "あいうえおy", false),
+        ("(?m).{2,6}x", "あ\nいうえx", true),
+        ("[^z]{2,6}x", "あいうえおx", true),
+        ("[a-zあ-お]{2,6}x", "aあいうx", true),
+        ("\\w{2,6}!", "あいうえ!", true),
+        (".{2,6}x", "あいうえおxあいう", true),
+    ] {
+        for opts in [
+            ONIG_OPTION_CAPTURE_GROUP,
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_FIND_LONGEST,
+        ] {
+            let re = Regex::new(pat.as_bytes(), opts).unwrap();
+            assert_eq!(
+                re.search_in(&mut scratch, sub.as_bytes(), 0),
+                Ok(want),
+                "{pat} opts={opts} on {sub:?}"
+            );
+        }
+    }
+    let re_mal = Regex::new(b".{2,5}x", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    assert_eq!(
+        re_mal.search_in(&mut scratch, b"\xe3\x81\x82\xff\x80x", 0),
+        Ok(true)
+    );
+
+    // 3. `lazy_run` 2-byte `find_pair` (false-positive stop bytes, `!takes`, and retry limits)
+    for (pat, sub, want) in [
+        (".*?ab", "aaaaaaaaaaaaaaaaaaaaaaaaaab", true),
+        (".*?ab", "axaxaxaxaxaxaxaxaxaxaxaxab", true),
+        (".*?ab", "aaaaaaaaaaaaaaaaaaaaaaaaaa\nab", true),
+        ("^.*?ab", "aaaaaaaaaaaaaaaaaaaaaaaaaa\nab", false),
+        ("(?m)^.*?ab", "aaaaaaaaaaaaaaaaaaaaaaaaaa\nab", true),
+        ("[a-z]+?ab", "aaaaaaaaaaaaaaaaaaaaaaaaaa!ab", false),
+        ("[a-z]+?ab", "aaaaaaaaaaaaaaaaaaaaaaaaaaab", true),
+    ] {
+        let re = Regex::new(pat.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        assert_eq!(
+            re.search_in(&mut scratch, sub.as_bytes(), 0),
+            Ok(want),
+            "{pat} on {sub:?}"
+        );
+    }
+
+    // 4. SWAR `string_cmp_ic` (8+ byte ASCII match/mismatch, bit-5 non-alpha, Unicode fallback)
+    let re_ic = Regex::new(b"(?i)^(.+)=\\1$", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    for (sub, want) in [
+        ("AbCdEfGhIj=aBcDeFgHiJ", true),
+        ("0123456789=0123456789", true),
+        ("@ABCDEFGH=`abcdefgh", false),
+        ("[ABCDEFGH={abcdefgh", false),
+        ("012345678=P12345678", false),
+        ("abcdefgs=abcdefgß", false),
+        ("abcdefgss=abcdefgß", false),
+        ("abcdefgΣ=abcdefgσ", true),
+        ("abcdefghÉ=ABCDEFGHé", true),
+    ] {
+        assert_eq!(
+            re_ic.search_in(&mut scratch, sub.as_bytes(), 0),
+            Ok(want),
+            "ic on {sub:?}"
+        );
+    }
+
+    // 5. `StepBackStart`, `WordBoundary`/`NoWordBoundary`, `WordAscii`/`NoWordAscii`, `WordBegin`/`WordEnd`
+    for (pat, sub, want) in [
+        ("(?<=abc)d", "xxabcd", true),
+        ("(?<=abcd)x", "abx", false),
+        ("(?<=あいう)d", "あいうd", true),
+        ("\\bfoo\\b", "foo", true),
+        ("\\bfoo\\b", " foo ", true),
+        ("\\Bfoo\\B", "xfooy", true),
+        ("\\B", "", true),
+        ("\\b", "", false),
+    ] {
+        let re = Regex::new(pat.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        assert_eq!(
+            re.search_in(&mut scratch, sub.as_bytes(), 0),
+            Ok(want),
+            "{pat} on {sub:?}"
+        );
+    }
+    // `Op::WordAscii` / `Op::NoWordAscii`, including overlong UTF-8 `'a'` (`[0xc1, 0xa1]`).
+    let re_wa_all = Regex::new(
+        b"^\\w+\\W+$",
+        ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_WORD_IS_ASCII,
+    )
+    .unwrap();
+    assert_eq!(
+        re_wa_all.search_in(&mut scratch, b"abc_123 !@#", 0),
+        Ok(true)
+    );
+    let re_wa = Regex::new(
+        b"^\\w$",
+        ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_WORD_IS_ASCII,
+    )
+    .unwrap();
+    assert_eq!(re_wa.search_in(&mut scratch, b"\xc1\xa1", 0), Ok(true));
+
+    // `Op::WordBegin` / `Op::WordEnd` via a syntax with `\<` / `\>`.
+    {
+        use oniguruma_rs::compile::onig_new;
+        use oniguruma_rs::enc::Encoding;
+        use oniguruma_rs::exec::{onig_search_with_param, MatchParam, Region};
+        use oniguruma_rs::syntax::{
+            OnigSyntaxType, ONIG_SYNTAX_PERL_NG, ONIG_SYN_OP_ESC_LTGT_WORD_BEGIN_END,
+        };
+        static SYN_LTGT: OnigSyntaxType = OnigSyntaxType {
+            op: ONIG_SYNTAX_PERL_NG.op | ONIG_SYN_OP_ESC_LTGT_WORD_BEGIN_END,
+            ..ONIG_SYNTAX_PERL_NG
+        };
+        let re = onig_new(b"\\<foo\\>", 0, Encoding::Utf8, &SYN_LTGT, 0).unwrap();
+        let mut mp = MatchParam::default();
+        mp.retry_limit_in_search = 100_000;
+        let mut region = Region::default();
+        for (sub, want) in [
+            ("foo", true),
+            (" foo ", true),
+            ("xfoo", false),
+            ("foox", false),
+            ("あfooあ", false),
+            (" fooあ", false),
+        ] {
+            let r = onig_search_with_param(
+                &re,
+                sub.as_bytes(),
+                0,
+                sub.len(),
+                Some(&mut region),
+                0,
+                &mut mp,
+            );
+            assert_eq!(r.unwrap().is_some(), want, "\\<foo\\> on {sub:?}");
+        }
+    }
+
+    // 6. Outlined cold ops (`BackrefMulti`/`BackrefMultiIc`, `UpdateVar`, `CalloutName`, `STK_CALLOUT`)
+    //    and direct-copy `put_groups` (`push_mem_start | push_mem_end == 0`).
+    for (pat, sub, want) in [
+        (
+            "(?<n>abcdefgh)(?<n>ijklmnop)\\k<n>",
+            "abcdefghijklmnopijklmnop",
+            true,
+        ),
+        (
+            "(?i)(?<n>abcdefgh)(?<n>ijklmnop)\\k<n>",
+            "abcdefghijklmnopIJKLMNOP",
+            true,
+        ),
+        ("a\\Kb", "ab", true),
+        ("(?~ab)c", "xxc", true),
+        ("a+(*MAX{2})b", "aaab", true),
+        ("(*COUNT[c]{X})a+b", "aaab", true),
+        ("a(*FAIL)|b", "ab", true),
+        ("(abc)(def)", "abcdef", true),
+    ] {
+        let re = Regex::new(pat.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        assert_eq!(
+            re.search_in(&mut scratch, sub.as_bytes(), 0),
+            Ok(want),
+            "{pat} on {sub:?}"
+        );
+    }
+}

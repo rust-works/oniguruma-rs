@@ -76,6 +76,8 @@ impl Callouts<'_> {
 
     /// The function of the named callout `num`, with name id `id`: a `ONIG_CALLOUT_*` result,
     /// or an error code.
+    #[cold]
+    #[inline(never)]
     pub(super) fn call(&mut self, id: i32, num: i32, retraction: bool) -> i32 {
         let r = match id {
             FAIL => Ok(ONIG_CALLOUT_FAIL),

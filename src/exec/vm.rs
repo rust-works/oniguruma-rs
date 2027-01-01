@@ -56,9 +56,15 @@ pub(super) struct Now {
     extra: usize,
     keep: usize,
     nest: u32,
+    /// Error code returned if `backtracks_left` underflows.
+    limit_err: i32,
     /// Stack index of the active `STK_CALL_FRAME`, or `INVALID` outside any call.
     call_frame: usize,
     best_len: isize,
+    /// Start position of the current `match_at` attempt.
+    sstart: usize,
+    /// Initial `right_range` of the current `match_at` attempt.
+    in_right_range: usize,
 }
 
 impl Default for Now {
@@ -68,8 +74,11 @@ impl Default for Now {
             extra: 0,
             keep: 0,
             nest: 0,
+            limit_err: 0,
             call_frame: INVALID,
             best_len: 0,
+            sstart: 0,
+            in_right_range: 0,
         }
     }
 }
@@ -102,6 +111,34 @@ pub(super) fn string_cmp_ic(
     let mut s2 = *ps2;
     let end1 = s1.saturating_add_signed(mblen);
     let end2 = s2.saturating_add_signed(mblen);
+    if end1 <= s.len() && end2 <= s.len() && end1.saturating_sub(s1) >= 8 {
+        const HI: u64 = 0x8080_8080_8080_8080;
+        const BIT5: u64 = 0x2020_2020_2020_2020;
+        let (c1, _) = s[s1..end1].as_chunks::<8>();
+        let (c2, _) = s[s2..end2].as_chunks::<8>();
+        for (a, b) in c1.iter().zip(c2) {
+            let x = u64::from_le_bytes(*a);
+            let y = u64::from_le_bytes(*b);
+            if (x | y) & HI != 0 {
+                break;
+            }
+            let diff = x ^ y;
+            if diff != 0 {
+                if diff & !BIT5 != 0 {
+                    return false;
+                }
+                let lo = x | BIT5;
+                let ge_a = lo.wrapping_add(0x1f1f_1f1f_1f1f_1f1f);
+                let gt_z = lo.wrapping_add(0x0505_0505_0505_0505);
+                let is_alpha = (ge_a & !gt_z) & HI;
+                if (diff << 2) & !is_alpha != 0 {
+                    return false;
+                }
+            }
+            s1 += 8;
+            s2 += 8;
+        }
+    }
     while s1 < end1 {
         let (a, b) = (byte(s, s1), byte(s, s2));
         if (a | b).is_ascii() {
@@ -166,12 +203,15 @@ impl Stack {
     }
 
     /// `STACK_GET_MEM_START`.
+    #[cold]
+    #[inline(never)]
     fn get_mem_start(&self, mnum: u32) -> usize {
+        let buf = &self.buf[..self.top];
         let mut level = 0;
-        let mut k = self.top;
+        let mut k = buf.len();
         while k > 0 {
             k -= 1;
-            let e = self.buf[k];
+            let e = buf[k];
             if e.kind == STK_RETURN {
                 // Every group entered in a completed call has also ended there.
                 k = k.min(e.a);
@@ -188,12 +228,15 @@ impl Stack {
     }
 
     /// `STACK_GET_SAVE_VAL_TYPE_LAST_ID`: the last saved value of this call level.
+    #[cold]
+    #[inline(never)]
     fn get_save_val(&self, stype: i32, sid: u32) -> Option<usize> {
+        let buf = &self.buf[..self.top];
         let mut level = 0i32;
-        let mut k = self.top;
+        let mut k = buf.len();
         while k > 0 {
             k -= 1;
-            let e = self.buf[k];
+            let e = buf[k];
             if e.kind == STK_SAVE_VAL && e.a == stype as usize && e.zid == sid {
                 if level == 0 {
                     return Some(k);
@@ -213,12 +256,14 @@ impl Stack {
     }
 
     /// `STACK_GET_REPEAT_COUNT`: the count of the innermost repeat `sid` of this call level.
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn repeat_count(&self, sid: u32) -> usize {
-        let mut k = self.top;
+        let buf = &self.buf[..self.top];
+        let mut k = buf.len();
         while k > 0 {
             k -= 1;
-            let e = self.buf[k];
+            let e = buf[k];
             if e.kind == STK_REPEAT_INC {
                 if e.zid == sid {
                     return e.a;
@@ -231,7 +276,8 @@ impl Stack {
         0
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn empty_check_start(&self, sid: u32) -> usize {
         self.find_down(|e| e.kind == STK_EMPTY_CHECK_START && e.zid == sid)
     }
@@ -245,19 +291,21 @@ impl Stack {
     }
 
     /// `STACK_EMPTY_CHECK_MEM`: the repeat moved nowhere and changed no capture that matters.
+    #[cold]
+    #[inline(never)]
     fn empty_check_mem(&self, sid: u32, empty_status_mem: MemStatusType, s: usize) -> bool {
+        let buf = &self.buf[..self.top];
         let klow = self.empty_check_start(sid);
-        if self.at(klow).a != s {
+        if buf[klow].a != s {
             return false;
         }
         let mut ms = empty_status_mem;
-        let mut k = self.top;
+        let mut k = buf.len();
         while k > klow {
             k -= 1;
-            let e = self.at(k);
+            let e = buf[k];
             if e.kind == STK_MEM_END && mem_status_limit_at(ms, e.zid as i32) {
-                for kk in klow..k {
-                    let start = self.at(kk);
+                for &start in &buf[klow..k] {
                     if start.kind == STK_MEM_START && start.zid == e.zid {
                         if !self.mem_unchanged(e, start) {
                             return false;
@@ -275,12 +323,15 @@ impl Stack {
     }
 
     /// `STACK_EMPTY_CHECK_MEM_REC`.
+    #[cold]
+    #[inline(never)]
     fn empty_check_mem_rec(&self, sid: u32, empty_status_mem: MemStatusType, s: usize) -> bool {
+        let buf = &self.buf[..self.top];
         let mut level: i32 = 0;
-        let mut klow = self.top;
+        let mut klow = buf.len();
         while klow > 0 {
             klow -= 1;
-            let low = self.at(klow);
+            let low = buf[klow];
             if low.kind == STK_EMPTY_CHECK_START {
                 if low.zid != sid {
                     continue;
@@ -296,16 +347,15 @@ impl Stack {
                     return true;
                 }
                 let mut ms = empty_status_mem;
-                let mut k = self.top;
+                let mut k = buf.len();
                 while k > klow {
                     k -= 1;
-                    let e = self.at(k);
+                    let e = buf[k];
                     if e.kind == STK_MEM_END {
                         if level == 0 && mem_status_limit_at(ms, e.zid as i32) {
                             // C also counts the recursion levels it passes here, and then
                             // puts the level back to 0.
-                            for kk in klow + 1..k {
-                                let start = self.at(kk);
+                            for &start in &buf[klow + 1..k] {
                                 if start.kind == STK_MEM_START && start.zid == e.zid {
                                     if !self.mem_unchanged(e, start) {
                                         return false;
@@ -335,6 +385,8 @@ impl Stack {
     }
 
     /// `backref_match_at_nested_level`.
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn backref_match_at_nested_level(
         &self,
@@ -345,13 +397,14 @@ impl Stack {
         mems: &[i32],
         s: &mut usize,
     ) -> bool {
+        let buf = &self.buf[..self.top];
         let send = str.len();
         let mut pend = INVALID;
         let mut level = 0;
-        let mut k = self.top;
+        let mut k = buf.len();
         while k > 0 {
             k -= 1;
-            let e = self.at(k);
+            let e = buf[k];
             if e.kind == STK_CALL_FRAME {
                 level -= 1;
             } else if e.kind == STK_RETURN {
@@ -396,12 +449,15 @@ impl Stack {
     }
 
     /// `backref_check_at_nested_level`.
+    #[cold]
+    #[inline(never)]
     fn backref_check_at_nested_level(&self, nest: i32, mems: &[i32]) -> bool {
+        let buf = &self.buf[..self.top];
         let mut level = 0;
-        let mut k = self.top;
+        let mut k = buf.len();
         while k > 0 {
             k -= 1;
-            let e = self.at(k);
+            let e = buf[k];
             if e.kind == STK_CALL_FRAME {
                 level -= 1;
             } else if e.kind == STK_RETURN {
@@ -450,15 +506,23 @@ fn match_at_in<const UTF8: bool>(
         fill(&mut msa.mem[1..=num_mem], [INVALID; 2]);
     }
 
+    let limit_err = if retry_limit_in_match == msa.retry_limit_in_match {
+        ONIGERR_RETRY_LIMIT_IN_MATCH_OVER
+    } else {
+        ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER
+    };
     msa.now = Now {
         backtracks_left: retry_limit_in_match,
         extra: 0,
         keep: sstart,
         nest: 0,
+        limit_err,
         call_frame: INVALID,
         best_len: ONIG_MISMATCH as isize,
+        sstart,
+        in_right_range,
     };
-    let r = run::<UTF8>(msa, in_right_range, sstart, retry_limit_in_match);
+    let r = run::<UTF8>(msa);
     // An overflowing `stack_double` has saved the stack already, at the same size.
     if msa.retry_limit_in_search != 0 {
         // one more than there were at first is `u64::MAX`, after the last one failed
@@ -483,15 +547,18 @@ fn match_at_in<const UTF8: bool>(
 ///   fall-through stays in `0..ops.len() - 1`, that a position popped off the stack was pushed
 ///   from one of those (or is the trailing `Op::Finish` sentinel, which ends the match), and
 ///   `Return` asserts that `call_frame` is in bounds and holds `STK_CALL_FRAME`.
-/// * `stack_base` is derived from `msa.stack.buf.as_mut_ptr()` and refreshed (along with `top` and
-///   `lim`) after every call that borrows `msa` mutably (`grow`, `put_groups`).
+/// * `stack_base` is derived from `msa.stack.buf.as_mut_ptr()` and refreshed (along with `mem`,
+///   `top` and `lim`) after every call that borrows `msa` mutably (`grow`, `put_groups`,
+///   `exec_backref_multi`, `update_var_from_stack`, `exec_callout_name`, `exec_callout_retract`).
 /// * `top` is an entry of the stack's buffer at every write: it is below `lim`, or else `push!`
 ///   calls `Stack::grow`, which makes it one, and the buffer never shrinks.
 /// * There is at least one entry below `top` otherwise: the bottom entry is the `ALT` of the
 ///   trailing `Op::Finish` sentinel, which no operation can void or pop (`Pop`, `PopToMark` and
 ///   `CutToMark` stop above it), so the popping after a failure ends at it at the latest.
-/// * group numbers below `num_mem + 1`, the length of the captures: checked by
-///   `verify` for the operations, and the numbers on the stack are those of operations.
+/// * group numbers below `num_mem + 1`, the length of the captures, and repeat ids below
+///   `repeat_range.len()`: checked by `verify` for the operations, and the numbers on the stack
+///   are those of operations.
+/// * `Op::PushLazy`'s `addr` points inside `0..ops.len() - 1`: checked by `verify`.
 /// * `safe_end == right_range.min(end) <= str.len()` at all times (maintained via
 ///   `set_right_range!`), so `*str.get_unchecked(p)` is in bounds whenever `p < safe_end` (or
 ///   `p < end`).
@@ -499,12 +566,7 @@ fn match_at_in<const UTF8: bool>(
 // into `match_at`, its one caller: as one function the two are better allocated registers, and
 // an attempt that fails at once, which a scan makes at every position, costs a third less
 #[inline(always)]
-fn run<const UTF8: bool>(
-    msa: &mut MatchArg<'_>,
-    in_right_range: usize,
-    sstart: usize,
-    retry_limit_in_match: u64,
-) -> isize {
+fn run<const UTF8: bool>(msa: &mut MatchArg<'_>) -> isize {
     let reg = msa.reg;
     let str = msa.str;
     let end = str.len();
@@ -526,8 +588,8 @@ fn run<const UTF8: bool>(
         };
     }
 
-    let mut s = sstart;
-    let mut right_range = in_right_range;
+    let mut s = msa.now.sstart;
+    let mut right_range = msa.now.in_right_range;
     let mut safe_end = right_range.min(end);
     macro_rules! set_right_range {
         ($r:expr) => {{
@@ -564,6 +626,15 @@ fn run<const UTF8: bool>(
             lim = stack_base.wrapping_add(room);
         }};
     }
+    // After a cold helper borrowed `msa` mutably.
+    macro_rules! refresh_ptrs {
+        ($k:expr) => {{
+            mem = msa.mem.as_mut_ptr();
+            stack_base = msa.stack.buf.as_mut_ptr();
+            top = stack_base.wrapping_add($k);
+            set_lim!();
+        }};
+    }
     // Whether there is no room for `$n` entries more.
     macro_rules! lacks_room {
         ($n:expr) => {
@@ -582,6 +653,7 @@ fn run<const UTF8: bool>(
             if let Err(err) = grow(msa, k, $n) {
                 ret!(err);
             }
+            mem = msa.mem.as_mut_ptr();
             stack_base = msa.stack.buf.as_mut_ptr();
             top = stack_base.wrapping_add(k);
         }};
@@ -779,23 +851,6 @@ fn run<const UTF8: bool>(
         };
     }
 
-    // Counts `$n` failures of which nothing else is left to do.
-    macro_rules! backtracks {
-        ($n:expr) => {{
-            let (left, over) = msa.now.backtracks_left.overflowing_sub($n);
-            if over {
-                msa.now.backtracks_left = u64::MAX;
-                // by which limit: that of the match is the lower one, or the same
-                ret!(if retry_limit_in_match == msa.retry_limit_in_match {
-                    ONIGERR_RETRY_LIMIT_IN_MATCH_OVER
-                } else {
-                    ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER
-                });
-            }
-            msa.now.backtracks_left = left;
-        }};
-    }
-
     // Bottom-of-stack sentinel: popping it dispatches `Op::Finish` at `ops.len() - 1`.
     debug_assert!(matches!(ops.last(), Some(Op::Finish)));
     let finish_pc = first.wrapping_add(ops.len() - 1).addr();
@@ -810,1027 +865,1122 @@ fn run<const UTF8: bool>(
         core::arch::asm!(".p2align 6", options(nomem, nostack, preserves_flags));
     }
 
-    'vm: loop {
-        'fail: {
-            debug_assert!(ops.as_ptr_range().contains(&pc));
-            // SAFETY: `pc` points into `ops`, see above.
-            match unsafe { &*pc } {
-                Op::End => {
-                    if has!(ONIG_OPTION_MATCH_WHOLE_STRING) && s != end {
-                        break 'fail;
-                    }
-                    let n = s as isize - sstart as isize;
-                    if n == 0 && has!(ONIG_OPTION_FIND_NOT_EMPTY) {
-                        msa.now.best_len = ONIG_MISMATCH as isize;
-                        break 'fail; // for retry
-                    }
+    'retry_over: {
+        // Counts `$n` failures of which nothing else is left to do.
+        macro_rules! backtracks {
+            ($n:expr) => {{
+                let (left, over) = msa.now.backtracks_left.overflowing_sub($n);
+                if over {
+                    break 'retry_over;
+                }
+                msa.now.backtracks_left = left;
+            }};
+        }
 
-                    if has!(ONIG_OPTION_FIND_LONGEST) {
-                        if n <= msa.now.best_len {
+        'vm: loop {
+            'fail: {
+                debug_assert!(ops.as_ptr_range().contains(&pc));
+                // SAFETY: `pc` points into `ops`, see above.
+                match unsafe { &*pc } {
+                    Op::End => {
+                        if has!(ONIG_OPTION_MATCH_WHOLE_STRING) && s != end {
                             break 'fail;
                         }
-                        if n > msa.best_len {
-                            msa.now.best_len = n;
-                            msa.best_len = n;
-                            msa.best_s = sstart;
-                        } else if s >= in_right_range && msa.best_s == sstart {
-                            ret!(msa.now.best_len);
+                        let sstart = msa.now.sstart;
+                        let n = s as isize - sstart as isize;
+                        if n == 0 && has!(ONIG_OPTION_FIND_NOT_EMPTY) {
+                            msa.now.best_len = ONIG_MISMATCH as isize;
+                            break 'fail; // for retry
+                        }
+
+                        if has!(ONIG_OPTION_FIND_LONGEST) {
+                            if n <= msa.now.best_len {
+                                break 'fail;
+                            }
+                            if n > msa.best_len {
+                                msa.now.best_len = n;
+                                msa.best_len = n;
+                                msa.best_s = sstart;
+                            } else if s >= msa.now.in_right_range && msa.best_s == sstart {
+                                ret!(msa.now.best_len);
+                            } else {
+                                break 'fail;
+                            }
                         } else {
+                            msa.now.best_len = n;
+                        }
+
+                        if let Some(region) = msa.region.as_deref_mut() {
+                            msa.now.keep = msa.now.keep.min(s);
+                            region.beg[0] = msa.now.keep as isize;
+                            region.end[0] = s as isize;
+                            if reg.num_mem != 0 {
+                                put_groups(msa);
+                                if has!(ONIG_OPTION_FIND_LONGEST) {
+                                    // it has read them through the reference, so what comes after a
+                                    // match that is not the last needs pointers made after that
+                                    let k = index!(top);
+                                    refresh_ptrs!(k);
+                                    break 'fail;
+                                }
+                                ret!(msa.now.best_len);
+                            }
+                        }
+
+                        if has!(ONIG_OPTION_FIND_LONGEST) {
                             break 'fail;
                         }
-                    } else {
-                        msa.now.best_len = n;
+                        // default behavior: return first-matching result.
+                        ret!(msa.now.best_len);
                     }
 
-                    if let Some(region) = msa.region.as_deref_mut() {
-                        msa.now.keep = msa.now.keep.min(s);
-                        region.beg[0] = msa.now.keep as isize;
-                        region.end[0] = s as isize;
-                        if reg.num_mem != 0 {
-                            put_groups(msa);
-                            // it has read them through the reference, so what comes after a match
-                            // that is not the last needs pointers made after that
-                            mem = msa.mem.as_mut_ptr();
-                            let k = index!(top);
-                            stack_base = msa.stack.buf.as_mut_ptr();
-                            top = stack_base.wrapping_add(k);
-                            set_lim!();
+                    Op::Str1 { c, next } => {
+                        if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            if unsafe { *str.get_unchecked(s) } != *c {
+                                break 'fail;
+                            }
+                            s += 1;
+                            pc = go(pc, *next);
+                            continue 'vm;
                         }
-                    }
-
-                    if has!(ONIG_OPTION_FIND_LONGEST) {
+                        if s < right_range && *c == 0 {
+                            s += 1;
+                            pc = go(pc, *next);
+                            continue 'vm;
+                        }
                         break 'fail;
                     }
-                    // default behavior: return first-matching result.
-                    ret!(msa.now.best_len);
-                }
 
-                Op::Str1 { c, next } => {
-                    if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        if unsafe { *str.get_unchecked(s) } != *c {
-                            break 'fail;
+                    Op::Str2 { c, d, next, .. } => {
+                        if s < safe_end.saturating_sub(1) {
+                            // SAFETY: `s + 1 < safe_end <= str.len()`.
+                            if unsafe {
+                                *str.get_unchecked(s) != *c || *str.get_unchecked(s + 1) != *d
+                            } {
+                                break 'fail;
+                            }
+                            s += 2;
+                            pc = go(pc, *next);
+                            continue 'vm;
                         }
-                        s += 1;
-                        pc = go(pc, *next);
-                        continue 'vm;
-                    }
-                    if s < right_range && *c == 0 {
-                        s += 1;
-                        pc = go(pc, *next);
-                        continue 'vm;
-                    }
-                    break 'fail;
-                }
-
-                Op::Str2 { c, d, next, .. } => {
-                    if s < safe_end.saturating_sub(1) {
-                        // SAFETY: `s + 1 < safe_end <= str.len()`.
-                        if unsafe { *str.get_unchecked(s) != *c || *str.get_unchecked(s + 1) != *d }
-                        {
+                        if s + 2 > right_range || byte(str, s) != *c || byte(str, s + 1) != *d {
                             break 'fail;
                         }
                         s += 2;
                         pc = go(pc, *next);
                         continue 'vm;
                     }
-                    if s + 2 > right_range || byte(str, s) != *c || byte(str, s + 1) != *d {
-                        break 'fail;
-                    }
-                    s += 2;
-                    pc = go(pc, *next);
-                    continue 'vm;
-                }
 
-                Op::Str { s: lit, next, .. } => {
-                    let n = lit.len();
-                    if s + n > right_range {
-                        break 'fail;
-                    }
-                    match str.get(s..s + n) {
-                        Some(t) if simd::starts_with(t, lit) => {}
-                        Some(_) => break 'fail,
-                        None => {
-                            if (0..n).any(|i| byte(str, s + i) != lit[i]) {
+                    Op::Str { s: lit, next, .. } => {
+                        let n = lit.len();
+                        if s <= safe_end && n <= safe_end - s {
+                            if !simd::eq_same_len(&str[s..s + n], lit) {
                                 break 'fail;
                             }
-                        }
-                    }
-                    s += n;
-                    pc = go(pc, *next);
-                    continue 'vm;
-                }
-
-                Op::CClass { bs, next } => {
-                    if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        let c = unsafe { *str.get_unchecked(s) };
-                        if bitset_at(bs, u32::from(c))
-                            && (!UTF8 || c < 0x80 || !enc.is_mbc_head(str, s))
+                        } else if s + n > right_range || (0..n).any(|i| byte(str, s + i) != lit[i])
                         {
-                            s += 1;
-                            pc = go(pc, *next);
-                            continue 'vm;
+                            break 'fail;
                         }
-                        break 'fail;
-                    }
-                    match step_cclass(enc, str, s, right_range, bs) {
-                        Some(e) => {
-                            s = e;
-                            pc = go(pc, *next);
-                            continue 'vm;
-                        }
-                        None => break 'fail,
-                    }
-                }
-
-                Op::CClassMb { mb } => match step_mb(enc, str, s, right_range, mb) {
-                    Some(e) => {
-                        s = e;
-                        pc = pc.wrapping_add(1);
+                        s += n;
+                        pc = go(pc, *next);
                         continue 'vm;
                     }
-                    None => break 'fail,
-                },
 
-                Op::CClassMix { bs, mb, next } => {
-                    if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        let c = unsafe { *str.get_unchecked(s) };
-                        if c < 0x80 {
-                            if bitset_at(bs, u32::from(c)) {
+                    Op::CClass { bs, next } => {
+                        if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            let c = unsafe { *str.get_unchecked(s) };
+                            if bitset_at(bs, u32::from(c))
+                                && (!UTF8 || c < 0x80 || enc.mbc_enc_len_byte(c) == 1)
+                            {
                                 s += 1;
                                 pc = go(pc, *next);
                                 continue 'vm;
                             }
                             break 'fail;
                         }
-                    }
-                    match step_mix(enc, str, s, right_range, bs, mb) {
-                        Some(e) => {
-                            s = e;
-                            pc = go(pc, *next);
-                            continue 'vm;
+                        match step_cclass(enc, str, s, right_range, bs) {
+                            Some(e) => {
+                                s = e;
+                                pc = go(pc, *next);
+                                continue 'vm;
+                            }
+                            None => break 'fail,
                         }
-                        None => break 'fail,
                     }
-                }
 
-                Op::CClassNot { bs, next } => {
-                    if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        let c = unsafe { *str.get_unchecked(s) };
-                        if bitset_at(bs, u32::from(c)) {
-                            break 'fail;
-                        }
-                        s += if !UTF8 || c < 0x80 {
-                            1
-                        } else {
-                            enc.mbc_enc_len_byte(c)
-                        };
-                        pc = go(pc, *next);
-                        continue 'vm;
-                    }
-                    match step_cclass_not(enc, str, s, right_range, bs) {
-                        Some(e) => {
-                            s = e;
-                            pc = go(pc, *next);
-                            continue 'vm;
-                        }
-                        None => break 'fail,
-                    }
-                }
-
-                op @ Op::CClassMbNot { .. } => {
-                    if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        if unsafe { *str.get_unchecked(s) } < 0x80 {
-                            s += 1;
-                            pc = pc.wrapping_add(1);
-                            continue 'vm;
-                        }
-                    }
-                    match step(op, enc, str, s, right_range) {
+                    Op::CClassMb { mb } => match step_mb(enc, str, s, right_range, mb) {
                         Some(e) => {
                             s = e;
                             pc = pc.wrapping_add(1);
                             continue 'vm;
                         }
                         None => break 'fail,
-                    }
-                }
+                    },
 
-                op @ Op::CClassMixNot { bs, .. } => {
-                    if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        let c = unsafe { *str.get_unchecked(s) };
-                        if c < 0x80 {
+                    Op::CClassMix { bs, mb, next } => {
+                        if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            let c = unsafe { *str.get_unchecked(s) };
+                            if c < 0x80 {
+                                if bitset_at(bs, u32::from(c)) {
+                                    s += 1;
+                                    pc = go(pc, *next);
+                                    continue 'vm;
+                                }
+                                break 'fail;
+                            }
+                        }
+                        match step_mix(enc, str, s, right_range, bs, mb) {
+                            Some(e) => {
+                                s = e;
+                                pc = go(pc, *next);
+                                continue 'vm;
+                            }
+                            None => break 'fail,
+                        }
+                    }
+
+                    Op::CClassNot { bs, next } => {
+                        if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            let c = unsafe { *str.get_unchecked(s) };
                             if bitset_at(bs, u32::from(c)) {
                                 break 'fail;
                             }
-                            s += 1;
-                            pc = pc.wrapping_add(1);
+                            s += if !UTF8 || c < 0x80 {
+                                1
+                            } else {
+                                enc.mbc_enc_len_byte(c)
+                            };
+                            pc = go(pc, *next);
                             continue 'vm;
                         }
-                    }
-                    match step(op, enc, str, s, right_range) {
-                        Some(e) => {
-                            s = e;
-                            pc = pc.wrapping_add(1);
-                            continue 'vm;
+                        match step_cclass_not(enc, str, s, right_range, bs) {
+                            Some(e) => {
+                                s = e;
+                                pc = go(pc, *next);
+                                continue 'vm;
+                            }
+                            None => break 'fail,
                         }
-                        None => break 'fail,
                     }
-                }
 
-                Op::AnyChar => {
-                    if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        let b = unsafe { *str.get_unchecked(s) };
-                        if !UTF8 || b < 0x80 {
-                            if b == b'\n' {
-                                break 'fail;
-                            }
-                            s += 1;
-                            pc = pc.wrapping_add(1);
-                            continue 'vm;
-                        }
-                        let n = enc.mbc_enc_len_byte(b);
-                        if s + n > right_range {
-                            break 'fail;
-                        }
-                        s += n;
-                        pc = pc.wrapping_add(1);
-                        continue 'vm;
-                    }
-                    if s >= right_range {
-                        break 'fail;
-                    }
-                    let n = enc.mbc_enc_len(str, s);
-                    if s + n > right_range || enc.is_mbc_newline(str, s, end) {
-                        break 'fail;
-                    }
-                    s += n;
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::AnyCharMl => {
-                    if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        let b = unsafe { *str.get_unchecked(s) };
-                        if !UTF8 || b < 0x80 {
-                            s += 1;
-                            pc = pc.wrapping_add(1);
-                            continue 'vm;
-                        }
-                        let n = enc.mbc_enc_len_byte(b);
-                        if s + n > right_range {
-                            break 'fail;
-                        }
-                        s += n;
-                        pc = pc.wrapping_add(1);
-                        continue 'vm;
-                    }
-                    if s >= right_range {
-                        break 'fail;
-                    }
-                    let n = enc.mbc_enc_len(str, s);
-                    if s + n > right_range {
-                        break 'fail;
-                    }
-                    s += n;
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                star @ (Op::AnyCharStar { .. } | Op::AnyCharMlStar { .. }) => {
-                    let set = if matches!(star, Op::AnyCharStar { .. }) {
-                        &ASCII_NOT_NEWLINE
-                    } else {
-                        &ASCII_ALL
-                    };
-                    let exit = pc.wrapping_add(1);
-                    let mut lo = s;
-                    loop {
-                        s = skip_ascii(set, 0, str, s, right_range);
-                        if s >= right_range {
-                            // out of the loop, which leaves no `ALT` here
-                            if s > lo {
-                                push_run!(lo, s, s - lo, exit);
-                            }
-                            break;
-                        }
-                        let n = if byte(str, s) < 0x80 {
-                            1
-                        } else {
-                            let (e, n) = chars(star, enc, str, s, right_range);
-                            if n != 0 {
-                                push_chars!(lo, e, s - lo + n, exit);
-                                (s, lo) = (e, e);
-                                continue;
-                            }
-                            enc.mbc_enc_len(str, s)
-                        };
-                        if byte(str, s) < 0x80 || s + n > right_range {
-                            push_run!(lo, s, s - lo + 1, exit);
-                            backtracks!(1);
-                            break;
-                        }
-                        push_run!(lo, s + 1, s + 1 - lo, exit);
-                        s += n;
-                        lo = s;
-                    }
-                    pc = exit;
-                    continue 'vm;
-                }
-
-                Op::AnyCharStarPeekNext { c } => {
-                    let c = *c;
-                    pc = pc.wrapping_add(1);
-                    if right_range <= end && right_range.saturating_sub(s) >= 16 {
-                        let PeekRun {
-                            e,
-                            times,
-                            last,
-                            can_back,
-                        } = peek_run(enc, false, &str[..right_range], s, c);
-                        if times == 0 {
-                            if e < right_range {
-                                break 'fail;
-                            }
-                            s = e;
-                            continue 'vm;
-                        }
-                        if times == 1 {
-                            if e < right_range {
-                                if !full!() {
-                                    backtracks!(1);
-                                    s = last;
-                                    continue 'vm;
-                                }
-                                push_alt!(pc.addr(), last);
-                                break 'fail;
-                            }
-                            push_alt!(pc.addr(), last);
-                            s = e;
-                            continue 'vm;
-                        }
-                        if can_back {
-                            let stop_at = last + 1;
-                            let mut p = s;
-                            while let Some(off) = simd::find_byte(c, &str[p..stop_at]) {
-                                p += off;
-                                push_alt!(pc.addr(), p);
-                                p += 1;
-                            }
-                            if e < right_range {
-                                break 'fail;
-                            }
-                            s = e;
-                            continue 'vm;
-                        }
-                    }
-                    while s < right_range {
-                        let b = if s < safe_end {
+                    op @ Op::CClassMbNot { .. } => {
+                        if s < safe_end {
                             // SAFETY: `s < safe_end <= str.len()`.
-                            unsafe { *str.get_unchecked(s) }
-                        } else {
-                            0
-                        };
-                        if c == b {
-                            push_alt!(pc.addr(), s);
-                        }
-                        if !UTF8 || b < 0x80 {
-                            if b == b'\n' {
-                                break 'fail;
+                            if unsafe { *str.get_unchecked(s) } < 0x80 {
+                                s += 1;
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
                             }
-                            s += 1;
-                        } else {
+                        }
+                        match step(op, enc, str, s, right_range) {
+                            Some(e) => {
+                                s = e;
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
+                            }
+                            None => break 'fail,
+                        }
+                    }
+
+                    op @ Op::CClassMixNot { bs, .. } => {
+                        if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            let c = unsafe { *str.get_unchecked(s) };
+                            if c < 0x80 {
+                                if bitset_at(bs, u32::from(c)) {
+                                    break 'fail;
+                                }
+                                s += 1;
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
+                            }
+                        }
+                        match step(op, enc, str, s, right_range) {
+                            Some(e) => {
+                                s = e;
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
+                            }
+                            None => break 'fail,
+                        }
+                    }
+
+                    Op::AnyChar => {
+                        if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            let b = unsafe { *str.get_unchecked(s) };
+                            if !UTF8 || b < 0x80 {
+                                if b == b'\n' {
+                                    break 'fail;
+                                }
+                                s += 1;
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
+                            }
                             let n = enc.mbc_enc_len_byte(b);
                             if s + n > right_range {
                                 break 'fail;
                             }
                             s += n;
-                        }
-                    }
-                    continue 'vm;
-                }
-
-                Op::AnyCharMlStarPeekNext { c } => {
-                    let c = *c;
-                    pc = pc.wrapping_add(1);
-                    if right_range <= end && right_range.saturating_sub(s) >= 16 {
-                        let PeekRun {
-                            e,
-                            times,
-                            last,
-                            can_back,
-                        } = peek_run(enc, true, &str[..right_range], s, c);
-                        if times == 0 {
-                            if e < right_range {
-                                break 'fail;
-                            }
-                            s = e;
+                            pc = pc.wrapping_add(1);
                             continue 'vm;
                         }
-                        if times == 1 {
-                            if e < right_range {
-                                if !full!() {
-                                    backtracks!(1);
-                                    s = last;
-                                    continue 'vm;
-                                }
-                                push_alt!(pc.addr(), last);
-                                break 'fail;
-                            }
-                            push_alt!(pc.addr(), last);
-                            s = e;
-                            continue 'vm;
-                        }
-                        if can_back {
-                            let stop_at = last + 1;
-                            let mut p = s;
-                            while let Some(off) = simd::find_byte(c, &str[p..stop_at]) {
-                                p += off;
-                                push_alt!(pc.addr(), p);
-                                p += 1;
-                            }
-                            if e < right_range {
-                                break 'fail;
-                            }
-                            s = e;
-                            continue 'vm;
-                        }
-                    }
-                    while s < right_range {
-                        let b = if s < safe_end {
-                            // SAFETY: `s < safe_end <= str.len()`.
-                            unsafe { *str.get_unchecked(s) }
-                        } else {
-                            0
-                        };
-                        if c == b {
-                            push_alt!(pc.addr(), s);
-                        }
-                        if !UTF8 || b < 0x80 {
-                            s += 1;
-                        } else {
-                            let n = enc.mbc_enc_len_byte(b);
-                            if n > 1 && s + n > right_range {
-                                break 'fail;
-                            }
-                            s += n;
-                        }
-                    }
-                    continue 'vm;
-                }
-
-                Op::Word { next } => {
-                    if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        let c = unsafe { *str.get_unchecked(s) };
-                        if c < 0x80 {
-                            if ascii_word(c) {
-                                s += 1;
-                                pc = go(pc, *next);
-                                continue 'vm;
-                            }
+                        if s >= right_range {
                             break 'fail;
                         }
-                    }
-                    match step_word(enc, str, s, right_range) {
-                        Some(e) => {
-                            s = e;
-                            pc = go(pc, *next);
-                            continue 'vm;
+                        let n = enc.mbc_enc_len(str, s);
+                        if s + n > right_range || enc.is_mbc_newline(str, s, end) {
+                            break 'fail;
                         }
-                        None => break 'fail,
-                    }
-                }
-
-                op @ Op::NoWord => {
-                    if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        let c = unsafe { *str.get_unchecked(s) };
-                        if c < 0x80 {
-                            if ascii_word(c) {
-                                break 'fail;
-                            }
-                            s += 1;
-                            pc = pc.wrapping_add(1);
-                            continue 'vm;
-                        }
-                    }
-                    match step(op, enc, str, s, right_range) {
-                        Some(e) => {
-                            s = e;
-                            pc = pc.wrapping_add(1);
-                            continue 'vm;
-                        }
-                        None => break 'fail,
-                    }
-                }
-
-                boundary @ (Op::WordBoundary { .. } | Op::NoWordBoundary { .. }) => {
-                    let ok = match ascii_pair(str, s) {
-                        Some((a, b)) => {
-                            let not = matches!(boundary, Op::NoWordBoundary { .. });
-                            (ascii_word(a) == ascii_word(b)) == not
-                        }
-                        None => step(boundary, enc, str, s, right_range).is_some(),
-                    };
-                    if !ok {
-                        break 'fail;
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                op @ (Op::WordAscii
-                | Op::NoWordAscii
-                | Op::WordBegin { .. }
-                | Op::WordEnd { .. }
-                | Op::TextSegmentBoundary { .. }
-                | Op::Move { .. }) => match step(op, enc, str, s, right_range) {
-                    Some(e) => {
-                        s = e;
+                        s += n;
                         pc = pc.wrapping_add(1);
                         continue 'vm;
                     }
-                    None => break 'fail,
-                },
 
-                Op::BeginBuf => {
-                    if s != 0 || has!(ONIG_OPTION_NOTBOL | ONIG_OPTION_NOT_BEGIN_STRING) {
-                        break 'fail;
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::EndBuf => {
-                    if s != end || has!(ONIG_OPTION_NOTEOL | ONIG_OPTION_NOT_END_STRING) {
-                        break 'fail;
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::BeginLine => {
-                    if s == 0 {
-                        if has!(ONIG_OPTION_NOTBOL) {
+                    Op::AnyCharMl => {
+                        if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            let b = unsafe { *str.get_unchecked(s) };
+                            if !UTF8 || b < 0x80 {
+                                s += 1;
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
+                            }
+                            let n = enc.mbc_enc_len_byte(b);
+                            if s + n > right_range {
+                                break 'fail;
+                            }
+                            s += n;
+                            pc = pc.wrapping_add(1);
+                            continue 'vm;
+                        }
+                        if s >= right_range {
                             break 'fail;
                         }
-                    } else if s >= end {
-                        break 'fail;
-                    } else {
-                        // SAFETY: `0 < s < end == str.len()`, so `s - 1 < str.len()`.
-                        let prev = unsafe { *str.get_unchecked(s - 1) };
-                        if prev != b'\n' {
-                            if !UTF8 || prev & 0xc0 != 0x80 {
-                                break 'fail;
-                            }
-                            if !onigenc_get_prev_char_head(enc, str, 0, s)
-                                .is_some_and(|p| enc.is_mbc_newline(str, p, end))
-                            {
-                                break 'fail;
-                            }
-                        }
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::EndLine => {
-                    if s < end {
-                        // SAFETY: `s < end == str.len()`.
-                        if unsafe { *str.get_unchecked(s) } != b'\n' {
+                        let n = enc.mbc_enc_len(str, s);
+                        if s + n > right_range {
                             break 'fail;
                         }
-                    } else if s != end || has!(ONIG_OPTION_NOTEOL) {
-                        break 'fail;
+                        s += n;
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
                     }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
 
-                Op::SemiEndBuf => {
-                    if s != end
-                        && !(enc.is_mbc_newline(str, s, end) && s + enc.mbc_enc_len(str, s) == end)
-                    {
-                        break 'fail;
+                    star @ (Op::AnyCharStar { .. } | Op::AnyCharMlStar { .. }) => {
+                        let set = if matches!(star, Op::AnyCharStar { .. }) {
+                            &ASCII_NOT_NEWLINE
+                        } else {
+                            &ASCII_ALL
+                        };
+                        let exit = pc.wrapping_add(1);
+                        let mut lo = s;
+                        loop {
+                            s = skip_ascii(set, 0, str, s, right_range);
+                            if s >= right_range {
+                                // out of the loop, which leaves no `ALT` here
+                                if s > lo {
+                                    push_run!(lo, s, s - lo, exit);
+                                }
+                                break;
+                            }
+                            let n = if !UTF8 || byte(str, s) < 0x80 {
+                                1
+                            } else {
+                                let (e, n) = chars(star, enc, str, s, right_range);
+                                if n != 0 {
+                                    push_chars!(lo, e, s - lo + n, exit);
+                                    (s, lo) = (e, e);
+                                    continue;
+                                }
+                                enc.mbc_enc_len(str, s)
+                            };
+                            if byte(str, s) < 0x80 || s + n > right_range {
+                                push_run!(lo, s, s - lo + 1, exit);
+                                backtracks!(1);
+                                break;
+                            }
+                            push_run!(lo, s + 1, s + 1 - lo, exit);
+                            s += n;
+                            lo = s;
+                        }
+                        pc = exit;
+                        continue 'vm;
                     }
-                    if has!(ONIG_OPTION_NOTEOL | ONIG_OPTION_NOT_END_STRING) {
-                        break 'fail;
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
 
-                Op::CheckPosition { kind } => {
-                    match kind {
-                        CheckPositionType::SearchStart => {
-                            if s != msa.start || has!(ONIG_OPTION_NOT_BEGIN_POSITION) {
+                    op @ (Op::AnyCharStarPeekNext { c } | Op::AnyCharMlStarPeekNext { c }) => {
+                        let c = *c;
+                        let ml = matches!(op, Op::AnyCharMlStarPeekNext { .. });
+                        pc = pc.wrapping_add(1);
+                        if right_range <= end && right_range.saturating_sub(s) >= 16 {
+                            let PeekRun {
+                                e,
+                                times,
+                                last,
+                                can_back,
+                            } = peek_run(enc, ml, &str[..right_range], s, c);
+                            if times == 0 {
+                                if e < right_range {
+                                    break 'fail;
+                                }
+                                s = e;
+                                continue 'vm;
+                            }
+                            if times == 1 {
+                                if e < right_range {
+                                    if !full!() {
+                                        backtracks!(1);
+                                        s = last;
+                                        continue 'vm;
+                                    }
+                                    push_alt!(pc.addr(), last);
+                                    break 'fail;
+                                }
+                                push_alt!(pc.addr(), last);
+                                s = e;
+                                continue 'vm;
+                            }
+                            if can_back {
+                                if msa.now.extra == 0 {
+                                    if lacks_room!(times) {
+                                        make_room!(times);
+                                    }
+                                    let lo = s;
+                                    if e < right_range {
+                                        backtracks!(1);
+                                        let rem_extra = times - 2;
+                                        write!(Entry {
+                                            kind: STK_ALT_PEEK | (u32::from(c) << 16),
+                                            zid: rem_extra as u32,
+                                            a: pc.addr(),
+                                            b: last,
+                                            c: lo,
+                                        });
+                                        msa.now.extra = rem_extra;
+                                        set_lim!();
+                                        s = last;
+                                        continue 'vm;
+                                    }
+                                    let rem_extra = times - 1;
+                                    write!(Entry {
+                                        kind: STK_ALT_PEEK | (u32::from(c) << 16),
+                                        zid: rem_extra as u32,
+                                        a: pc.addr(),
+                                        b: last + 1,
+                                        c: lo,
+                                    });
+                                    msa.now.extra = rem_extra;
+                                    set_lim!();
+                                    s = e;
+                                    continue 'vm;
+                                }
+                                let stop_at = last + 1;
+                                let mut p = s;
+                                while let Some(off) = simd::find_byte(c, &str[p..stop_at]) {
+                                    p += off;
+                                    push_alt!(pc.addr(), p);
+                                    p += 1;
+                                }
+                                if e < right_range {
+                                    break 'fail;
+                                }
+                                s = e;
+                                continue 'vm;
+                            }
+                        }
+                        while s < right_range {
+                            let b = if s < safe_end {
+                                // SAFETY: `s < safe_end <= str.len()`.
+                                unsafe { *str.get_unchecked(s) }
+                            } else {
+                                0
+                            };
+                            if c == b {
+                                push_alt!(pc.addr(), s);
+                            }
+                            if !UTF8 || b < 0x80 {
+                                if !ml && b == b'\n' {
+                                    break 'fail;
+                                }
+                                s += 1;
+                            } else {
+                                let n = enc.mbc_enc_len_byte(b);
+                                if s + n > right_range {
+                                    break 'fail;
+                                }
+                                s += n;
+                            }
+                        }
+                        continue 'vm;
+                    }
+
+                    Op::Word { next } => {
+                        if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            let c = unsafe { *str.get_unchecked(s) };
+                            if c < 0x80 {
+                                if ascii_word(c) {
+                                    s += 1;
+                                    pc = go(pc, *next);
+                                    continue 'vm;
+                                }
                                 break 'fail;
                             }
                         }
-                        CheckPositionType::CurrentRightRange => {
-                            if s != right_range {
-                                break 'fail;
+                        match step_word(enc, str, s, right_range) {
+                            Some(e) => {
+                                s = e;
+                                pc = go(pc, *next);
+                                continue 'vm;
                             }
+                            None => break 'fail,
                         }
                     }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
 
-                Op::MemStartPush { num } => {
-                    let m = *num as usize;
-                    push_mem!(STK_MEM_START, *num, s);
-                    set_start!(m, index!(top) - 1);
-                    set_end!(m, INVALID);
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::MemStart { num } => {
-                    set_start!(*num as usize, s);
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::MemEndPush { num, next } => {
-                    push_mem!(STK_MEM_END, *num, s);
-                    set_end!(*num as usize, index!(top) - 1);
-                    pc = go(pc, *next);
-                    continue 'vm;
-                }
-
-                Op::MemEnd { num, next } => {
-                    set_end!(*num as usize, s);
-                    pc = go(pc, *next);
-                    continue 'vm;
-                }
-
-                Op::MemEndPushRec { num } => {
-                    let m = *num as usize;
-                    // before the mem-end is pushed
-                    let si = stack!().get_mem_start(*num as u32);
-                    push_mem!(STK_MEM_END, *num, s);
-                    set_end!(m, index!(top) - 1);
-                    set_start!(m, si);
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::MemEndRec { num } => {
-                    let m = *num as usize;
-                    set_end!(m, s);
-                    let k = stack!().get_mem_start(*num as u32);
-                    let start = if mem_status_at(reg.push_mem_start, *num) {
-                        k
-                    } else {
-                        entry!(k).a
-                    };
-                    set_start!(m, start);
-                    push!(STK_MEM_END_MARK, *num as u32, 0, 0, 0);
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                backref @ (Op::Backref1 | Op::Backref2 | Op::BackrefN { .. }) => {
-                    let mem = match backref {
-                        Op::Backref1 => 1,
-                        Op::Backref2 => 2,
-                        Op::BackrefN { n } => *n as usize,
-                        _ => unreachable!(),
-                    };
-                    if !mem_is_set!(mem) {
-                        break 'fail;
+                    op @ Op::NoWord => {
+                        if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            let c = unsafe { *str.get_unchecked(s) };
+                            if c < 0x80 {
+                                if ascii_word(c) {
+                                    break 'fail;
+                                }
+                                s += 1;
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
+                            }
+                        }
+                        match step(op, enc, str, s, right_range) {
+                            Some(e) => {
+                                s = e;
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
+                            }
+                            None => break 'fail,
+                        }
                     }
-                    let pstart = mem_start_pos!(mem);
-                    let n = mem_end_pos!(mem) as isize - pstart as isize;
-                    if n != 0 {
-                        if s as isize + n > right_range as isize || !same_bytes(str, s, pstart, n) {
+
+                    boundary @ (Op::WordBoundary { .. } | Op::NoWordBoundary { .. }) => {
+                        let not = matches!(boundary, Op::NoWordBoundary { .. });
+                        let ok = if s == 0 {
+                            if s >= right_range {
+                                not
+                            } else if safe_end > 0 {
+                                // SAFETY: `0 < safe_end <= str.len()`.
+                                let b = unsafe { *str.get_unchecked(0) };
+                                if !UTF8 || b < 0x80 {
+                                    ascii_word(b) != not
+                                } else {
+                                    step(boundary, enc, str, s, right_range).is_some()
+                                }
+                            } else {
+                                step(boundary, enc, str, s, right_range).is_some()
+                            }
+                        } else if s < end {
+                            // SAFETY: `0 < s < end == str.len()`.
+                            let a = unsafe { *str.get_unchecked(s - 1) };
+                            // SAFETY: `s < end == str.len()`.
+                            let b = unsafe { *str.get_unchecked(s) };
+                            if !UTF8 || (a | b) < 0x80 {
+                                (ascii_word(a) == ascii_word(b)) == not
+                            } else {
+                                step(boundary, enc, str, s, right_range).is_some()
+                            }
+                        } else if s == end {
+                            // SAFETY: `s == end > 0 == str.len()`.
+                            let a = unsafe { *str.get_unchecked(s - 1) };
+                            if !UTF8 || a < 0x80 {
+                                ascii_word(a) != not
+                            } else {
+                                step(boundary, enc, str, s, right_range).is_some()
+                            }
+                        } else {
+                            step(boundary, enc, str, s, right_range).is_some()
+                        };
+                        if !ok {
                             break 'fail;
                         }
-                        s += n.max(0) as usize;
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
                     }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
 
-                Op::BackrefNIc { n: mem } => {
-                    let mem = *mem as usize;
-                    if !mem_is_set!(mem) {
-                        break 'fail;
+                    op @ Op::WordAscii => {
+                        if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            let c = unsafe { *str.get_unchecked(s) };
+                            if !UTF8 || c < 0x80 {
+                                if ascii_word(c) {
+                                    s += 1;
+                                    pc = pc.wrapping_add(1);
+                                    continue 'vm;
+                                }
+                                break 'fail;
+                            }
+                        }
+                        match step(op, enc, str, s, right_range) {
+                            Some(e) => {
+                                s = e;
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
+                            }
+                            None => break 'fail,
+                        }
                     }
-                    let pstart = mem_start_pos!(mem);
-                    let n = mem_end_pos!(mem) as isize - pstart as isize;
-                    // a copy, as in the two below: a reference to `s` would keep it in memory
-                    // rather than in a register, for every operation
-                    let mut swork = s;
-                    if n != 0
-                        && (s as isize + n > right_range as isize
-                            || !string_cmp_ic(enc, reg.case_fold_flag, str, pstart, &mut swork, n))
-                    {
-                        break 'fail;
-                    }
-                    s = swork;
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
 
-                multi @ (Op::BackrefMulti { ns } | Op::BackrefMultiIc { ns }) => {
-                    let ic = matches!(multi, Op::BackrefMultiIc { .. });
-                    let mut found = false;
-                    for &mem in ns.iter() {
-                        let mem = mem as usize;
+                    op @ Op::NoWordAscii => {
+                        if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            let c = unsafe { *str.get_unchecked(s) };
+                            if !UTF8 || c < 0x80 {
+                                if ascii_word(c) {
+                                    break 'fail;
+                                }
+                                s += 1;
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
+                            }
+                        }
+                        match step(op, enc, str, s, right_range) {
+                            Some(e) => {
+                                s = e;
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
+                            }
+                            None => break 'fail,
+                        }
+                    }
+
+                    op @ Op::WordBegin { .. } => {
+                        let ok = if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            let b = unsafe { *str.get_unchecked(s) };
+                            if s == 0 {
+                                if !UTF8 || b < 0x80 {
+                                    ascii_word(b)
+                                } else {
+                                    step(op, enc, str, s, right_range).is_some()
+                                }
+                            } else {
+                                // SAFETY: `0 < s < safe_end <= str.len()`.
+                                let a = unsafe { *str.get_unchecked(s - 1) };
+                                if !UTF8 || (a | b) < 0x80 {
+                                    ascii_word(b) && !ascii_word(a)
+                                } else {
+                                    step(op, enc, str, s, right_range).is_some()
+                                }
+                            }
+                        } else if s >= right_range {
+                            false
+                        } else {
+                            step(op, enc, str, s, right_range).is_some()
+                        };
+                        if !ok {
+                            break 'fail;
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    op @ Op::WordEnd { .. } => {
+                        let ok = if s == 0 {
+                            false
+                        } else if s < end {
+                            // SAFETY: `0 < s < end == str.len()`.
+                            let a = unsafe { *str.get_unchecked(s - 1) };
+                            // SAFETY: `s < end == str.len()`.
+                            let b = unsafe { *str.get_unchecked(s) };
+                            if !UTF8 || (a | b) < 0x80 {
+                                ascii_word(a) && !ascii_word(b)
+                            } else {
+                                step(op, enc, str, s, right_range).is_some()
+                            }
+                        } else if s == end {
+                            // SAFETY: `s == end > 0 == str.len()`.
+                            let a = unsafe { *str.get_unchecked(s - 1) };
+                            if !UTF8 || a < 0x80 {
+                                ascii_word(a)
+                            } else {
+                                step(op, enc, str, s, right_range).is_some()
+                            }
+                        } else {
+                            step(op, enc, str, s, right_range).is_some()
+                        };
+                        if !ok {
+                            break 'fail;
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    op @ (Op::TextSegmentBoundary { .. } | Op::Move { .. }) => {
+                        match step(op, enc, str, s, right_range) {
+                            Some(e) => {
+                                s = e;
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
+                            }
+                            None => break 'fail,
+                        }
+                    }
+
+                    Op::BeginBuf => {
+                        if s != 0 || has!(ONIG_OPTION_NOTBOL | ONIG_OPTION_NOT_BEGIN_STRING) {
+                            break 'fail;
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::EndBuf => {
+                        if s != end || has!(ONIG_OPTION_NOTEOL | ONIG_OPTION_NOT_END_STRING) {
+                            break 'fail;
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::BeginLine => {
+                        if s == 0 {
+                            if has!(ONIG_OPTION_NOTBOL) {
+                                break 'fail;
+                            }
+                        } else if s >= end {
+                            break 'fail;
+                        } else {
+                            // SAFETY: `0 < s < end == str.len()`, so `s - 1 < str.len()`.
+                            let prev = unsafe { *str.get_unchecked(s - 1) };
+                            if prev != b'\n' {
+                                if !UTF8 || prev & 0xc0 != 0x80 {
+                                    break 'fail;
+                                }
+                                if !onigenc_get_prev_char_head(enc, str, 0, s)
+                                    .is_some_and(|p| enc.is_mbc_newline(str, p, end))
+                                {
+                                    break 'fail;
+                                }
+                            }
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::EndLine => {
+                        if s < end {
+                            // SAFETY: `s < end == str.len()`.
+                            if unsafe { *str.get_unchecked(s) } != b'\n' {
+                                break 'fail;
+                            }
+                        } else if s != end || has!(ONIG_OPTION_NOTEOL) {
+                            break 'fail;
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::SemiEndBuf => {
+                        if s != end
+                            && !(enc.is_mbc_newline(str, s, end)
+                                && s + enc.mbc_enc_len(str, s) == end)
+                        {
+                            break 'fail;
+                        }
+                        if has!(ONIG_OPTION_NOTEOL | ONIG_OPTION_NOT_END_STRING) {
+                            break 'fail;
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::CheckPosition { kind } => {
+                        match kind {
+                            CheckPositionType::SearchStart => {
+                                if s != msa.start || has!(ONIG_OPTION_NOT_BEGIN_POSITION) {
+                                    break 'fail;
+                                }
+                            }
+                            CheckPositionType::CurrentRightRange => {
+                                if s != right_range {
+                                    break 'fail;
+                                }
+                            }
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::MemStartPush { num } => {
+                        let m = *num as usize;
+                        push_mem!(STK_MEM_START, *num, s);
+                        set_start!(m, index!(top) - 1);
+                        set_end!(m, INVALID);
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::MemStart { num } => {
+                        set_start!(*num as usize, s);
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::MemEndPush { num, next } => {
+                        push_mem!(STK_MEM_END, *num, s);
+                        set_end!(*num as usize, index!(top) - 1);
+                        pc = go(pc, *next);
+                        continue 'vm;
+                    }
+
+                    Op::MemEnd { num, next } => {
+                        set_end!(*num as usize, s);
+                        pc = go(pc, *next);
+                        continue 'vm;
+                    }
+
+                    Op::MemEndPushRec { num } => {
+                        let m = *num as usize;
+                        // before the mem-end is pushed
+                        let si = stack!().get_mem_start(*num as u32);
+                        push_mem!(STK_MEM_END, *num, s);
+                        set_end!(m, index!(top) - 1);
+                        set_start!(m, si);
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::MemEndRec { num } => {
+                        let m = *num as usize;
+                        set_end!(m, s);
+                        let k = stack!().get_mem_start(*num as u32);
+                        let start = if mem_status_at(reg.push_mem_start, *num) {
+                            k
+                        } else {
+                            entry!(k).a
+                        };
+                        set_start!(m, start);
+                        push!(STK_MEM_END_MARK, *num as u32, 0, 0, 0);
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    backref @ (Op::Backref1 | Op::Backref2 | Op::BackrefN { .. }) => {
+                        let mem = match backref {
+                            Op::Backref1 => 1,
+                            Op::Backref2 => 2,
+                            Op::BackrefN { n } => *n as usize,
+                            _ => unreachable!(),
+                        };
                         if !mem_is_set!(mem) {
-                            continue;
+                            break 'fail;
                         }
                         let pstart = mem_start_pos!(mem);
                         let n = mem_end_pos!(mem) as isize - pstart as isize;
                         if n != 0 {
-                            if s as isize + n > right_range as isize {
-                                continue;
+                            if s as isize + n > right_range as isize
+                                || !same_bytes(str, s, pstart, n)
+                            {
+                                break 'fail;
                             }
-                            if ic {
-                                let mut swork = s;
-                                if !string_cmp_ic(
+                            s += n.max(0) as usize;
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::BackrefNIc { n: mem } => {
+                        let mem = *mem as usize;
+                        if !mem_is_set!(mem) {
+                            break 'fail;
+                        }
+                        let pstart = mem_start_pos!(mem);
+                        let n = mem_end_pos!(mem) as isize - pstart as isize;
+                        // a copy, as in the two below: a reference to `s` would keep it in memory
+                        // rather than in a register, for every operation
+                        let mut swork = s;
+                        if n != 0
+                            && (s as isize + n > right_range as isize
+                                || !string_cmp_ic(
                                     enc,
                                     reg.case_fold_flag,
                                     str,
                                     pstart,
                                     &mut swork,
                                     n,
-                                ) {
-                                    continue;
-                                }
-                                s = swork;
-                            } else {
-                                if !same_bytes(str, s, pstart, n) {
-                                    continue;
-                                }
-                                s += n.max(0) as usize;
-                            }
-                        }
-                        found = true;
-                        break;
-                    }
-                    if !found {
-                        break 'fail;
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                op
-                @ (Op::BackrefWithLevel { ns, level } | Op::BackrefWithLevelIc { ns, level }) => {
-                    let ic = matches!(op, Op::BackrefWithLevelIc { .. });
-                    let mut swork = s;
-                    if !stack!().backref_match_at_nested_level(reg, str, ic, *level, ns, &mut swork)
-                    {
-                        break 'fail;
-                    }
-                    s = swork;
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::BackrefCheck { ns } => {
-                    if !ns.iter().any(|&mem| mem_is_set!(mem as usize)) {
-                        break 'fail;
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::BackrefCheckWithLevel { ns, level } => {
-                    if !stack!().backref_check_at_nested_level(*level, ns) {
-                        break 'fail;
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::EmptyCheckStart { mem } => {
-                    push!(STK_EMPTY_CHECK_START, *mem as u32, s, 0, 0);
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                // An empty loop skips the next instruction.
-                Op::EmptyCheckEnd { mem } => {
-                    let zid = *mem as u32;
-                    let e = *entry_at!(top.wrapping_sub(1));
-                    let start = if e.kind == STK_EMPTY_CHECK_START && e.zid == zid {
-                        e.a
-                    } else {
-                        let k = stack!().empty_check_start(zid);
-                        entry!(k).a
-                    };
-                    pc = pc.wrapping_add(if start == s { 2 } else { 1 });
-                    continue 'vm;
-                }
-
-                Op::EmptyCheckEndMemst {
-                    mem,
-                    empty_status_mem,
-                } => {
-                    let zid = *mem as u32;
-                    let e = *entry_at!(top.wrapping_sub(1));
-                    let empty = if e.kind == STK_EMPTY_CHECK_START && e.zid == zid {
-                        e.a == s
-                    } else {
-                        stack!().empty_check_mem(zid, *empty_status_mem, s)
-                    };
-                    pc = pc.wrapping_add(if empty { 2 } else { 1 });
-                    continue 'vm;
-                }
-
-                Op::EmptyCheckEndMemstPush {
-                    mem,
-                    empty_status_mem,
-                } => {
-                    if stack!().empty_check_mem_rec(*mem as u32, *empty_status_mem, s) {
-                        pc = pc.wrapping_add(2);
-                    } else {
-                        push!(STK_EMPTY_CHECK_END, *mem as u32, 0, 0, 0);
-                        pc = pc.wrapping_add(1);
-                    }
-                    continue 'vm;
-                }
-
-                Op::Jump { addr } => {
-                    pc = rel(pc, *addr);
-                    continue 'vm;
-                }
-
-                // A greedy loop: each time round, the `ALT` that `Push` would leave, and the
-                // operation that follows it. That fails in the end, which takes the last `ALT`
-                // off again.
-                Op::PushLoop { addr, .. } => {
-                    let exit = rel(pc, *addr);
-                    debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
-                    // SAFETY: `verify` checked that there is an operation after this one.
-                    let body = unsafe { &*pc.wrapping_add(1) };
-                    let mut lo = s;
-                    if let Op::Str1 { c, .. } = body {
-                        s = skip_byte(*c, str, s, right_range);
-                    } else {
-                        let Some((set, invert)) = ascii_of(body) else {
-                            // as a `Push`
-                            push_alt!(exit.addr(), s);
-                            pc = pc.wrapping_add(1);
-                            continue 'vm;
-                        };
-                        loop {
-                            s = skip_ascii(set, invert, str, s, right_range);
-                            if s >= right_range || byte(str, s) < 0x80 {
-                                break;
-                            }
-                            let (e, n) = chars(body, enc, str, s, right_range);
-                            if n != 0 {
-                                push_chars!(lo, e, s - lo + n, exit);
-                                (s, lo) = (e, e);
-                                continue;
-                            }
-                            let Some(next) = step_other(body, enc, str, s, right_range) else {
-                                break;
-                            };
-                            // a run of characters that comes next cannot take this in
-                            push_run!(lo, s + 1, s + 1 - lo, exit);
-                            (s, lo) = (next, next);
-                        }
-                    }
-                    push_run!(lo, s, s - lo + 1, exit);
-                    backtracks!(1);
-                    pc = exit;
-                    continue 'vm;
-                }
-
-                // The same with a `Pop` after the step: each round leaves the stack as it was, so
-                // only the last `ALT` is pushed, and the first: where the limit is below the size
-                // of a full stack, C lets one push through and refuses the next.
-                Op::PushPopLoop { addr } => {
-                    let exit = rel(pc, *addr).addr();
-                    debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
-                    // SAFETY: `verify` checked that there is an operation after this one.
-                    let body = unsafe { &*pc.wrapping_add(1) };
-                    match end_of_run(body, enc, str, s, right_range) {
-                        Some(e) => {
-                            if e != s {
-                                push_alt!(exit, s);
-                                top = top.wrapping_sub(1);
-                            }
-                            push_alt!(exit, e);
+                                ))
+                        {
                             break 'fail;
                         }
-                        // as a `Push`
-                        None => {
-                            push_alt!(exit, s);
-                            pc = pc.wrapping_add(1);
-                            continue 'vm;
-                        }
-                    }
-                }
-
-                Op::Push { addr } => {
-                    push_alt!(rel(pc, *addr).addr(), s);
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                // The four below leave out what the failure of the operations after them would only
-                // take off again; not where there is no room for it, as it makes the stack grow.
-                Op::PushStr1 { addr, c, next } => {
-                    let to = rel(pc, *addr);
-                    let hit = if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        unsafe { *str.get_unchecked(s) == *c }
-                    } else {
-                        s < right_range && *c == 0
-                    };
-                    if hit {
-                        push_alt!(to.addr(), s);
-                        s += 1;
-                        pc = go(pc, *next);
-                    } else if !full!() {
-                        backtracks!(1);
-                        pc = to;
-                    } else {
-                        push_alt!(to.addr(), s);
-                        break 'fail;
-                    }
-                    continue 'vm;
-                }
-
-                Op::PushSet { addr, first, .. } => {
-                    let to = rel(pc, *addr);
-                    if can_start!(first) {
-                        push_alt!(to.addr(), s);
-                        pc = pc.wrapping_add(1);
-                    } else {
-                        backtracks!(u64::from(first.fails));
-                        pc = to;
-                    }
-                    continue 'vm;
-                }
-
-                Op::PushLazy { addr, lazy, .. } => {
-                    let to = rel(pc, *addr);
-                    let first = &lazy.first;
-                    if !lazy.is_exact
-                        || goes_on_here(reg, first, str, s, right_range)
-                        || can_start!(first) && can_go_on(reg, first, str, s, right_range)
-                        || lacks_room!(usize::from(first.room))
-                    {
-                        push_alt!(to.addr(), s);
+                        s = swork;
                         pc = pc.wrapping_add(1);
                         continue 'vm;
                     }
-                    // Most runs are short, and those not worth a call of `lazy_run`: these are the first
-                    // characters of a loop, as long as they are ASCII.
-                    let mut n = 1;
-                    let mut run = Lazily::ByCharacter;
-                    if lazy.after.steps() == 0 {
-                        for left in (0..FEW_LAZY).rev() {
-                            let c = match str.get(s) {
-                                Some(&c)
-                                    if s < right_range && bitset_at(&lazy.takes, u32::from(c)) =>
-                                {
-                                    c
-                                }
-                                // it fails there
-                                _ => break,
+
+                    multi @ (Op::BackrefMulti { ns } | Op::BackrefMultiIc { ns }) => {
+                        let ic = matches!(multi, Op::BackrefMultiIc { .. });
+                        let k = index!(top);
+                        msa.stack.top = k;
+                        let matched = exec_backref_multi(msa, ns, ic, s, right_range);
+                        refresh_ptrs!(k);
+                        let Some(next_s) = matched else {
+                            break 'fail;
+                        };
+                        s = next_s;
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    op @ (Op::BackrefWithLevel { ns, level }
+                    | Op::BackrefWithLevelIc { ns, level }) => {
+                        let ic = matches!(op, Op::BackrefWithLevelIc { .. });
+                        let mut swork = s;
+                        if !stack!()
+                            .backref_match_at_nested_level(reg, str, ic, *level, ns, &mut swork)
+                        {
+                            break 'fail;
+                        }
+                        s = swork;
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::BackrefCheck { ns } => {
+                        if !ns.iter().any(|&mem| mem_is_set!(mem as usize)) {
+                            break 'fail;
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::BackrefCheckWithLevel { ns, level } => {
+                        if !stack!().backref_check_at_nested_level(*level, ns) {
+                            break 'fail;
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::EmptyCheckStart { mem } => {
+                        push!(STK_EMPTY_CHECK_START, *mem as u32, s, 0, 0);
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    // An empty loop skips the next instruction.
+                    Op::EmptyCheckEnd { mem } => {
+                        let zid = *mem as u32;
+                        let e = *entry_at!(top.wrapping_sub(1));
+                        let start = if e.kind == STK_EMPTY_CHECK_START && e.zid == zid {
+                            e.a
+                        } else {
+                            let k = stack!().empty_check_start(zid);
+                            entry!(k).a
+                        };
+                        pc = pc.wrapping_add(if start == s { 2 } else { 1 });
+                        continue 'vm;
+                    }
+
+                    Op::EmptyCheckEndMemst {
+                        mem,
+                        empty_status_mem,
+                    } => {
+                        let zid = *mem as u32;
+                        let e = *entry_at!(top.wrapping_sub(1));
+                        let empty = if e.kind == STK_EMPTY_CHECK_START && e.zid == zid {
+                            e.a == s
+                        } else {
+                            stack!().empty_check_mem(zid, *empty_status_mem, s)
+                        };
+                        pc = pc.wrapping_add(if empty { 2 } else { 1 });
+                        continue 'vm;
+                    }
+
+                    Op::EmptyCheckEndMemstPush {
+                        mem,
+                        empty_status_mem,
+                    } => {
+                        if stack!().empty_check_mem_rec(*mem as u32, *empty_status_mem, s) {
+                            pc = pc.wrapping_add(2);
+                        } else {
+                            push!(STK_EMPTY_CHECK_END, *mem as u32, 0, 0, 0);
+                            pc = pc.wrapping_add(1);
+                        }
+                        continue 'vm;
+                    }
+
+                    Op::Jump { addr } => {
+                        pc = rel(pc, *addr);
+                        continue 'vm;
+                    }
+
+                    // A greedy loop: each time round, the `ALT` that `Push` would leave, and the
+                    // operation that follows it. That fails in the end, which takes the last `ALT`
+                    // off again.
+                    Op::PushLoop { addr, .. } => {
+                        let exit = rel(pc, *addr);
+                        debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
+                        // SAFETY: `verify` checked that there is an operation after this one.
+                        let body = unsafe { &*pc.wrapping_add(1) };
+                        let mut lo = s;
+                        if let Op::Str1 { c, .. } = body {
+                            s = skip_byte(*c, str, s, right_range);
+                        } else {
+                            let Some((set, invert)) = ascii_of(body) else {
+                                // as a `Push`
+                                push_alt!(exit.addr(), s);
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
                             };
-                            if c >= 0x80 {
-                                let near = str.get(s + 2..s + 6).unwrap_or_default();
-                                if !near.iter().any(|&c| bitset_at(&first.set, u32::from(c))) {
-                                    run = Lazily::Far;
+                            loop {
+                                s = skip_ascii(set, invert, str, s, right_range);
+                                if s >= right_range || byte(str, s) < 0x80 {
+                                    break;
                                 }
-                                break;
+                                if UTF8 {
+                                    let (e, n) = chars(body, enc, str, s, right_range);
+                                    if n != 0 {
+                                        push_chars!(lo, e, s - lo + n, exit);
+                                        (s, lo) = (e, e);
+                                        continue;
+                                    }
+                                }
+                                let Some(next) = step_other(body, enc, str, s, right_range) else {
+                                    break;
+                                };
+                                // a run of characters that comes next cannot take this in
+                                push_run!(lo, s + 1, s + 1 - lo, exit);
+                                (s, lo) = (next, next);
                             }
-                            s += 1;
-                            if can_follow(first, str, s, right_range)
-                                && can_go_on(reg, first, str, s, right_range)
-                            {
-                                run = Lazily::GoesOn;
-                                break;
+                        }
+                        push_run!(lo, s, s - lo + 1, exit);
+                        backtracks!(1);
+                        pc = exit;
+                        continue 'vm;
+                    }
+
+                    // The same with a `Pop` after the step: each round leaves the stack as it was, so
+                    // only the last `ALT` is pushed, and the first: where the limit is below the size
+                    // of a full stack, C lets one push through and refuses the next.
+                    Op::PushPopLoop { addr } => {
+                        let exit = rel(pc, *addr).addr();
+                        debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
+                        // SAFETY: `verify` checked that there is an operation after this one.
+                        let body = unsafe { &*pc.wrapping_add(1) };
+                        match end_of_run(body, enc, str, s, right_range) {
+                            Some(e) => {
+                                if e != s {
+                                    push_alt!(exit, s);
+                                    top = top.wrapping_sub(1);
+                                }
+                                push_alt!(exit, e);
+                                break 'fail;
                             }
-                            n += 1;
-                            if left == 0 {
-                                run = Lazily::Far;
+                            // as a `Push`
+                            None => {
+                                push_alt!(exit, s);
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
                             }
                         }
                     }
-                    if let Lazily::Far = run {
-                        run = Lazily::ByCharacter;
-                        if let Some(body) =
-                            ops.get((to.addr() - ops.as_ptr().addr()) / size_of::<Op>())
+
+                    Op::Push { addr } => {
+                        push_alt!(rel(pc, *addr).addr(), s);
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    // The four below leave out what the failure of the operations after them would only
+                    // take off again; not where there is no room for it, as it makes the stack grow.
+                    Op::PushStr1 { addr, c, next } => {
+                        let to = rel(pc, *addr);
+                        let hit = if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            unsafe { *str.get_unchecked(s) == *c }
+                        } else {
+                            s < right_range && *c == 0
+                        };
+                        if hit {
+                            push_alt!(to.addr(), s);
+                            s += 1;
+                            pc = go(pc, *next);
+                        } else if !full!() {
+                            backtracks!(1);
+                            pc = to;
+                        } else {
+                            push_alt!(to.addr(), s);
+                            break 'fail;
+                        }
+                        continue 'vm;
+                    }
+
+                    Op::PushSet { addr, first, .. } => {
+                        let to = rel(pc, *addr);
+                        if can_start!(first) {
+                            push_alt!(to.addr(), s);
+                            pc = pc.wrapping_add(1);
+                        } else {
+                            backtracks!(u64::from(first.fails));
+                            pc = to;
+                        }
+                        continue 'vm;
+                    }
+
+                    Op::PushLazy { addr, lazy, .. } => {
+                        let to = rel(pc, *addr);
+                        let first = &lazy.first;
+                        if !lazy.is_exact
+                            || goes_on_here(reg, first, str, s, right_range)
+                            || can_start!(first) && can_go_on(reg, first, str, s, right_range)
+                            || lacks_room!(usize::from(first.room))
                         {
+                            push_alt!(to.addr(), s);
+                            pc = pc.wrapping_add(1);
+                            continue 'vm;
+                        }
+                        // Most runs are short, and those not worth a call of `lazy_run`: these are the first
+                        // characters of a loop, as long as they are ASCII.
+                        let mut n = 1;
+                        let mut run = Lazily::ByCharacter;
+                        if lazy.after.steps() == 0 {
+                            for left in (0..FEW_LAZY).rev() {
+                                let c = match str.get(s) {
+                                    Some(&c)
+                                        if s < right_range
+                                            && bitset_at(&lazy.takes, u32::from(c)) =>
+                                    {
+                                        c
+                                    }
+                                    // it fails there
+                                    _ => break,
+                                };
+                                if c >= 0x80 {
+                                    let near = str.get(s + 2..s + 6).unwrap_or_default();
+                                    if !near.iter().any(|&c| bitset_at(&first.set, u32::from(c))) {
+                                        run = Lazily::Far;
+                                    }
+                                    break;
+                                }
+                                s += 1;
+                                if can_follow(first, str, s, right_range)
+                                    && can_go_on(reg, first, str, s, right_range)
+                                {
+                                    run = Lazily::GoesOn;
+                                    break;
+                                }
+                                n += 1;
+                                if left == 0 {
+                                    run = Lazily::Far;
+                                }
+                            }
+                        }
+                        if let Lazily::Far = run {
+                            run = Lazily::ByCharacter;
+                            debug_assert!(ops.as_ptr_range().contains(&to));
+                            // SAFETY: `verify` checked `Op::PushLazy`'s `addr` is inside
+                            // `0..ops.len() - 1`.
+                            let body = unsafe { &*to };
                             // with those up to here these are more than there are left
                             let most = few_enough(msa.now.backtracks_left, 0);
                             let (e, passed, can) =
@@ -1841,909 +1991,1004 @@ fn run<const UTF8: bool>(
                                 run = Lazily::GoesOn;
                             }
                         }
-                    }
-                    // The end of a group that the last failure leaves in C. Nothing can tell whether it is
-                    // there: back references and conditions push the ends of their groups, and those are
-                    // not `mem_end`. A match reads it only after the group has ended again: where there
-                    // is another way, a round of a loop or a call around the group, its start is pushed,
-                    // and as that comes off the stack it puts back the end from before.
-                    if first.mem_end != 0 {
-                        set_end!(first.mem_end as usize, s);
-                    }
-                    backtracks!(n * u64::from(first.fails));
-                    if let Lazily::GoesOn = run {
-                        push_alt!(to.addr(), s);
-                        pc = pc.wrapping_add(1);
-                    } else {
-                        pc = to;
-                    }
-                    continue 'vm;
-                }
-
-                Op::PushMem {
-                    addr, num, first, ..
-                } => {
-                    let to = rel(pc, *addr);
-                    if can_start!(first) {
-                        push_alt!(to.addr(), s);
-                        push_mem!(STK_MEM_START, *num, s);
-                        *group!(*num as usize) = [index!(top) - 1, INVALID];
-                        pc = pc.wrapping_add(2);
-                    } else {
-                        backtracks!(u64::from(first.fails));
-                        pc = to;
-                    }
-                    continue 'vm;
-                }
-
-                Op::PushTable { addr, table } => {
-                    // `right_range` can be past the end: `can_start`
-                    if full!() || s >= end && s < right_range {
-                        push_alt!(rel(pc, *addr).addr(), s);
-                        pc = pc.wrapping_add(1);
+                        // The end of a group that the last failure leaves in C. Nothing can tell whether it is
+                        // there: back references and conditions push the ends of their groups, and those are
+                        // not `mem_end`. A match reads it only after the group has ended again: where there
+                        // is another way, a round of a loop or a call around the group, its start is pushed,
+                        // and as that comes off the stack it puts back the end from before.
+                        if first.mem_end != 0 {
+                            set_end!(first.mem_end as usize, s);
+                        }
+                        backtracks!(n * u64::from(first.fails));
+                        if let Lazily::GoesOn = run {
+                            push_alt!(to.addr(), s);
+                            pc = pc.wrapping_add(1);
+                        } else {
+                            pc = to;
+                        }
                         continue 'vm;
                     }
-                    let branches = &table.branches[..];
-                    let j = if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        usize::from(table.by_byte[usize::from(unsafe { *str.get_unchecked(s) })])
-                    } else {
-                        branches.len() - 1
-                    };
-                    backtracks!(j as u64);
-                    debug_assert!(j < branches.len());
-                    // SAFETY: `verify` checked the numbers in the table.
-                    let branch = go(pc, *unsafe { branches.get_unchecked(j) });
-                    if let Some(after) = branches.get(j + 1) {
-                        push_alt!(go(pc, *after).addr(), s);
-                        pc = branch.wrapping_add(1);
-                    } else {
-                        pc = branch;
-                    }
-                    continue 'vm;
-                }
 
-                Op::PushSuper { addr } => {
-                    push!(STK_SUPER_ALT, 0, rel(pc, *addr).addr(), s, msa.now.extra);
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::Pop => {
-                    // never the bottom entry
-                    assert!(index!(top) > 1);
-                    top = top.wrapping_sub(1);
-                    // it is where a loop goes on whose body took one character, or a mark is
-                    debug_assert!(entry_at!(top).kind & STK_ALT_RUN != STK_ALT_RUN);
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::PopToMark { id } => {
-                    let id = *id as u32;
-                    let bottom = stack_base.wrapping_add(1);
-                    while top.addr() > bottom.addr() {
-                        top = top.wrapping_sub(1);
-                        let e = *entry_at!(top);
-                        if e.kind & STK_MASK_POP_HANDLED_TIL != 0 {
-                            if e.kind == STK_MARK {
-                                if e.zid == id {
-                                    if msa.now.extra != e.a {
-                                        msa.now.extra = e.a;
-                                        set_lim!();
-                                    }
-                                    break;
-                                }
-                            } else if e.kind == STK_MEM_START || e.kind == STK_MEM_END {
-                                restore_mem!(e);
-                            } else if e.kind == STK_RETURN {
-                                msa.now.nest = msa.now.nest.wrapping_add(1);
-                                msa.now.call_frame = e.a;
-                            } else if e.kind == STK_CALL_FRAME {
-                                msa.now.nest = msa.now.nest.wrapping_sub(1);
-                                msa.now.call_frame = e.b;
-                            }
-                            // No callout: this is the success of a negative assertion.
+                    Op::PushMem {
+                        addr, num, first, ..
+                    } => {
+                        let to = rel(pc, *addr);
+                        if can_start!(first) {
+                            push_alt!(to.addr(), s);
+                            push_mem!(STK_MEM_START, *num, s);
+                            *group!(*num as usize) = [index!(top) - 1, INVALID];
+                            pc = pc.wrapping_add(2);
+                        } else {
+                            backtracks!(u64::from(first.fails));
+                            pc = to;
                         }
+                        continue 'vm;
                     }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
 
-                Op::PushOrJumpExact1 { addr, c } => {
-                    let hit = if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        unsafe { *str.get_unchecked(s) == *c }
-                    } else {
-                        s < right_range && *c == 0
-                    };
-                    if hit {
-                        push_alt!(rel(pc, *addr).addr(), s);
-                        pc = pc.wrapping_add(1);
-                    } else {
-                        pc = rel(pc, *addr);
-                    }
-                    continue 'vm;
-                }
-
-                Op::PushOrJumpMem {
-                    addr,
-                    num,
-                    c,
-                    takes,
-                    next,
-                } => {
-                    let hit = if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        unsafe { *str.get_unchecked(s) == *c }
-                    } else {
-                        s < right_range && *c == 0
-                    };
-                    if hit {
-                        push_alt!(rel(pc, *addr).addr(), s);
-                        push_mem!(STK_MEM_START, *num, s);
-                        *group!(*num as usize) = [index!(top) - 1, INVALID];
-                        s += usize::from(*takes);
-                        pc = go(pc, *next);
-                    } else {
-                        pc = rel(pc, *addr);
-                    }
-                    continue 'vm;
-                }
-
-                // Each time round, the `ALT` that `PushOrJumpExact1` would leave, and the byte that
-                // it has seen and `Str1` takes. It leaves the loop by the jump.
-                Op::PushOrJumpLoop { addr, c, .. } => {
-                    let exit = rel(pc, *addr);
-                    let lo = s;
-                    s = skip_byte(*c, str, s, right_range);
-                    if s > lo {
-                        push_run!(lo, s, s - lo, exit);
-                    }
-                    pc = exit;
-                    continue 'vm;
-                }
-
-                Op::PushIfPeekNext { addr, c } => {
-                    let c = *c;
-                    if s < safe_end {
-                        // SAFETY: `s < safe_end <= str.len()`.
-                        let b = unsafe { *str.get_unchecked(s) };
-                        if c == b {
-                            if right_range <= end {
-                                // SAFETY: `verify` checked `code` ends with `Op::End`, so
-                                // `PushIfPeekNext` is before `End` and `pc + 1` is in `ops`.
-                                let next_op = unsafe { &*pc.wrapping_add(1) };
-                                if let Op::PushSet {
-                                    first,
-                                    other: Some(d),
-                                    ..
-                                } = next_op
-                                {
-                                    let room = usize::from(first.room.max(OTHER_ROOM)) + 1;
-                                    if *d != c
-                                        && !bitset_at(&first.set, u32::from(c))
-                                        && !lacks_room!(room)
-                                    {
-                                        // Neither branch of `PushSet` can match `c`, so C pushes
-                                        // this `ALT`, fails both branches (`first.fails + 1`
-                                        // backtracks), and pops straight to `addr`.
-                                        backtracks!(u64::from(first.fails) + 1);
-                                        pc = rel(pc, *addr);
-                                        continue 'vm;
-                                    }
-                                }
-                            }
+                    Op::PushTable { addr, table } => {
+                        // `right_range` can be past the end: `can_start`
+                        if full!() || s >= end && s < right_range {
                             push_alt!(rel(pc, *addr).addr(), s);
                             pc = pc.wrapping_add(1);
                             continue 'vm;
                         }
-                        if right_range <= end && b < 0x80 {
-                            // SAFETY: `verify` checked `code` ends with `Op::End`, so `pc + 1`
-                            // is in `ops`.
-                            let next_op = unsafe { &*pc.wrapping_add(1) };
-                            if let Op::PushSet {
-                                addr: set_addr,
-                                first,
-                                other: Some(d),
-                            } = next_op
-                            {
-                                let d = *d;
-                                if b == d
-                                    && !bitset_at(&first.set, u32::from(b))
-                                    && !lacks_room!(usize::from(first.room))
-                                {
-                                    backtracks!(u64::from(first.fails));
-                                    pc = rel(pc.wrapping_add(1), *set_addr);
-                                    continue 'vm;
-                                }
-                                // SAFETY: `pc + 1` is `Op::PushSet`, which is before `Op::End`,
-                                // so `pc + 2` is in `ops`.
-                                let n = match unsafe { &*pc.wrapping_add(2) } {
-                                    Op::CClass { bs, next } if next.0 == -2 * Next::STEP => {
-                                        vm_rounds(bs, false, c, d, &str[s..safe_end])
-                                    }
-                                    Op::CClassNot { bs, next } if next.0 == -2 * Next::STEP => {
-                                        vm_rounds(bs, true, c, d, &str[s..safe_end])
-                                    }
-                                    _ => 0,
-                                };
-                                if n > 0 {
-                                    let used = index!(top) + msa.now.extra;
-                                    let n_use = dead_run_len(
-                                        n,
-                                        used,
-                                        msa.stack.cap,
-                                        msa.match_stack_limit,
-                                        usize::from(OTHER_ROOM),
-                                    );
-                                    if n_use > 0 {
-                                        let mut need_lim = n_use > 1;
-                                        if lacks_room!(n_use) {
-                                            make_room!(n_use);
-                                            need_lim = true;
-                                        }
-                                        let old_extra = msa.now.extra;
-                                        write!(Entry {
-                                            kind: STK_ALT_DEAD,
-                                            zid: 0,
-                                            a: n_use,
-                                            b: 0,
-                                            c: old_extra,
-                                        });
-                                        msa.now.extra = old_extra + (n_use - 1);
-                                        if need_lim {
+                        let branches = &table.branches[..];
+                        let j = if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            usize::from(
+                                table.by_byte[usize::from(unsafe { *str.get_unchecked(s) })],
+                            )
+                        } else {
+                            branches.len() - 1
+                        };
+                        backtracks!(j as u64);
+                        debug_assert!(j < branches.len());
+                        // SAFETY: `verify` checked the numbers in the table.
+                        let branch = go(pc, *unsafe { branches.get_unchecked(j) });
+                        if let Some(after) = branches.get(j + 1) {
+                            push_alt!(go(pc, *after).addr(), s);
+                            pc = branch.wrapping_add(1);
+                        } else {
+                            pc = branch;
+                        }
+                        continue 'vm;
+                    }
+
+                    Op::PushSuper { addr } => {
+                        push!(STK_SUPER_ALT, 0, rel(pc, *addr).addr(), s, msa.now.extra);
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::Pop => {
+                        // never the bottom entry
+                        assert!(index!(top) > 1);
+                        top = top.wrapping_sub(1);
+                        // it is where a loop goes on whose body took one character, or a mark is
+                        debug_assert!(entry_at!(top).kind & STK_ALT_RUN != STK_ALT_RUN);
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::PopToMark { id } => {
+                        let id = *id as u32;
+                        let bottom = stack_base.wrapping_add(1);
+                        while top.addr() > bottom.addr() {
+                            top = top.wrapping_sub(1);
+                            let e = *entry_at!(top);
+                            if e.kind & STK_MASK_POP_HANDLED_TIL != 0 {
+                                if e.kind == STK_MARK {
+                                    if e.zid == id {
+                                        if msa.now.extra != e.a {
+                                            msa.now.extra = e.a;
                                             set_lim!();
                                         }
-                                        s += n_use;
+                                        break;
+                                    }
+                                } else if e.kind == STK_MEM_START || e.kind == STK_MEM_END {
+                                    restore_mem!(e);
+                                } else if e.kind == STK_RETURN {
+                                    msa.now.nest = msa.now.nest.wrapping_add(1);
+                                    msa.now.call_frame = e.a;
+                                } else if e.kind == STK_CALL_FRAME {
+                                    msa.now.nest = msa.now.nest.wrapping_sub(1);
+                                    msa.now.call_frame = e.b;
+                                }
+                                // No callout: this is the success of a negative assertion.
+                            }
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::PushOrJumpExact1 { addr, c } => {
+                        let hit = if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            unsafe { *str.get_unchecked(s) == *c }
+                        } else {
+                            s < right_range && *c == 0
+                        };
+                        if hit {
+                            push_alt!(rel(pc, *addr).addr(), s);
+                            pc = pc.wrapping_add(1);
+                        } else {
+                            pc = rel(pc, *addr);
+                        }
+                        continue 'vm;
+                    }
+
+                    Op::PushOrJumpMem {
+                        addr,
+                        num,
+                        c,
+                        takes,
+                        next,
+                    } => {
+                        let hit = if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            unsafe { *str.get_unchecked(s) == *c }
+                        } else {
+                            s < right_range && *c == 0
+                        };
+                        if hit {
+                            push_alt!(rel(pc, *addr).addr(), s);
+                            push_mem!(STK_MEM_START, *num, s);
+                            *group!(*num as usize) = [index!(top) - 1, INVALID];
+                            s += usize::from(*takes);
+                            pc = go(pc, *next);
+                        } else {
+                            pc = rel(pc, *addr);
+                        }
+                        continue 'vm;
+                    }
+
+                    // Each time round, the `ALT` that `PushOrJumpExact1` would leave, and the byte that
+                    // it has seen and `Str1` takes. It leaves the loop by the jump.
+                    Op::PushOrJumpLoop { addr, c, .. } => {
+                        let exit = rel(pc, *addr);
+                        let lo = s;
+                        s = skip_byte(*c, str, s, right_range);
+                        if s > lo {
+                            push_run!(lo, s, s - lo, exit);
+                        }
+                        pc = exit;
+                        continue 'vm;
+                    }
+
+                    Op::PushIfPeekNext { addr, c } => {
+                        let c = *c;
+                        if s < safe_end {
+                            // SAFETY: `s < safe_end <= str.len()`.
+                            let b = unsafe { *str.get_unchecked(s) };
+                            if c == b {
+                                if right_range <= end {
+                                    // SAFETY: `verify` checked `code` ends with `Op::End`, so
+                                    // `PushIfPeekNext` is before `End` and `pc + 1` is in `ops`.
+                                    let next_op = unsafe { &*pc.wrapping_add(1) };
+                                    if let Op::PushSet {
+                                        first,
+                                        other: Some(d),
+                                        ..
+                                    } = next_op
+                                    {
+                                        let room = usize::from(first.room.max(OTHER_ROOM)) + 1;
+                                        if *d != c
+                                            && !bitset_at(&first.set, u32::from(c))
+                                            && !lacks_room!(room)
+                                        {
+                                            // Neither branch of `PushSet` can match `c`, so C pushes
+                                            // this `ALT`, fails both branches (`first.fails + 1`
+                                            // backtracks), and pops straight to `addr`.
+                                            backtracks!(u64::from(first.fails) + 1);
+                                            pc = rel(pc, *addr);
+                                            continue 'vm;
+                                        }
+                                    }
+                                }
+                                push_alt!(rel(pc, *addr).addr(), s);
+                                pc = pc.wrapping_add(1);
+                                continue 'vm;
+                            }
+                            if right_range <= end && b < 0x80 {
+                                // SAFETY: `verify` checked `code` ends with `Op::End`, so `pc + 1`
+                                // is in `ops`.
+                                let next_op = unsafe { &*pc.wrapping_add(1) };
+                                if let Op::PushSet {
+                                    addr: set_addr,
+                                    first,
+                                    other: Some(d),
+                                } = next_op
+                                {
+                                    let d = *d;
+                                    if b == d
+                                        && !bitset_at(&first.set, u32::from(b))
+                                        && !lacks_room!(usize::from(first.room))
+                                    {
+                                        backtracks!(u64::from(first.fails));
+                                        pc = rel(pc.wrapping_add(1), *set_addr);
                                         continue 'vm;
+                                    }
+                                    // SAFETY: `pc + 1` is `Op::PushSet`, which is before `Op::End`,
+                                    // so `pc + 2` is in `ops`.
+                                    let n = match unsafe { &*pc.wrapping_add(2) } {
+                                        Op::CClass { bs, next } if next.0 == -2 * Next::STEP => {
+                                            vm_rounds(bs, false, c, d, &str[s..safe_end])
+                                        }
+                                        Op::CClassNot { bs, next } if next.0 == -2 * Next::STEP => {
+                                            vm_rounds(bs, true, c, d, &str[s..safe_end])
+                                        }
+                                        _ => 0,
+                                    };
+                                    if n > 0 {
+                                        let used = index!(top) + msa.now.extra;
+                                        let n_use = dead_run_len(
+                                            n,
+                                            used,
+                                            msa.stack.cap,
+                                            msa.match_stack_limit,
+                                            usize::from(OTHER_ROOM),
+                                        );
+                                        if n_use > 0 {
+                                            let mut need_lim = n_use > 1;
+                                            if lacks_room!(n_use) {
+                                                make_room!(n_use);
+                                                need_lim = true;
+                                            }
+                                            let old_extra = msa.now.extra;
+                                            write!(Entry {
+                                                kind: STK_ALT_DEAD,
+                                                zid: 0,
+                                                a: n_use,
+                                                b: 0,
+                                                c: old_extra,
+                                            });
+                                            msa.now.extra = old_extra + (n_use - 1);
+                                            if need_lim {
+                                                set_lim!();
+                                            }
+                                            s += n_use;
+                                            continue 'vm;
+                                        }
                                     }
                                 }
                             }
-                        }
-                    } else if s < right_range && c == 0 {
-                        push_alt!(rel(pc, *addr).addr(), s);
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::PushIfPeekNextLoop {
-                    addr,
-                    c,
-                    disjoint: true,
-                } => {
-                    let exit = rel(pc, *addr);
-                    debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
-                    // SAFETY: `verify` checked that there is an operation after this one.
-                    let body = unsafe { &*pc.wrapping_add(1) };
-                    if let Some(e) = end_of_run(body, enc, str, s, right_range) {
-                        if e < right_range && byte(str, e) == *c {
-                            if !full!() {
-                                backtracks!(1);
-                                s = e;
-                                pc = exit;
-                                continue 'vm;
-                            }
-                            push_alt!(exit.addr(), e);
-                        }
-                        break 'fail;
-                    }
-                    if s < right_range && *c == byte(str, s) {
-                        push_alt!(exit.addr(), s);
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::PushIfPeekNextLoop {
-                    addr,
-                    c,
-                    disjoint: false,
-                } => {
-                    let exit = rel(pc, *addr);
-                    debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
-                    // SAFETY: `verify` checked that there is an operation after this one.
-                    let body = unsafe { &*pc.wrapping_add(1) };
-                    if right_range <= end {
-                        if let Some(peek) = peek_body_run(body, enc, str, s, right_range, *c) {
-                            if peek.times == 0 {
-                                break 'fail;
-                            }
-                            if peek.times == 1 {
-                                if !full!() {
-                                    backtracks!(1);
-                                    s = peek.last;
-                                    pc = exit;
-                                    continue 'vm;
-                                }
-                                push_alt!(exit.addr(), peek.last);
-                                break 'fail;
-                            }
-                            if peek.can_back {
-                                let stop_at = peek.last + 1;
-                                let mut p = s;
-                                while let Some(off) = simd::find_byte(*c, &str[p..stop_at]) {
-                                    p += off;
-                                    push_alt!(exit.addr(), p);
-                                    p += 1;
-                                }
-                                break 'fail;
-                            }
-                        }
-                    }
-                    loop {
-                        if s < right_range && *c == byte(str, s) {
-                            push_alt!(exit.addr(), s);
-                        }
-                        let next = match body {
-                            Op::Str1 { c: d, .. } => step_byte(str, s, right_range, *d),
-                            _ => step_other(body, enc, str, s, right_range),
-                        };
-                        match next {
-                            Some(e) => s = e,
-                            None => break 'fail,
-                        }
-                    }
-                }
-
-                Op::Repeat { id, addr } => {
-                    push!(STK_REPEAT_INC, *id as u32, 0, 0, 0);
-                    if reg.repeat_range[*id as usize].lower == 0 {
-                        push_alt!(rel(pc, *addr).addr(), s);
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                // All of a greedy `{lower,upper}` at once. For each count, C has a
-                // `STK_REPEAT_INC` on the stack, and from `lower` on, unless it is `upper`, an
-                // `ALT` below that. Nothing reads the counts once the loop is left.
-                Op::RepeatOne {
-                    id,
-                    addr,
-                    lower,
-                    upper,
-                    ..
-                } => {
-                    let (lower, upper) = (*lower as usize, *upper as usize);
-                    debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
-                    // SAFETY: `verify` checked that there is an operation after this one.
-                    let body = unsafe { &*pc.wrapping_add(1) };
-                    let most = s + upper.min(right_range.saturating_sub(s));
-                    let e = if let Op::Str1 { c, .. } = body {
-                        Some(skip_byte(*c, str, s, most))
-                    } else if let Some((set, invert)) = ascii_of(body) {
-                        let e = skip_ascii(set, invert, str, s, most);
-                        // characters of several bytes are for the operations themselves
-                        let ascii = e >= most
-                            || byte(str, e) < 0x80
-                            || step_other(body, enc, str, e, right_range).is_none();
-                        ascii.then_some(e)
-                    } else {
-                        None
-                    };
-                    let Some(e) = e else {
-                        // as a `Repeat`
-                        push!(STK_REPEAT_INC, *id as u32, 0, 0, 0);
-                        if lower == 0 {
+                        } else if s < right_range && c == 0 {
                             push_alt!(rel(pc, *addr).addr(), s);
                         }
                         pc = pc.wrapping_add(1);
                         continue 'vm;
-                    };
+                    }
 
-                    let n = e - s;
-                    let alts = (n + usize::from(n < upper)).saturating_sub(lower);
-                    let pushed = (n + 1).saturating_add(alts);
-                    if lacks_room!(pushed) {
-                        grow!(pushed);
-                    }
-                    if n < lower {
-                        break 'fail;
-                    }
-                    let exit = rel(pc, *addr);
-                    let first_extra = msa.now.extra + lower;
-                    msa.now.extra += pushed;
-                    if n < upper {
-                        // back to the last `ALT`, which goes on here
-                        backtracks!(1);
-                        // and with it the count of the last time, but not that of `Repeat`
-                        msa.now.extra -= if n == 0 { 1 } else { 2 };
-                    }
-                    match n - lower {
-                        0 => {}
-                        1 => {
-                            write!(Entry {
-                                kind: STK_ALT,
-                                zid: 0,
-                                a: exit.addr(),
-                                b: e - 1,
-                                c: first_extra + usize::from(lower == 0),
-                            });
-                            msa.now.extra -= 1;
-                        }
-                        _ => {
-                            write!(Entry {
-                                kind: STK_ALT_RUN,
-                                zid: first_extra as u32,
-                                a: pc.addr(),
-                                b: e - 1,
-                                c: s + lower,
-                            });
-                            msa.now.extra -= 1;
-                        }
-                    }
-                    set_lim!();
-                    s = e;
-                    pc = exit;
-                    continue 'vm;
-                }
-
-                Op::RepeatNg { id, addr } => {
-                    push!(STK_REPEAT_INC, *id as u32, 0, 0, 0);
-                    if reg.repeat_range[*id as usize].lower == 0 {
-                        push_alt!(pc.wrapping_add(1).addr(), s);
-                        pc = rel(pc, *addr);
-                    } else {
-                        pc = pc.wrapping_add(1);
-                    }
-                    continue 'vm;
-                }
-
-                Op::RepeatInc { id } => {
-                    let range = reg.repeat_range[*id as usize];
-                    let zid = *id as u32;
-                    let this = pc;
-                    // as a rule the count is at the top, or one below (e.g. under an `ALT` or group)
-                    let e1 = *entry_at!(top.wrapping_sub(1));
-                    let mut n = if e1.kind == STK_REPEAT_INC && e1.zid == zid {
-                        e1.a
-                    } else if e1.kind != STK_RETURN
-                        && top.addr() > stack_base.wrapping_add(1).addr()
-                    {
-                        let e2 = *entry_at!(top.wrapping_sub(2));
-                        if e2.kind == STK_REPEAT_INC && e2.zid == zid {
-                            e2.a
-                        } else {
-                            stack!().repeat_count(zid)
-                        }
-                    } else {
-                        stack!().repeat_count(zid)
-                    };
-                    loop {
-                        n += 1;
-                        if n as i64 >= i64::from(range.upper) {
-                            // end of repeat
-                            pc = this.wrapping_add(1);
-                        } else if n as i64 >= i64::from(range.lower) {
-                            push_alt!(this.wrapping_add(1).addr(), s);
-                            pc = at(range.pcode);
-                        } else {
-                            pc = at(range.pcode);
-                        }
-                        push!(STK_REPEAT_INC, zid, n, 0, 0);
-                        // A body of one byte that leads straight back here is matched
-                        // without dispatching; it fails as it would.
-                        if pc.wrapping_add(1) == this {
-                            debug_assert!(ops.as_ptr_range().contains(&pc));
-                            // SAFETY: `pc` is `range.pcode`, which `verify` checked.
-                            if let Op::Str1 { c, .. } = unsafe { &*pc } {
-                                if s < safe_end {
-                                    // SAFETY: `s < safe_end <= str.len()`.
-                                    if unsafe { *str.get_unchecked(s) } != *c {
-                                        break 'fail;
-                                    }
-                                    s += 1;
-                                    continue;
+                    Op::PushIfPeekNextLoop {
+                        addr,
+                        c,
+                        disjoint: true,
+                    } => {
+                        let exit = rel(pc, *addr);
+                        debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
+                        // SAFETY: `verify` checked that there is an operation after this one.
+                        let body = unsafe { &*pc.wrapping_add(1) };
+                        if let Some(e) = end_of_run(body, enc, str, s, right_range) {
+                            if e < right_range && byte(str, e) == *c {
+                                if !full!() {
+                                    backtracks!(1);
+                                    s = e;
+                                    pc = exit;
+                                    continue 'vm;
                                 }
-                                if s < right_range && *c == 0 {
-                                    s += 1;
-                                    continue;
-                                }
-                                break 'fail;
+                                push_alt!(exit.addr(), e);
                             }
+                            break 'fail;
+                        }
+                        if s < right_range && *c == byte(str, s) {
+                            push_alt!(exit.addr(), s);
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::PushIfPeekNextLoop {
+                        addr,
+                        c,
+                        disjoint: false,
+                    } => {
+                        let exit = rel(pc, *addr);
+                        debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
+                        // SAFETY: `verify` checked that there is an operation after this one.
+                        let body = unsafe { &*pc.wrapping_add(1) };
+                        if right_range <= end {
+                            if let Some(peek) = peek_body_run(body, enc, str, s, right_range, *c) {
+                                if peek.times == 0 {
+                                    break 'fail;
+                                }
+                                if peek.times == 1 {
+                                    if !full!() {
+                                        backtracks!(1);
+                                        s = peek.last;
+                                        pc = exit;
+                                        continue 'vm;
+                                    }
+                                    push_alt!(exit.addr(), peek.last);
+                                    break 'fail;
+                                }
+                                if peek.can_back {
+                                    if msa.now.extra == 0 {
+                                        if lacks_room!(peek.times) {
+                                            make_room!(peek.times);
+                                        }
+                                        backtracks!(1);
+                                        let rem_extra = peek.times - 2;
+                                        write!(Entry {
+                                            kind: STK_ALT_PEEK | (u32::from(*c) << 16),
+                                            zid: rem_extra as u32,
+                                            a: exit.addr(),
+                                            b: peek.last,
+                                            c: s,
+                                        });
+                                        msa.now.extra = rem_extra;
+                                        set_lim!();
+                                        s = peek.last;
+                                        pc = exit;
+                                        continue 'vm;
+                                    }
+                                    let stop_at = peek.last + 1;
+                                    let mut p = s;
+                                    while let Some(off) = simd::find_byte(*c, &str[p..stop_at]) {
+                                        p += off;
+                                        push_alt!(exit.addr(), p);
+                                        p += 1;
+                                    }
+                                    break 'fail;
+                                }
+                            }
+                        }
+                        loop {
+                            if s < right_range && *c == byte(str, s) {
+                                push_alt!(exit.addr(), s);
+                            }
+                            let next = match body {
+                                Op::Str1 { c: d, .. } => step_byte(str, s, right_range, *d),
+                                _ => step_other(body, enc, str, s, right_range),
+                            };
+                            match next {
+                                Some(e) => s = e,
+                                None => break 'fail,
+                            }
+                        }
+                    }
+
+                    Op::Repeat { id, addr } => {
+                        push!(STK_REPEAT_INC, *id as u32, 0, 0, 0);
+                        debug_assert!((*id as usize) < reg.repeat_range.len());
+                        // SAFETY: `verify` checked `*id < reg.repeat_range.len()`.
+                        if unsafe { reg.repeat_range.get_unchecked(*id as usize) }.lower == 0 {
+                            push_alt!(rel(pc, *addr).addr(), s);
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    // All of a greedy `{lower,upper}` at once. For each count, C has a
+                    // `STK_REPEAT_INC` on the stack, and from `lower` on, unless it is `upper`, an
+                    // `ALT` below that. Nothing reads the counts once the loop is left.
+                    Op::RepeatOne {
+                        id,
+                        addr,
+                        lower,
+                        upper,
+                        ..
+                    } => {
+                        let (lower, upper) = (*lower as usize, *upper as usize);
+                        debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
+                        // SAFETY: `verify` checked that there is an operation after this one.
+                        let body = unsafe { &*pc.wrapping_add(1) };
+                        let most = s + upper.min(right_range.saturating_sub(s));
+                        let run_res = if let Op::Str1 { c, .. } = body {
+                            let e = skip_byte(*c, str, s, most);
+                            Some((e, e - s, s + lower))
+                        } else if let Some((set, invert)) = ascii_of(body) {
+                            let e0 = skip_ascii(set, invert, str, s, most);
+                            let n0 = e0 - s;
+                            if e0 >= most || byte(str, e0) < 0x80 {
+                                Some((e0, n0, s + lower))
+                            } else if UTF8 {
+                                chars_up_to(body, enc, str, s, e0, n0, right_range, lower, upper)
+                            } else {
+                                step_other(body, enc, str, e0, right_range)
+                                    .is_none()
+                                    .then_some((e0, n0, s + lower))
+                            }
+                        } else {
+                            None
+                        };
+                        let Some((e, n, lo)) = run_res else {
+                            // as a `Repeat`
+                            push!(STK_REPEAT_INC, *id as u32, 0, 0, 0);
+                            if lower == 0 {
+                                push_alt!(rel(pc, *addr).addr(), s);
+                            }
+                            pc = pc.wrapping_add(1);
+                            continue 'vm;
+                        };
+
+                        let alts = (n + usize::from(n < upper)).saturating_sub(lower);
+                        let pushed = (n + 1).saturating_add(alts);
+                        if lacks_room!(pushed) {
+                            grow!(pushed);
+                        }
+                        if n < lower {
+                            break 'fail;
+                        }
+                        let exit = rel(pc, *addr);
+                        let first_extra = msa.now.extra + lower;
+                        msa.now.extra += pushed;
+                        if n < upper {
+                            // back to the last `ALT`, which goes on here
+                            backtracks!(1);
+                            // and with it the count of the last time, but not that of `Repeat`
+                            msa.now.extra -= if n == 0 { 1 } else { 2 };
+                        }
+                        let m = n - lower;
+                        let all_ascii = e - s == n;
+                        match m {
+                            0 => {}
+                            1 => {
+                                write!(Entry {
+                                    kind: STK_ALT,
+                                    zid: 0,
+                                    a: exit.addr(),
+                                    b: if all_ascii {
+                                        e - 1
+                                    } else {
+                                        char_before(str, e)
+                                    },
+                                    c: first_extra + usize::from(lower == 0),
+                                });
+                                msa.now.extra -= 1;
+                            }
+                            _ if all_ascii => {
+                                write!(Entry {
+                                    kind: STK_ALT_RUN,
+                                    zid: first_extra as u32,
+                                    a: pc.addr(),
+                                    b: e - 1,
+                                    c: s + lower,
+                                });
+                                msa.now.extra -= 1;
+                            }
+                            _ => {
+                                write!(Entry {
+                                    kind: STK_ALT_RUN_CHARS,
+                                    zid: (first_extra + (m - 1) * 2) as u32,
+                                    a: pc.addr(),
+                                    b: char_before(str, e),
+                                    c: lo,
+                                });
+                                msa.now.extra -= 1;
+                            }
+                        }
+                        set_lim!();
+                        s = e;
+                        pc = exit;
+                        continue 'vm;
+                    }
+
+                    Op::RepeatNg { id, addr } => {
+                        push!(STK_REPEAT_INC, *id as u32, 0, 0, 0);
+                        debug_assert!((*id as usize) < reg.repeat_range.len());
+                        // SAFETY: `verify` checked `*id < reg.repeat_range.len()`.
+                        if unsafe { reg.repeat_range.get_unchecked(*id as usize) }.lower == 0 {
+                            push_alt!(pc.wrapping_add(1).addr(), s);
+                            pc = rel(pc, *addr);
+                        } else {
+                            pc = pc.wrapping_add(1);
                         }
                         continue 'vm;
                     }
-                }
 
-                Op::RepeatIncNg { id } => {
-                    let range = reg.repeat_range[*id as usize];
-                    let zid = *id as u32;
-                    let e1 = *entry_at!(top.wrapping_sub(1));
-                    let n = if e1.kind == STK_REPEAT_INC && e1.zid == zid {
-                        e1.a
-                    } else if e1.kind != STK_RETURN
-                        && top.addr() > stack_base.wrapping_add(1).addr()
-                    {
-                        let e2 = *entry_at!(top.wrapping_sub(2));
-                        if e2.kind == STK_REPEAT_INC && e2.zid == zid {
-                            e2.a
+                    Op::RepeatInc { id } => {
+                        debug_assert!((*id as usize) < reg.repeat_range.len());
+                        // SAFETY: `verify` checked `*id < reg.repeat_range.len()`.
+                        let range = *unsafe { reg.repeat_range.get_unchecked(*id as usize) };
+                        let zid = *id as u32;
+                        let this = pc;
+                        // as a rule the count is at the top, or one below (e.g. under an `ALT` or group)
+                        let e1 = *entry_at!(top.wrapping_sub(1));
+                        let mut n = if e1.kind == STK_REPEAT_INC && e1.zid == zid {
+                            e1.a
+                        } else if e1.kind != STK_RETURN
+                            && top.addr() > stack_base.wrapping_add(1).addr()
+                        {
+                            let e2 = *entry_at!(top.wrapping_sub(2));
+                            if e2.kind == STK_REPEAT_INC && e2.zid == zid {
+                                e2.a
+                            } else {
+                                stack!().repeat_count(zid)
+                            }
                         } else {
                             stack!().repeat_count(zid)
-                        }
-                    } else {
-                        stack!().repeat_count(zid)
-                    } + 1;
-                    push!(STK_REPEAT_INC, zid, n, 0, 0);
-                    if n as i64 == i64::from(range.upper) {
-                        pc = pc.wrapping_add(1);
-                    } else if n as i64 >= i64::from(range.lower) {
-                        push_alt!(at(range.pcode).addr(), s);
-                        pc = pc.wrapping_add(1);
-                    } else {
-                        pc = at(range.pcode);
-                    }
-                    continue 'vm;
-                }
-
-                Op::Call { addr } => {
-                    if msa.now.nest == MAX_NEST_LEVEL {
-                        break 'fail;
-                    }
-                    msa.now.nest += 1;
-                    let prev = msa.now.call_frame;
-                    push!(STK_CALL_FRAME, 0, pc.wrapping_add(1).addr(), prev, 0);
-                    msa.now.call_frame = index!(top) - 1;
-                    pc = at(*addr);
-                    continue 'vm;
-                }
-
-                Op::Return => {
-                    let k = msa.now.call_frame;
-                    assert!(k < index!(top));
-                    let frame = entry!(k);
-                    assert_eq!(frame.kind, STK_CALL_FRAME);
-                    msa.now.call_frame = frame.b;
-                    pc = first.with_addr(frame.a);
-                    push!(STK_RETURN, 0, k, 0, 0);
-                    msa.now.nest = msa.now.nest.wrapping_sub(1);
-                    continue 'vm;
-                }
-
-                Op::StepBackStart {
-                    initial,
-                    remaining,
-                    addr,
-                } => {
-                    if *initial != 0 {
-                        match onigenc_step_back(enc, str, 0, s, *initial as i32) {
-                            Some(p) => s = p,
-                            None => break 'fail,
-                        }
-                    }
-                    if *remaining != 0 {
-                        push!(
-                            STK_ALT,
-                            *remaining,
-                            pc.wrapping_add(1).addr(),
-                            s,
-                            msa.now.extra
-                        );
-                        pc = rel(pc, *addr);
-                    } else {
-                        pc = pc.wrapping_add(1);
-                    }
-                    continue 'vm;
-                }
-
-                Op::StepBackNext => {
-                    // the remaining count, in the entry just popped, which is where the top
-                    // is now (C reads `stk->zid`)
-                    let mut left = if !full!() {
-                        entry_at!(top).zid
-                    } else {
-                        msa.stack.buf.get(index!(top)).map_or(0, |e| e.zid)
-                    };
-                    if left != INFINITE_LEN {
-                        left = left.wrapping_sub(1);
-                    }
-                    if s == 0 {
-                        break 'fail;
-                    }
-                    if !UTF8
-                        || (s <= end && {
-                            // SAFETY: `0 < s <= end == str.len()`, so `s - 1 < str.len()`.
-                            unsafe { *str.get_unchecked(s - 1) < 0x80 }
-                        })
-                    {
-                        s -= 1;
-                    } else {
-                        match onigenc_step_back(enc, str, 0, s, 1) {
-                            Some(p) => s = p,
-                            None => break 'fail,
-                        }
-                    }
-                    if left != 0 {
-                        push!(STK_ALT, left, pc.addr(), s, msa.now.extra);
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::CutToMark { id, restore_pos } => {
-                    let id = *id as u32;
-                    let mut k = top;
-                    // the bottom entry is never a mark, and is not to be voided
-                    let bottom = stack_base.wrapping_add(1);
-                    while k.addr() > bottom.addr() {
-                        k = k.wrapping_sub(1);
-                        let e = entry_at!(k);
-                        if e.kind & STK_MASK_TO_VOID_TARGET != 0 {
-                            if e.kind != STK_MARK {
-                                e.kind = STK_VOID;
-                            } else if e.zid == id {
-                                e.kind = STK_VOID;
-                                break;
-                            }
-                        }
-                    }
-                    // the compiler has always put a mark there; `k == top` is an empty stack
-                    if *restore_pos && k.addr() < top.addr() {
-                        s = entry_at!(k).b;
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::Mark { id, save_pos } => {
-                    let pos = if *save_pos { s } else { 0 };
-                    push!(STK_MARK, *id as u32, msa.now.extra, pos, 0);
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::SaveVal { kind, id } => {
-                    match *kind {
-                        SAVE_KEEP | SAVE_S => push!(STK_SAVE_VAL, *id as u32, *kind as usize, s, 0),
-                        SAVE_RIGHT_RANGE => {
-                            push!(
-                                STK_SAVE_VAL,
-                                *id as u32,
-                                SAVE_RIGHT_RANGE as usize,
-                                right_range,
-                                0
-                            );
-                        }
-                        _ => {}
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::UpdateVar { kind, id, clear } => {
-                    match *kind {
-                        UPDATE_VAR_KEEP_FROM_STACK_LAST => {
-                            let mut found = false;
-                            let k = stack!().find_down(|e| {
-                                found = e.kind == STK_SAVE_VAL && e.a == SAVE_KEEP as usize;
-                                found
-                            });
-                            if found {
-                                msa.now.keep = entry!(k).b;
-                            }
-                        }
-                        UPDATE_VAR_S_FROM_STACK => {
-                            if let Some(k) = stack!().get_save_val(SAVE_S, *id as u32) {
-                                s = entry!(k).b;
-                            }
-                        }
-                        UPDATE_VAR_RIGHT_RANGE_FROM_S_STACK | UPDATE_VAR_RIGHT_RANGE_FROM_STACK => {
-                            let save_type = if *kind == UPDATE_VAR_RIGHT_RANGE_FROM_S_STACK {
-                                SAVE_S
+                        };
+                        loop {
+                            n += 1;
+                            if n as i64 >= i64::from(range.upper) {
+                                // end of repeat
+                                pc = this.wrapping_add(1);
+                            } else if n as i64 >= i64::from(range.lower) {
+                                push_alt!(this.wrapping_add(1).addr(), s);
+                                pc = at(range.pcode);
                             } else {
-                                SAVE_RIGHT_RANGE
-                            };
-                            if let Some(k) = stack!().get_save_val(save_type, *id as u32) {
-                                set_right_range!(entry!(k).b);
-                                if *clear {
-                                    entry_at!(stack_base.wrapping_add(k)).kind = STK_VOID;
+                                pc = at(range.pcode);
+                            }
+                            push!(STK_REPEAT_INC, zid, n, 0, 0);
+                            // A body of one byte that leads straight back here is matched
+                            // without dispatching; it fails as it would.
+                            if pc.wrapping_add(1) == this {
+                                debug_assert!(ops.as_ptr_range().contains(&pc));
+                                // SAFETY: `pc` is `range.pcode`, which `verify` checked.
+                                if let Op::Str1 { c, .. } = unsafe { &*pc } {
+                                    if s < safe_end {
+                                        // SAFETY: `s < safe_end <= str.len()`.
+                                        if unsafe { *str.get_unchecked(s) } != *c {
+                                            break 'fail;
+                                        }
+                                        s += 1;
+                                        continue;
+                                    }
+                                    if s < right_range && *c == 0 {
+                                        s += 1;
+                                        continue;
+                                    }
+                                    break 'fail;
+                                }
+                            }
+                            continue 'vm;
+                        }
+                    }
+
+                    Op::RepeatIncNg { id } => {
+                        debug_assert!((*id as usize) < reg.repeat_range.len());
+                        // SAFETY: `verify` checked `*id < reg.repeat_range.len()`.
+                        let range = *unsafe { reg.repeat_range.get_unchecked(*id as usize) };
+                        let zid = *id as u32;
+                        let e1 = *entry_at!(top.wrapping_sub(1));
+                        let n = if e1.kind == STK_REPEAT_INC && e1.zid == zid {
+                            e1.a
+                        } else if e1.kind != STK_RETURN
+                            && top.addr() > stack_base.wrapping_add(1).addr()
+                        {
+                            let e2 = *entry_at!(top.wrapping_sub(2));
+                            if e2.kind == STK_REPEAT_INC && e2.zid == zid {
+                                e2.a
+                            } else {
+                                stack!().repeat_count(zid)
+                            }
+                        } else {
+                            stack!().repeat_count(zid)
+                        } + 1;
+                        push!(STK_REPEAT_INC, zid, n, 0, 0);
+                        if n as i64 == i64::from(range.upper) {
+                            pc = pc.wrapping_add(1);
+                        } else if n as i64 >= i64::from(range.lower) {
+                            push_alt!(at(range.pcode).addr(), s);
+                            pc = pc.wrapping_add(1);
+                        } else {
+                            pc = at(range.pcode);
+                        }
+                        continue 'vm;
+                    }
+
+                    Op::Call { addr } => {
+                        if msa.now.nest == MAX_NEST_LEVEL {
+                            break 'fail;
+                        }
+                        msa.now.nest += 1;
+                        let prev = msa.now.call_frame;
+                        push!(STK_CALL_FRAME, 0, pc.wrapping_add(1).addr(), prev, 0);
+                        msa.now.call_frame = index!(top) - 1;
+                        pc = at(*addr);
+                        continue 'vm;
+                    }
+
+                    Op::Return => {
+                        let k = msa.now.call_frame;
+                        assert!(k < index!(top));
+                        let frame = entry!(k);
+                        assert_eq!(frame.kind, STK_CALL_FRAME);
+                        msa.now.call_frame = frame.b;
+                        pc = first.with_addr(frame.a);
+                        push!(STK_RETURN, 0, k, 0, 0);
+                        msa.now.nest = msa.now.nest.wrapping_sub(1);
+                        continue 'vm;
+                    }
+
+                    Op::StepBackStart {
+                        initial,
+                        remaining,
+                        addr,
+                    } => {
+                        if *initial != 0 {
+                            let init = *initial as usize;
+                            if init > s {
+                                break 'fail;
+                            }
+                            if !UTF8 || (s <= end && str[s - init..s].iter().all(|&b| b < 0x80)) {
+                                s -= init;
+                            } else {
+                                match onigenc_step_back(enc, str, 0, s, *initial as i32) {
+                                    Some(p) => s = p,
+                                    None => break 'fail,
                                 }
                             }
                         }
-                        UPDATE_VAR_RIGHT_RANGE_TO_S => set_right_range!(s),
-                        UPDATE_VAR_RIGHT_RANGE_INIT => set_right_range!(in_right_range),
-                        _ => {}
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                // Callouts of contents have no function here.
-                Op::CalloutContents { .. } => {
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
-
-                Op::CalloutName { num, id } => {
-                    let e = &reg.extra.callouts[*num as usize - 1];
-                    let in_ = e.in_;
-                    if in_ & ONIG_CALLOUT_IN_PROGRESS != 0 {
-                        let r = callouts(reg, msa.callout_data, msa.match_at_call_counter)
-                            .call(*id, *num, false);
-                        match r {
-                            ONIG_CALLOUT_FAIL => break 'fail,
-                            ONIG_CALLOUT_SUCCESS => {}
-                            _ => ret!(if r > 0 { ONIGERR_INVALID_ARGUMENT } else { r }),
+                        if *remaining != 0 {
+                            push!(
+                                STK_ALT,
+                                *remaining,
+                                pc.wrapping_add(1).addr(),
+                                s,
+                                msa.now.extra
+                            );
+                            pc = rel(pc, *addr);
+                        } else {
+                            pc = pc.wrapping_add(1);
                         }
+                        continue 'vm;
                     }
-                    if in_ & ONIG_CALLOUT_IN_RETRACTION != 0 {
-                        push!(STK_CALLOUT, *id as u32, *num as usize, 0, 0);
-                    }
-                    pc = pc.wrapping_add(1);
-                    continue 'vm;
-                }
 
-                Op::Fail => {}
-
-                Op::Finish => {
-                    if has!(ONIG_OPTION_FIND_LONGEST) {
-                        msa.now.best_len = ONIG_MISMATCH as isize;
-                    }
-                    break 'vm;
-                }
-            }
-        }
-
-        // fail
-        loop {
-            // down to the last alternative
-            match pop_level {
-                StackPopLevel::Free => loop {
-                    top = top.wrapping_sub(1);
-                    if entry_at!(top).kind & STK_ALT_FLAG != 0 {
-                        break;
-                    }
-                },
-                StackPopLevel::MemStart => loop {
-                    top = top.wrapping_sub(1);
-                    let e = entry_at!(top);
-                    if e.kind & STK_ALT_FLAG != 0 {
-                        break;
-                    } else if e.kind == STK_MEM_START {
-                        restore_mem!(e);
-                    }
-                },
-                StackPopLevel::All => loop {
-                    top = top.wrapping_sub(1);
-                    let e = entry_at!(top);
-                    if e.kind & STK_ALT_FLAG != 0 {
-                        break;
-                    } else if e.kind & STK_MASK_POP_HANDLED != 0 {
-                        match e.kind {
-                            STK_MEM_START | STK_MEM_END => restore_mem!(e),
-                            STK_RETURN => {
-                                msa.now.nest = msa.now.nest.wrapping_add(1);
-                                msa.now.call_frame = e.a;
+                    Op::StepBackNext => {
+                        // the remaining count, in the entry just popped, which is where the top
+                        // is now (C reads `stk->zid`)
+                        let mut left = if !full!() {
+                            entry_at!(top).zid
+                        } else {
+                            msa.stack.buf.get(index!(top)).map_or(0, |e| e.zid)
+                        };
+                        if left != INFINITE_LEN {
+                            left = left.wrapping_sub(1);
+                        }
+                        if s == 0 {
+                            break 'fail;
+                        }
+                        if !UTF8
+                            || (s <= end && {
+                                // SAFETY: `0 < s <= end == str.len()`, so `s - 1 < str.len()`.
+                                unsafe { *str.get_unchecked(s - 1) < 0x80 }
+                            })
+                        {
+                            s -= 1;
+                        } else {
+                            match onigenc_step_back(enc, str, 0, s, 1) {
+                                Some(p) => s = p,
+                                None => break 'fail,
                             }
-                            STK_CALL_FRAME => {
-                                msa.now.nest = msa.now.nest.wrapping_sub(1);
-                                msa.now.call_frame = e.b;
-                            }
-                            STK_CALLOUT => {
-                                let (id, num) = (e.zid as i32, e.a as i32);
-                                let r = callouts(reg, msa.callout_data, msa.match_at_call_counter)
-                                    .call(id, num, true);
-                                if r != ONIG_CALLOUT_FAIL && r != ONIG_CALLOUT_SUCCESS {
-                                    ret!(if r > 0 { ONIGERR_INVALID_ARGUMENT } else { r });
+                        }
+                        if left != 0 {
+                            push!(STK_ALT, left, pc.addr(), s, msa.now.extra);
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::CutToMark { id, restore_pos } => {
+                        let id = *id as u32;
+                        let mut k = top;
+                        // the bottom entry is never a mark, and is not to be voided
+                        let bottom = stack_base.wrapping_add(1);
+                        while k.addr() > bottom.addr() {
+                            k = k.wrapping_sub(1);
+                            let e = entry_at!(k);
+                            if e.kind & STK_MASK_TO_VOID_TARGET != 0 {
+                                if e.kind != STK_MARK {
+                                    e.kind = STK_VOID;
+                                } else if e.zid == id {
+                                    e.kind = STK_VOID;
+                                    break;
                                 }
+                            }
+                        }
+                        // the compiler has always put a mark there; `k == top` is an empty stack
+                        if *restore_pos && k.addr() < top.addr() {
+                            s = entry_at!(k).b;
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::Mark { id, save_pos } => {
+                        let pos = if *save_pos { s } else { 0 };
+                        push!(STK_MARK, *id as u32, msa.now.extra, pos, 0);
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::SaveVal { kind, id } => {
+                        match *kind {
+                            SAVE_KEEP | SAVE_S => {
+                                push!(STK_SAVE_VAL, *id as u32, *kind as usize, s, 0);
+                            }
+                            SAVE_RIGHT_RANGE => {
+                                push!(
+                                    STK_SAVE_VAL,
+                                    *id as u32,
+                                    SAVE_RIGHT_RANGE as usize,
+                                    right_range,
+                                    0
+                                );
                             }
                             _ => {}
                         }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
                     }
-                },
-            }
-            let e = entry_at!(top);
-            if e.kind & STK_ALT_RUN != STK_ALT_RUN {
-                debug_assert!(msa.now.extra != 0 || e.c == 0);
-                if msa.now.extra != 0 && e.c != msa.now.extra {
-                    msa.now.extra = e.c;
-                    set_lim!();
+
+                    Op::UpdateVar { kind, id, clear } => {
+                        match *kind {
+                            UPDATE_VAR_RIGHT_RANGE_TO_S => set_right_range!(s),
+                            UPDATE_VAR_RIGHT_RANGE_INIT => set_right_range!(msa.now.in_right_range),
+                            _ => {
+                                let k = index!(top);
+                                msa.stack.top = k;
+                                let (ns, nr) = update_var_from_stack(
+                                    msa,
+                                    *kind,
+                                    *id as u32,
+                                    *clear,
+                                    s,
+                                    right_range,
+                                );
+                                refresh_ptrs!(k);
+                                s = ns;
+                                set_right_range!(nr);
+                            }
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    // Callouts of contents have no function here.
+                    Op::CalloutContents { .. } => {
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::CalloutName { num, id } => {
+                        let k = index!(top);
+                        let (r, push_ret) = exec_callout_name(msa, *num, *id);
+                        refresh_ptrs!(k);
+                        match r {
+                            ONIG_CALLOUT_FAIL => break 'fail,
+                            ONIG_CALLOUT_SUCCESS => {}
+                            _ => ret!(r),
+                        }
+                        if push_ret {
+                            push!(STK_CALLOUT, *id as u32, *num as usize, 0, 0);
+                        }
+                        pc = pc.wrapping_add(1);
+                        continue 'vm;
+                    }
+
+                    Op::Fail => {}
+
+                    Op::Finish => {
+                        if has!(ONIG_OPTION_FIND_LONGEST) {
+                            msa.now.best_len = ONIG_MISMATCH as isize;
+                        }
+                        break 'vm;
+                    }
                 }
-                s = e.b;
-                pc = first.with_addr(e.a);
+            }
+
+            // fail: fast path when the topmost entry is a plain `STK_ALT`
+            let p = top.wrapping_sub(1);
+            let top_e = *entry_at!(p);
+            if top_e.kind == STK_ALT {
+                top = p;
                 backtracks!(1);
-                break;
-            }
-
-            if e.kind == STK_ALT_DEAD {
-                if msa.now.extra != e.c {
-                    msa.now.extra = e.c;
+                if p == stack_base {
+                    ret!(ONIG_MISMATCH);
+                }
+                debug_assert!(msa.now.extra != 0 || top_e.c == 0);
+                if msa.now.extra != 0 && top_e.c != msa.now.extra {
+                    msa.now.extra = top_e.c;
                     set_lim!();
                 }
-                backtracks!(e.a as u64);
-                continue;
+                s = top_e.b;
+                pc = first.with_addr(top_e.a);
+                continue 'vm;
             }
 
-            // Down the run to where what follows the loop can succeed: at the others it would
-            // fail, and come back here.
-            pc = first.with_addr(e.a);
-            debug_assert!(ops.as_ptr_range().contains(&pc));
-            // SAFETY: the address is that of the operation that pushed the entry.
-            // `each` is how many entries C has for a place.
-            // `under` is how many it has more under the first place than the entry has.
-            let (addr, follow, each, under) = match unsafe { &*pc } {
-                Op::PushLoop { addr, follow } | Op::PushOrJumpLoop { addr, follow, .. } => {
-                    (*addr, follow, 1, 0)
+            loop {
+                // down to the last alternative
+                match pop_level {
+                    StackPopLevel::Free => loop {
+                        top = top.wrapping_sub(1);
+                        if entry_at!(top).kind & STK_ALT_FLAG != 0 {
+                            break;
+                        }
+                    },
+                    StackPopLevel::MemStart => loop {
+                        top = top.wrapping_sub(1);
+                        let e = entry_at!(top);
+                        if e.kind & STK_ALT_FLAG != 0 {
+                            break;
+                        } else if e.kind == STK_MEM_START {
+                            restore_mem!(e);
+                        }
+                    },
+                    StackPopLevel::All => loop {
+                        top = top.wrapping_sub(1);
+                        let e = entry_at!(top);
+                        if e.kind & STK_ALT_FLAG != 0 {
+                            break;
+                        } else if e.kind & STK_MASK_POP_HANDLED != 0 {
+                            match e.kind {
+                                STK_MEM_START | STK_MEM_END => restore_mem!(e),
+                                STK_RETURN => {
+                                    msa.now.nest = msa.now.nest.wrapping_add(1);
+                                    msa.now.call_frame = e.a;
+                                }
+                                STK_CALL_FRAME => {
+                                    msa.now.nest = msa.now.nest.wrapping_sub(1);
+                                    msa.now.call_frame = e.b;
+                                }
+                                STK_CALLOUT => {
+                                    let (id, num) = (e.zid as i32, e.a as i32);
+                                    let k = index!(top);
+                                    let err = exec_callout_retract(msa, id, num);
+                                    refresh_ptrs!(k);
+                                    if err != 0 {
+                                        ret!(err);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    },
                 }
-                Op::AnyCharStar { follow } | Op::AnyCharMlStar { follow } => (1, follow, 1, 0),
-                Op::RepeatOne {
-                    addr,
-                    follow,
-                    lower,
-                    ..
-                } => (*addr, follow, 2, usize::from(*lower == 0)),
-                _ => ret!(ONIGERR_STACK_BUG),
-            };
-            let (lo, hi) = (e.c, e.b);
-            msa.now.extra = e.zid as usize;
-            if e.kind == STK_ALT_RUN_CHARS {
-                let (place, passed) =
-                    if follow.room != 0 && !has_room(msa, index!(top), follow.room) {
+                let e = entry_at!(top);
+                if e.kind & STK_ALT_RUN != STK_ALT_RUN {
+                    backtracks!(1);
+                    if top == stack_base {
+                        ret!(ONIG_MISMATCH);
+                    }
+                    debug_assert!(msa.now.extra != 0 || e.c == 0);
+                    if msa.now.extra != 0 && e.c != msa.now.extra {
+                        msa.now.extra = e.c;
+                        set_lim!();
+                    }
+                    s = e.b;
+                    pc = first.with_addr(e.a);
+                    break;
+                }
+
+                if e.kind == STK_ALT_DEAD {
+                    if msa.now.extra != e.c {
+                        msa.now.extra = e.c;
+                        set_lim!();
+                    }
+                    backtracks!(e.a as u64);
+                    continue;
+                }
+
+                if e.kind & 0xffff == STK_ALT_PEEK {
+                    let needle = (e.kind >> 16) as u8;
+                    let lo = e.c;
+                    let Some(off) = simd::rfind_byte(needle, &str[lo..e.b]) else {
+                        ret!(ONIGERR_STACK_BUG);
+                    };
+                    let p = lo + off;
+                    backtracks!(1);
+                    if e.zid > 0 {
+                        e.zid -= 1;
+                        e.b = p;
+                        msa.now.extra = e.zid as usize;
+                        top = top.wrapping_add(1);
+                    } else {
+                        msa.now.extra = 0;
+                    }
+                    set_lim!();
+                    s = p;
+                    pc = first.with_addr(e.a);
+                    break;
+                }
+
+                // Down the run to where what follows the loop can succeed: at the others it would
+                // fail, and come back here.
+                pc = first.with_addr(e.a);
+                debug_assert!(ops.as_ptr_range().contains(&pc));
+                // SAFETY: the address is that of the operation that pushed the entry.
+                // `each` is how many entries C has for a place.
+                // `under` is how many it has more under the first place than the entry has.
+                let (addr, follow, each, under) = match unsafe { &*pc } {
+                    Op::PushLoop { addr, follow } | Op::PushOrJumpLoop { addr, follow, .. } => {
+                        (*addr, follow, 1, 0)
+                    }
+                    Op::AnyCharStar { follow } | Op::AnyCharMlStar { follow } => (1, follow, 1, 0),
+                    Op::RepeatOne {
+                        addr,
+                        follow,
+                        lower,
+                        ..
+                    } => (*addr, follow, 2, usize::from(*lower == 0)),
+                    _ => ret!(ONIGERR_STACK_BUG),
+                };
+                let (lo, hi) = (e.c, e.b);
+                msa.now.extra = e.zid as usize;
+                if e.kind == STK_ALT_RUN_CHARS {
+                    let (place, passed) = if follow.room != 0
+                        && !has_room(
+                            msa,
+                            index!(top) + usize::from(hi == lo) * under,
+                            follow.room,
+                        ) {
                         (Some(hi), 0)
                     } else {
                         last_char(reg, follow, str, lo, hi, right_range)
                     };
-                backtracks!(passed as u64 * u64::from(follow.fails));
-                if let Some(p) = place {
-                    msa.now.extra -= passed;
-                    if p > lo {
-                        msa.now.extra -= 1;
-                        e.b = char_before(str, p);
-                        e.zid = msa.now.extra as u32;
-                        top = top.wrapping_add(1);
+                    if let Some(p) = place {
+                        backtracks!(passed as u64 * u64::from(follow.fails) + 1);
+                        msa.now.extra -= passed * each;
+                        if p > lo {
+                            e.zid = (msa.now.extra - each) as u32;
+                            msa.now.extra -= 1;
+                            e.b = char_before(str, p);
+                            top = top.wrapping_add(1);
+                        } else {
+                            msa.now.extra += under;
+                        }
+                        set_lim!();
+                        s = p;
+                        pc = rel(pc, addr);
+                        break;
                     }
+                    backtracks!(passed as u64 * u64::from(follow.fails));
+                    msa.now.extra -= (passed - 1) * each;
                     set_lim!();
-                    backtracks!(1);
-                    s = p;
-                    pc = rel(pc, addr);
-                    break;
-                }
-                msa.now.extra -= passed - 1;
-                set_lim!();
-                if follow.mem_end != 0 {
-                    set_end!(follow.mem_end as usize, lo);
-                }
-                continue;
-            }
-            let place = if (follow.room != 0
-                && !has_room(msa, index!(top) + (hi - lo) * each, follow.room))
-                || (hi < safe_end && follow.then == 0 && {
-                    // SAFETY: `hi < safe_end <= str.len()`.
-                    bitset_at(&follow.set, u32::from(unsafe { *str.get_unchecked(hi) }))
-                }) {
-                Some(hi)
-            } else {
-                last_place_apart(reg, follow, str, lo, hi, right_range)
-            };
-            match place {
-                Some(p) => {
-                    if p > lo {
-                        e.b = p - 1;
-                        top = top.wrapping_add(1);
-                        msa.now.extra += (p - lo) * each - 1;
-                    } else {
-                        msa.now.extra += under;
-                    }
-                    set_lim!();
-                    backtracks!((hi - p) as u64 * u64::from(follow.fails) + 1);
-                    s = p;
-                    pc = rel(pc, addr);
-                    break;
-                }
-                None => {
-                    set_lim!();
-                    backtracks!((hi - lo + 1) as u64 * u64::from(follow.fails));
                     if follow.mem_end != 0 {
                         set_end!(follow.mem_end as usize, lo);
+                    }
+                    continue;
+                }
+                let place = if (follow.room != 0
+                    && !has_room(msa, index!(top) + (hi - lo) * each, follow.room))
+                    || (hi < safe_end && follow.then == 0 && {
+                        // SAFETY: `hi < safe_end <= str.len()`.
+                        bitset_at(&follow.set, u32::from(unsafe { *str.get_unchecked(hi) }))
+                    }) {
+                    Some(hi)
+                } else {
+                    last_place_apart(reg, follow, str, lo, hi, right_range)
+                };
+                match place {
+                    Some(p) => {
+                        if p > lo {
+                            e.b = p - 1;
+                            top = top.wrapping_add(1);
+                            msa.now.extra += (p - lo) * each - 1;
+                        } else {
+                            msa.now.extra += under;
+                        }
+                        set_lim!();
+                        backtracks!((hi - p) as u64 * u64::from(follow.fails) + 1);
+                        s = p;
+                        pc = rel(pc, addr);
+                        break;
+                    }
+                    None => {
+                        set_lim!();
+                        backtracks!((hi - lo + 1) as u64 * u64::from(follow.fails));
+                        if follow.mem_end != 0 {
+                            set_end!(follow.mem_end as usize, lo);
+                        }
                     }
                 }
             }
         }
-    }
 
-    ret!(msa.now.best_len)
+        ret!(msa.now.best_len);
+    }
+    msa.now.backtracks_left = u64::MAX;
+    ret!(msa.now.limit_err)
 }
 
 /// Counts consecutive ASCII bytes in `rest` matching the class (`bs`, `is_not`) that equal neither
@@ -2832,13 +3077,150 @@ fn grow(msa: &mut MatchArg<'_>, top: usize, n: usize) -> Result<(), i32> {
 }
 
 /// Whether C's stack has room for `room` entries above `used` and those of `extra`.
-#[inline(never)]
+#[inline(always)]
 fn has_room(msa: &MatchArg<'_>, used: usize, room: u16) -> bool {
     used + msa.now.extra + usize::from(room) <= msa.stack.cap
 }
 
 fn callouts<'a>(reg: &'a Regex, data: &'a mut [CalloutData], counter: u64) -> Callouts<'a> {
     Callouts { reg, data, counter }
+}
+
+/// Outlined `Op::BackrefMulti` / `Op::BackrefMultiIc`.
+#[cold]
+#[inline(never)]
+fn exec_backref_multi(
+    msa: &mut MatchArg<'_>,
+    ns: &[i32],
+    ic: bool,
+    s: usize,
+    right_range: usize,
+) -> Option<usize> {
+    let reg = msa.reg;
+    let str = msa.str;
+    let stack = &*msa.stack;
+    let mems = &*msa.mem;
+    for &m in ns {
+        let m = m as usize;
+        let [start_stk, end_stk] = mems[m];
+        if end_stk == INVALID || start_stk == INVALID {
+            continue;
+        }
+        let pstart = if mem_status_at(reg.push_mem_start, m as i32) {
+            stack.pstr_at(start_stk)
+        } else {
+            start_stk
+        };
+        let pend = if mem_status_at(reg.push_mem_end, m as i32) {
+            stack.pstr_at(end_stk)
+        } else {
+            end_stk
+        };
+        let n = pend as isize - pstart as isize;
+        if n != 0 {
+            if s as isize + n > right_range as isize {
+                continue;
+            }
+            if ic {
+                let mut swork = s;
+                if !string_cmp_ic(reg.enc, reg.case_fold_flag, str, pstart, &mut swork, n) {
+                    continue;
+                }
+                return Some(swork);
+            }
+            if !same_bytes(str, s, pstart, n) {
+                continue;
+            }
+            return Some(s + n.max(0) as usize);
+        }
+        return Some(s);
+    }
+    None
+}
+
+/// Outlined stack-search cases of `Op::UpdateVar`.
+#[cold]
+#[inline(never)]
+fn update_var_from_stack(
+    msa: &mut MatchArg<'_>,
+    kind: i32,
+    id: u32,
+    clear: bool,
+    mut s: usize,
+    mut right_range: usize,
+) -> (usize, usize) {
+    match kind {
+        UPDATE_VAR_KEEP_FROM_STACK_LAST => {
+            let mut found = false;
+            let k = msa.stack.find_down(|e| {
+                found = e.kind == STK_SAVE_VAL && e.a == SAVE_KEEP as usize;
+                found
+            });
+            if found {
+                msa.now.keep = msa.stack.at(k).b;
+            }
+        }
+        UPDATE_VAR_S_FROM_STACK => {
+            if let Some(k) = msa.stack.get_save_val(SAVE_S, id) {
+                s = msa.stack.at(k).b;
+            }
+        }
+        UPDATE_VAR_RIGHT_RANGE_FROM_S_STACK | UPDATE_VAR_RIGHT_RANGE_FROM_STACK => {
+            let save_type = if kind == UPDATE_VAR_RIGHT_RANGE_FROM_S_STACK {
+                SAVE_S
+            } else {
+                SAVE_RIGHT_RANGE
+            };
+            if let Some(k) = msa.stack.get_save_val(save_type, id) {
+                right_range = msa.stack.at(k).b;
+                if clear {
+                    msa.stack.buf[k].kind = STK_VOID;
+                }
+            }
+        }
+        _ => {}
+    }
+    (s, right_range)
+}
+
+/// Outlined `Op::CalloutName`: returns `(status_or_err, push_retraction)`.
+#[cold]
+#[inline(never)]
+fn exec_callout_name(msa: &mut MatchArg<'_>, num: i32, id: i32) -> (i32, bool) {
+    let e = &msa.reg.extra.callouts[num as usize - 1];
+    let in_ = e.in_;
+    if in_ & ONIG_CALLOUT_IN_PROGRESS != 0 {
+        let r = callouts(msa.reg, msa.callout_data, msa.match_at_call_counter).call(id, num, false);
+        if r != ONIG_CALLOUT_SUCCESS {
+            return (
+                if r == ONIG_CALLOUT_FAIL {
+                    ONIG_CALLOUT_FAIL
+                } else if r > 0 {
+                    ONIGERR_INVALID_ARGUMENT
+                } else {
+                    r
+                },
+                false,
+            );
+        }
+    }
+    (ONIG_CALLOUT_SUCCESS, in_ & ONIG_CALLOUT_IN_RETRACTION != 0)
+}
+
+/// Outlined `STK_CALLOUT` retraction: returns 0 on continue, or a negative error code.
+#[cold]
+#[inline(never)]
+fn exec_callout_retract(msa: &mut MatchArg<'_>, id: i32, num: i32) -> i32 {
+    let r = callouts(msa.reg, msa.callout_data, msa.match_at_call_counter).call(id, num, true);
+    if r != ONIG_CALLOUT_FAIL && r != ONIG_CALLOUT_SUCCESS {
+        if r > 0 {
+            ONIGERR_INVALID_ARGUMENT
+        } else {
+            r
+        }
+    } else {
+        0
+    }
 }
 
 /// The groups of a match, to the region.
@@ -2850,6 +3232,16 @@ fn put_groups(msa: &mut MatchArg<'_>) {
     };
     let n = reg.num_mem as usize + 1;
     let to = region.beg[..n].iter_mut().zip(&mut region.end[..n]);
+    if (reg.push_mem_start | reg.push_mem_end) == 0 {
+        for ((beg, end), at) in to.zip(&msa.mem[..n]).skip(1) {
+            (*beg, *end) = if at[1] != INVALID {
+                (at[0] as isize, at[1] as isize)
+            } else {
+                (ONIG_REGION_NOTPOS as isize, ONIG_REGION_NOTPOS as isize)
+            };
+        }
+        return;
+    }
     for (i, ((beg, end), at)) in to.zip(&msa.mem[..n]).enumerate().skip(1) {
         let place = |pushed: MemStatusType, at: usize| {
             if mem_status_at(pushed, i as i32) {
@@ -2886,18 +3278,16 @@ pub(super) fn step(
             if s >= right_range {
                 return None;
             }
-            if !enc.is_mbc_head(str, s) {
+            let len = enc.mbc_enc_len(str, s);
+            if len == 1 {
                 s += 1;
+            } else if s + len > right_range {
+                s = end;
             } else {
-                let len = enc.mbc_enc_len(str, s);
-                if s + len > right_range {
-                    s = end;
-                } else {
-                    let ss = s;
-                    s += len;
-                    if mb.contains(enc.mbc_to_code(str, ss, s)) {
-                        return None;
-                    }
+                let ss = s;
+                s += len;
+                if mb.contains(enc.mbc_to_code(str, ss, s)) {
+                    return None;
                 }
             }
             Some(s)
@@ -2907,8 +3297,9 @@ pub(super) fn step(
             if s >= right_range {
                 return None;
             }
-            if enc.is_mbc_head(str, s) {
-                let len = enc.mbc_enc_len(str, s);
+            let c = byte(str, s);
+            let len = enc.mbc_enc_len_byte(c);
+            if len != 1 {
                 if s + len > right_range {
                     s = end;
                 } else {
@@ -2919,7 +3310,7 @@ pub(super) fn step(
                     }
                 }
             } else {
-                if bitset_at(bs, u32::from(byte(str, s))) {
+                if bitset_at(bs, u32::from(c)) {
                     return None;
                 }
                 s += 1;
@@ -3072,10 +3463,14 @@ pub(super) fn step_mb(
     right_range: usize,
     mb: &Ranges,
 ) -> Option<usize> {
-    if s >= right_range || !enc.is_mbc_head(str, s) {
+    if s >= right_range {
         return None;
     }
-    let next = s + enc.mbc_enc_len(str, s);
+    let len = enc.mbc_enc_len(str, s);
+    if len == 1 {
+        return None;
+    }
+    let next = s + len;
     (next <= right_range && mb.contains(enc.mbc_to_code(str, s, next))).then_some(next)
 }
 
@@ -3091,7 +3486,7 @@ pub(super) fn step_cclass(
         return None;
     }
     let c = byte(str, s);
-    let ok = bitset_at(bs, u32::from(c)) && (c < 0x80 || !enc.is_mbc_head(str, s));
+    let ok = bitset_at(bs, u32::from(c)) && (c < 0x80 || enc.mbc_enc_len_byte(c) == 1);
     ok.then(|| s + 1)
 }
 
@@ -3135,11 +3530,13 @@ pub(super) fn step_mix(
         bs: &BitSet,
         mb: &Ranges,
     ) -> Option<usize> {
-        if enc.is_mbc_head(str, s) {
-            let next = s + enc.mbc_enc_len(str, s);
+        let c = byte(str, s);
+        let len = enc.mbc_enc_len_byte(c);
+        if len != 1 {
+            let next = s + len;
             (next <= right_range && mb.contains(enc.mbc_to_code(str, s, next))).then_some(next)
         } else {
-            bitset_at(bs, u32::from(byte(str, s))).then(|| s + 1)
+            bitset_at(bs, u32::from(c)).then(|| s + 1)
         }
     }
 
@@ -3346,6 +3743,114 @@ pub(super) fn chars(
         }),
         _ => (s, 0),
     }
+}
+
+/// Bounded UTF-8 character scan for `Op::RepeatOne`: continues from `(e, n)` (after `n` ASCII
+/// bytes starting at `s`) up to `upper` characters, tracking the byte offset `lo` of the
+/// `lower`-th character. Returns `None` if a malformed UTF-8 sequence is encountered that
+/// `step_other` would accept (falling back to `Op::Repeat` for exact parity).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn chars_up_to(
+    body: &Op,
+    enc: Encoding,
+    str: &[u8],
+    s: usize,
+    mut e: usize,
+    mut n: usize,
+    right_range: usize,
+    lower: usize,
+    upper: usize,
+) -> Option<(usize, usize, usize)> {
+    let (set, invert) = ascii_of(body)?;
+    let cap = right_range.min(str.len());
+    let mut lo = if n >= lower { s + lower } else { 0 };
+
+    if n >= lower {
+        let rem = upper - n;
+        if rem >= 16 && cap.saturating_sub(e) >= 16 {
+            let slice = &str[e..cap.min(e.saturating_add(rem))];
+            let (done, count) = match body {
+                Op::AnyChar => simd::scan_utf8_any(slice, Some(b'\n')),
+                Op::AnyCharMl => simd::scan_utf8_any(slice, None),
+                Op::CClassNot { bs, .. } if *bs == [0; BITSET_REAL_SIZE] => {
+                    simd::scan_utf8_any(slice, None)
+                }
+                Op::CClassNot { bs, .. } => {
+                    if let Some(stop) = only_byte(bs).filter(|&b| b < 0x80) {
+                        simd::scan_utf8_any(slice, Some(stop))
+                    } else {
+                        simd::scan_utf8_set(slice, bs)
+                    }
+                }
+                _ => (0, 0),
+            };
+            e += done;
+            n += count;
+        }
+    }
+
+    let trail = |c: u8| OnigCodePoint::from(c & 0x3f);
+    let bounded = &str[..cap];
+    while n < upper {
+        let Some(rest @ &[a, ..]) = bounded.get(e..) else {
+            if e < right_range && step_other(body, enc, str, e, right_range).is_some() {
+                return None;
+            }
+            break;
+        };
+        let len = if a < 0x80 {
+            if (set[usize::from(a >> 5)] ^ invert) & 1 << (a & 0x1f) == 0 {
+                break;
+            }
+            1
+        } else {
+            let (len, code) = match *rest {
+                [0xc0..=0xdf, b @ 0x80..=0xbf, ..] => {
+                    (2, OnigCodePoint::from(a & 0x1f) << 6 | trail(b))
+                }
+                [0xe0..=0xef, b @ 0x80..=0xbf, c @ 0x80..=0xbf, ..] => (
+                    3,
+                    OnigCodePoint::from(a & 0x0f) << 12 | trail(b) << 6 | trail(c),
+                ),
+                [0xf0..=0xf4, b @ 0x80..=0xbf, c @ 0x80..=0xbf, d @ 0x80..=0xbf, ..] => (
+                    4,
+                    OnigCodePoint::from(a & 0x07) << 18 | trail(b) << 12 | trail(c) << 6 | trail(d),
+                ),
+                _ => {
+                    if step_other(body, enc, str, e, right_range).is_some() {
+                        return None;
+                    }
+                    break;
+                }
+            };
+            let takes = match body {
+                Op::AnyChar | Op::AnyCharMl => true,
+                Op::CClass { .. } => false,
+                Op::CClassMix { mb, .. } | Op::CClassMb { mb } => mb.contains(code),
+                Op::CClassMixNot { mb, .. } | Op::CClassMbNot { mb } => !mb.contains(code),
+                Op::CClassNot { bs, .. } => !bitset_at(bs, u32::from(a)),
+                Op::Word { .. } => enc.is_code_word(code),
+                Op::NoWord => !enc.is_code_word(code),
+                _ => {
+                    if step_other(body, enc, str, e, right_range).is_some() {
+                        return None;
+                    }
+                    break;
+                }
+            };
+            if !takes {
+                break;
+            }
+            len
+        };
+        if n == lower {
+            lo = e;
+        }
+        e += len;
+        n += 1;
+    }
+    Some((e, n, lo))
 }
 
 /// If `set` has exactly one bit set, returns that byte.
@@ -3581,13 +4086,15 @@ pub(super) fn skip_ascii(
         find_stop(&stop, str, s, right_range)
     }
 
-    let near = right_range.min(s + NEAR);
-    while s < near {
-        let c = byte(str, s);
-        if c >= 0x80 || (set[usize::from(c >> 5)] ^ invert) & 1 << (c & 0x1f) == 0 {
-            return s;
+    let end = right_range.min(str.len());
+    if s < end {
+        let near = end.min(s + NEAR);
+        for &c in &str[s..near] {
+            if c >= 0x80 || (set[usize::from(c >> 5)] ^ invert) & 1 << (c & 0x1f) == 0 {
+                return s;
+            }
+            s += 1;
         }
-        s += 1;
     }
     if s < right_range {
         far(set, invert, str, s, right_range)
@@ -3614,12 +4121,15 @@ pub(super) fn skip_byte(c: u8, str: &[u8], mut s: usize, right_range: usize) -> 
         past
     }
 
-    let near = right_range.min(s + NEAR);
-    while s < near {
-        if byte(str, s) != c {
-            return s;
+    let end = right_range.min(str.len());
+    if s < end {
+        let near = end.min(s + NEAR);
+        for &b in &str[s..near] {
+            if b != c {
+                return s;
+            }
+            s += 1;
         }
-        s += 1;
     }
     if s < right_range {
         far(c, str, s, right_range)
@@ -3778,6 +4288,34 @@ pub(super) fn find_lazy_ascii_stop(stop: &BitSet, rest: &[u8]) -> usize {
     simd::find(stop, rest).unwrap_or(rest.len())
 }
 
+/// Offset of the first byte in `block[1..]` matching the 2-byte `(stop, then)` pair, clamped by
+/// the first non-ASCII or non-`takes` byte in `block[1..]`. `block.len() >= 16` and `block[0]` is
+/// already known to be ASCII and in `takes`. Scans exponentially growing blocks so a nearby
+/// non-`takes` delimiter (such as `\n` or `/`) does not trigger a full-haystack `find_pair` scan.
+#[cold]
+#[inline(never)]
+fn find_lazy_ascii_pair(stop: &BitSet, then_set: &BitSet, takes: &BitSet, block: &[u8]) -> usize {
+    const BLOCK: usize = 64;
+    let not_taken: BitSet = [!takes[0], !takes[1], !takes[2], !takes[3], !0, !0, !0, !0];
+    let mut pos = 1;
+    let mut len = BLOCK;
+    while block.len() - pos > 1 {
+        let slice = &block[pos..block.len().min(pos.saturating_add(len))];
+        let pair = simd::find_pair(stop, then_set, slice);
+        let n = pair.unwrap_or(slice.len() - 1);
+        let nt = find_lazy_ascii_stop(&not_taken, &slice[..n]);
+        if nt < n {
+            return pos + nt;
+        }
+        pos += n;
+        if pair.is_some() {
+            return pos;
+        }
+        len = len.saturating_mul(2);
+    }
+    pos
+}
+
 /// Goes on in a lazy loop from `s`, where what follows it, `lazy.first`, has failed: to the next
 /// place where that can succeed, or the last one that `body`, which takes one character, comes to.
 /// How often it has failed on the way, that last place included, and whether it can succeed there.
@@ -3823,10 +4361,34 @@ pub(super) fn lazy_run<const HAS_MARK: bool>(
         };
         if limit_end.saturating_sub(s) >= 16 {
             let (bytes, chars) = if c < 0x80 {
-                let off = find_lazy_ascii_stop(&lazy.stop, &str[s..limit_end]);
-                (off, off)
+                if !bitset_at(&lazy.stop, u32::from(c)) {
+                    let off = find_lazy_ascii_stop(&lazy.stop, &str[s..limit_end]);
+                    (off, off)
+                } else if let Some(then_set) = then {
+                    let next_b = str[s + 1];
+                    if next_b < 0x80
+                        && bitset_at(&lazy.takes, u32::from(c))
+                        && bitset_at(&lazy.takes, u32::from(next_b))
+                    {
+                        let off = find_lazy_ascii_pair(
+                            &lazy.stop,
+                            then_set,
+                            &lazy.takes,
+                            &str[s..limit_end],
+                        );
+                        (off, off)
+                    } else {
+                        (0, 0)
+                    }
+                } else {
+                    (0, 0)
+                }
             } else if let Some(ref stop_set) = utf8_stop {
-                simd::scan_utf8_set(&str[s..limit_end], stop_set)
+                if !bitset_at(stop_set, u32::from(c)) {
+                    simd::scan_utf8_set(&str[s..limit_end], stop_set)
+                } else {
+                    (0, 0)
+                }
             } else {
                 (0, 0)
             };

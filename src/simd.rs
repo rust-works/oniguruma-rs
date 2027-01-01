@@ -218,7 +218,32 @@ pub(crate) fn find_byte(c: u8, hay: &[u8]) -> Option<usize> {
         // SAFETY: the target has SSE2.
         return unsafe { sse2::find_byte(c, hay) };
     }
+    if hay.len() >= 8 {
+        return find_byte_swar(c, hay);
+    }
     hay.iter().position(|&d| d == c)
+}
+
+fn find_byte_swar(c: u8, hay: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = LO << 7;
+    let splat = LO * u64::from(c);
+    let (blocks, rest) = hay.as_chunks::<8>();
+    for (i, b) in blocks.iter().enumerate() {
+        let x = u64::from_le_bytes(*b) ^ splat;
+        let m = x.wrapping_sub(LO) & !x & HI;
+        if m != 0 {
+            return Some(i * 8 + m.trailing_zeros() as usize / 8);
+        }
+    }
+    if !rest.is_empty() {
+        let x = u64::from_le_bytes(*hay.last_chunk::<8>()?) ^ splat;
+        let m = x.wrapping_sub(LO) & !x & HI;
+        if m != 0 {
+            return Some(hay.len() - 8 + m.trailing_zeros() as usize / 8);
+        }
+    }
+    None
 }
 
 /// The offset of the first byte in `hay` that is not `c`.
@@ -246,7 +271,29 @@ pub(crate) fn find_not_byte(c: u8, hay: &[u8]) -> Option<usize> {
         // SAFETY: the target has SSE2.
         return unsafe { sse2::find_not_byte(c, hay) };
     }
+    if hay.len() >= 8 {
+        return find_not_byte_swar(c, hay);
+    }
     hay.iter().position(|&d| d != c)
+}
+
+fn find_not_byte_swar(c: u8, hay: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    let splat = LO * u64::from(c);
+    let (blocks, rest) = hay.as_chunks::<8>();
+    for (i, b) in blocks.iter().enumerate() {
+        let x = u64::from_le_bytes(*b) ^ splat;
+        if x != 0 {
+            return Some(i * 8 + x.trailing_zeros() as usize / 8);
+        }
+    }
+    if !rest.is_empty() {
+        let x = u64::from_le_bytes(*hay.last_chunk::<8>()?) ^ splat;
+        if x != 0 {
+            return Some(hay.len() - 8 + x.trailing_zeros() as usize / 8);
+        }
+    }
+    None
 }
 
 /// The offset of the first byte in `hay` that is non-ASCII (`>= 0x80`) or equals `c1` or `c2`.
@@ -281,7 +328,52 @@ pub(crate) fn find_non_ascii_or_bytes(c1: Option<u8>, c2: Option<u8>, hay: &[u8]
         // SAFETY: the target has SSE2.
         return unsafe { sse2::find_non_ascii_or_bytes(c1, c2, hay) };
     }
+    if hay.len() >= 8 {
+        return find_non_ascii_or_bytes_swar(c1, c2, hay);
+    }
     find_non_ascii_or_bytes_bytewise(c1, c2, hay)
+}
+
+fn find_non_ascii_or_bytes_swar(c1: Option<u8>, c2: Option<u8>, hay: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = LO << 7;
+    macro_rules! scan {
+        ($marks:expr) => {{
+            let marks = $marks;
+            let (blocks, rest) = hay.as_chunks::<8>();
+            for (i, b) in blocks.iter().enumerate() {
+                let m = marks(u64::from_le_bytes(*b));
+                if m != 0 {
+                    return Some(i * 8 + m.trailing_zeros() as usize / 8);
+                }
+            }
+            if !rest.is_empty() {
+                let m = marks(u64::from_le_bytes(*hay.last_chunk::<8>()?));
+                if m != 0 {
+                    return Some(hay.len() - 8 + m.trailing_zeros() as usize / 8);
+                }
+            }
+            None
+        }};
+    }
+    match (c1, c2) {
+        (None, _) => scan!(|w: u64| w & HI),
+        (Some(a), None) => {
+            let sa = LO * u64::from(a);
+            scan!(|w: u64| {
+                let xa = w ^ sa;
+                (w & HI) | (xa.wrapping_sub(LO) & !xa & HI)
+            })
+        }
+        (Some(a), Some(b)) => {
+            let (sa, sb) = (LO * u64::from(a), LO * u64::from(b));
+            scan!(|w: u64| {
+                let xa = w ^ sa;
+                let xb = w ^ sb;
+                (w & HI) | (xa.wrapping_sub(LO) & !xa & HI) | (xb.wrapping_sub(LO) & !xb & HI)
+            })
+        }
+    }
 }
 
 fn find_non_ascii_or_bytes_bytewise(c1: Option<u8>, c2: Option<u8>, hay: &[u8]) -> Option<usize> {
@@ -572,7 +664,7 @@ pub(crate) fn find_exact(target: &[u8], pair: (u8, u8), hay: &[u8]) -> Option<us
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
     if places >= sse2::BLOCK {
-        if places >= 4 * avx2::BLOCK && x86::level() >= x86::AVX2 {
+        if places >= avx2::BLOCK && x86::level() >= x86::AVX2 {
             #[allow(unsafe_code)]
             // SAFETY: the processor has AVX2 and the system saves its registers.
             return unsafe { avx2::find_two(a, b, at_a, at_b, is_at) };
@@ -619,45 +711,45 @@ pub(crate) fn rfind_exact(target: &[u8], pair: (u8, u8), hay: &[u8]) -> Option<u
     rfind_two_by_words(a, b, at_a, at_b, is_at)
 }
 
-/// `hay.starts_with(target)`, without a call for the few bytes that this mostly is.
+/// `a == b` for two slices of the same length, without a call for the few bytes that this mostly
+/// is.
 #[inline(always)]
-pub(crate) fn starts_with(hay: &[u8], target: &[u8]) -> bool {
-    let n = target.len();
-    let Some(hay) = hay.get(..n) else {
-        return false;
-    };
+pub(crate) fn eq_same_len(a: &[u8], b: &[u8]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    let n = a.len();
     match (
-        hay.first_chunk::<8>(),
-        target.first_chunk::<8>(),
-        hay.last_chunk::<8>(),
-        target.last_chunk::<8>(),
+        a.first_chunk::<8>(),
+        b.first_chunk::<8>(),
+        a.last_chunk::<8>(),
+        b.last_chunk::<8>(),
     ) {
-        (Some(a), Some(b), Some(c), Some(d)) => {
-            u64::from_ne_bytes(*a) == u64::from_ne_bytes(*b)
-                && u64::from_ne_bytes(*c) == u64::from_ne_bytes(*d)
-                && (n <= 16 || hay == target)
+        (Some(a0), Some(b0), Some(a1), Some(b1)) => {
+            u64::from_ne_bytes(*a0) == u64::from_ne_bytes(*b0)
+                && u64::from_ne_bytes(*a1) == u64::from_ne_bytes(*b1)
+                && (n <= 16 || a == b)
         }
         _ => match (
-            hay.first_chunk::<4>(),
-            target.first_chunk::<4>(),
-            hay.last_chunk::<4>(),
-            target.last_chunk::<4>(),
+            a.first_chunk::<4>(),
+            b.first_chunk::<4>(),
+            a.last_chunk::<4>(),
+            b.last_chunk::<4>(),
         ) {
-            (Some(a), Some(b), Some(c), Some(d)) => {
-                (u32::from_ne_bytes(*a) ^ u32::from_ne_bytes(*b))
-                    | (u32::from_ne_bytes(*c) ^ u32::from_ne_bytes(*d))
+            (Some(a0), Some(b0), Some(a1), Some(b1)) => {
+                (u32::from_ne_bytes(*a0) ^ u32::from_ne_bytes(*b0))
+                    | (u32::from_ne_bytes(*a1) ^ u32::from_ne_bytes(*b1))
                     == 0
             }
             // 0 to 3: the first, the middle and the last one are all of them
-            _ => {
-                n == 0
-                    || (hay[0] ^ target[0])
-                        | (hay[n / 2] ^ target[n / 2])
-                        | (hay[n - 1] ^ target[n - 1])
-                        == 0
-            }
+            _ => n == 0 || (a[0] ^ b[0]) | (a[n / 2] ^ b[n / 2]) | (a[n - 1] ^ b[n - 1]) == 0,
         },
     }
+}
+
+/// `hay.starts_with(target)`, without a call for the few bytes that this mostly is.
+#[inline(always)]
+pub(crate) fn starts_with(hay: &[u8], target: &[u8]) -> bool {
+    hay.get(..target.len())
+        .is_some_and(|h| eq_same_len(h, target))
 }
 
 /// The first `p` with `a` at `p` of `at_a` and `b` at `p` of `at_b` for which `is_at`. The two are
@@ -832,32 +924,6 @@ macro_rules! finders_rest {
     };
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
-macro_rules! finders {
-    ($feature:literal) => {
-        /// `hay` is not shorter than a block.
-        #[target_feature(enable = $feature)]
-        pub(super) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
-            let set = Set::new(set);
-            let members = |b: &[u8; BLOCK]| mask(set.members(load(b)));
-
-            let (blocks, _) = hay.as_chunks::<BLOCK>();
-            for (i, b) in blocks.iter().enumerate() {
-                let m = members(b);
-                if m != 0 {
-                    return Some(i * BLOCK + m.trailing_zeros() as usize / PER_BYTE);
-                }
-            }
-            // the last block again with the rest: what was looked at has no member
-            let m = members(hay.last_chunk()?);
-            (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
-        }
-
-        super::finders_rest!($feature);
-    };
-}
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
-use finders;
 #[cfg(any(
     all(
         target_arch = "aarch64",
@@ -934,35 +1000,109 @@ mod neon {
     /// `hay` is not shorter than a block.
     #[target_feature(enable = "neon")]
     pub(super) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
-        let set = Set::new(set);
-        let (all_blocks, _) = hay.as_chunks::<BLOCK>();
-        let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
-        let mut off = 0;
-        for [b0, b1, b2, b3] in quads {
-            let e0 = set.members(load(b0));
-            let e1 = set.members(load(b1));
-            let e2 = set.members(load(b2));
-            let e3 = set.members(load(b3));
-            let any = vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3));
-            if vmaxvq_u8(any) != 0 {
-                for (k, e) in [e0, e1, e2, e3].into_iter().enumerate() {
-                    let m = mask(e);
+        macro_rules! scan {
+            ($members:expr) => {{
+                let members = $members;
+                let m0 = mask(members(load(hay.first_chunk()?)));
+                if m0 != 0 {
+                    return Some(m0.trailing_zeros() as usize / PER_BYTE);
+                }
+                let (all_blocks, _) = hay[BLOCK..].as_chunks::<BLOCK>();
+                let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
+                let mut off = BLOCK;
+                for [b0, b1, b2, b3] in quads {
+                    let e0 = members(load(b0));
+                    let e1 = members(load(b1));
+                    let e2 = members(load(b2));
+                    let e3 = members(load(b3));
+                    let any = vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3));
+                    if vmaxvq_u8(any) != 0 {
+                        for (k, e) in [e0, e1, e2, e3].into_iter().enumerate() {
+                            let m = mask(e);
+                            if m != 0 {
+                                return Some(
+                                    off + k * BLOCK + m.trailing_zeros() as usize / PER_BYTE,
+                                );
+                            }
+                        }
+                    }
+                    off += 4 * BLOCK;
+                }
+                for b in tail_blocks {
+                    let m = mask(members(load(b)));
                     if m != 0 {
-                        return Some(off + k * BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                        return Some(off + m.trailing_zeros() as usize / PER_BYTE);
+                    }
+                    off += BLOCK;
+                }
+                if off < hay.len() {
+                    let m = mask(members(load(hay.last_chunk()?)));
+                    if m != 0 {
+                        return Some(hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE);
                     }
                 }
-            }
-            off += 4 * BLOCK;
+                None
+            }};
         }
-        for b in tail_blocks {
-            let m = mask(set.members(load(b)));
-            if m != 0 {
-                return Some(off + m.trailing_zeros() as usize / PER_BYTE);
+
+        if set[4..8] == [0; 4] {
+            let tbl = vreinterpretq_u8_u32(load_words(&[set[0], set[1], set[2], set[3]]));
+            let bits = load(&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]);
+            let seven = vdupq_n_u8(7);
+            scan!(|v: uint8x16_t| {
+                let row = vqtbl1q_u8(tbl, vshrq_n_u8::<3>(v));
+                vtstq_u8(row, vqtbl1q_u8(bits, vandq_u8(v, seven)))
+            })
+        } else if set[4..8] == [!0; 4] {
+            let tbl = vreinterpretq_u8_u32(load_words(&[set[0], set[1], set[2], set[3]]));
+            let bits = load(&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]);
+            let seven = vdupq_n_u8(7);
+            let hi = vdupq_n_u8(0x80);
+            let tag = |v: uint8x16_t| {
+                let row = vqtbl1q_u8(tbl, vshrq_n_u8::<3>(v));
+                vorrq_u8(vtstq_u8(row, vqtbl1q_u8(bits, vandq_u8(v, seven))), v)
+            };
+            let m0 = mask(vcgeq_u8(tag(load(hay.first_chunk()?)), hi));
+            if m0 != 0 {
+                return Some(m0.trailing_zeros() as usize / PER_BYTE);
             }
-            off += BLOCK;
+            let (all_blocks, _) = hay[BLOCK..].as_chunks::<BLOCK>();
+            let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
+            let mut off = BLOCK;
+            for [b0, b1, b2, b3] in quads {
+                let t0 = tag(load(b0));
+                let t1 = tag(load(b1));
+                let t2 = tag(load(b2));
+                let t3 = tag(load(b3));
+                let any = vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3));
+                if vmaxvq_u8(any) >= 0x80 {
+                    for (k, t) in [t0, t1, t2, t3].into_iter().enumerate() {
+                        let m = mask(vcgeq_u8(t, hi));
+                        if m != 0 {
+                            return Some(off + k * BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                        }
+                    }
+                }
+                off += 4 * BLOCK;
+            }
+            for b in tail_blocks {
+                let m = mask(vcgeq_u8(tag(load(b)), hi));
+                if m != 0 {
+                    return Some(off + m.trailing_zeros() as usize / PER_BYTE);
+                }
+                off += BLOCK;
+            }
+            if off < hay.len() {
+                let m = mask(vcgeq_u8(tag(load(hay.last_chunk()?)), hi));
+                if m != 0 {
+                    return Some(hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                }
+            }
+            None
+        } else {
+            let set = Set::new(set);
+            scan!(|v: uint8x16_t| set.members(v))
         }
-        let m = mask(set.members(load(hay.last_chunk()?)));
-        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
     }
 
     /// As `find_two_by_words`; the slices are not shorter than a block.
@@ -985,11 +1125,20 @@ mod neon {
             }
             None
         };
-        let (all_a, _) = at_a.as_chunks::<BLOCK>();
-        let (all_b, _) = at_b.as_chunks::<BLOCK>();
+        let m0 = mask(vandq_u8(
+            vceqq_u8(load(at_a.first_chunk()?), a),
+            vceqq_u8(load(at_b.first_chunk()?), b),
+        ));
+        if m0 != 0 {
+            if let Some(found) = look(0, m0) {
+                return Some(found);
+            }
+        }
+        let (all_a, _) = at_a[BLOCK..].as_chunks::<BLOCK>();
+        let (all_b, _) = at_b[BLOCK..].as_chunks::<BLOCK>();
         let (quads_a, tail_a) = all_a.as_chunks::<4>();
         let (quads_b, tail_b) = all_b.as_chunks::<4>();
-        let mut off = 0;
+        let mut off = BLOCK;
         for ([x0, x1, x2, x3], [y0, y1, y2, y3]) in quads_a.iter().zip(quads_b) {
             let e0 = vandq_u8(vceqq_u8(load(x0), a), vceqq_u8(load(y0), b));
             let e1 = vandq_u8(vceqq_u8(load(x1), a), vceqq_u8(load(y1), b));
@@ -1019,13 +1168,16 @@ mod neon {
             }
             off += BLOCK;
         }
-        look(
-            at_a.len() - BLOCK,
-            mask(vandq_u8(
-                vceqq_u8(load(at_a.last_chunk()?), a),
-                vceqq_u8(load(at_b.last_chunk()?), b),
-            )),
-        )
+        if off < at_a.len() {
+            return look(
+                at_a.len() - BLOCK,
+                mask(vandq_u8(
+                    vceqq_u8(load(at_a.last_chunk()?), a),
+                    vceqq_u8(load(at_b.last_chunk()?), b),
+                )),
+            );
+        }
+        None
     }
 
     /// As `rfind_two_by_words`; the slices are not shorter than a block.
@@ -1083,9 +1235,13 @@ mod neon {
     #[target_feature(enable = "neon")]
     pub(super) fn find_byte(c: u8, hay: &[u8]) -> Option<usize> {
         let target = vdupq_n_u8(c);
-        let (all_blocks, _) = hay.as_chunks::<BLOCK>();
+        let m0 = mask(vceqq_u8(load(hay.first_chunk()?), target));
+        if m0 != 0 {
+            return Some(m0.trailing_zeros() as usize / PER_BYTE);
+        }
+        let (all_blocks, _) = hay[BLOCK..].as_chunks::<BLOCK>();
         let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
-        let mut off = 0;
+        let mut off = BLOCK;
         for [b0, b1, b2, b3] in quads {
             let e0 = vceqq_u8(load(b0), target);
             let e1 = vceqq_u8(load(b1), target);
@@ -1109,16 +1265,25 @@ mod neon {
             }
             off += BLOCK;
         }
-        let m = mask(vceqq_u8(load(hay.last_chunk()?), target));
-        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
+        if off < hay.len() {
+            let m = mask(vceqq_u8(load(hay.last_chunk()?), target));
+            if m != 0 {
+                return Some(hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+            }
+        }
+        None
     }
 
     #[target_feature(enable = "neon")]
     pub(super) fn find_not_byte(c: u8, hay: &[u8]) -> Option<usize> {
         let target = vdupq_n_u8(c);
-        let (all_blocks, _) = hay.as_chunks::<BLOCK>();
+        let m0 = mask(vmvnq_u8(vceqq_u8(load(hay.first_chunk()?), target)));
+        if m0 != 0 {
+            return Some(m0.trailing_zeros() as usize / PER_BYTE);
+        }
+        let (all_blocks, _) = hay[BLOCK..].as_chunks::<BLOCK>();
         let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
-        let mut off = 0;
+        let mut off = BLOCK;
         for [b0, b1, b2, b3] in quads {
             let e0 = vceqq_u8(load(b0), target);
             let e1 = vceqq_u8(load(b1), target);
@@ -1142,8 +1307,13 @@ mod neon {
             }
             off += BLOCK;
         }
-        let m = mask(vmvnq_u8(vceqq_u8(load(hay.last_chunk()?), target)));
-        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
+        if off < hay.len() {
+            let m = mask(vmvnq_u8(vceqq_u8(load(hay.last_chunk()?), target)));
+            if m != 0 {
+                return Some(hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+            }
+        }
+        None
     }
 
     #[target_feature(enable = "neon")]
@@ -1156,9 +1326,13 @@ mod neon {
         macro_rules! scan {
             ($tag:expr) => {{
                 let tag = $tag;
-                let (all_blocks, _) = hay.as_chunks::<BLOCK>();
+                let m0 = mask(vcgeq_u8(tag(load(hay.first_chunk()?)), hi));
+                if m0 != 0 {
+                    return Some(m0.trailing_zeros() as usize / PER_BYTE);
+                }
+                let (all_blocks, _) = hay[BLOCK..].as_chunks::<BLOCK>();
                 let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
-                let mut off = 0;
+                let mut off = BLOCK;
                 for [b0, b1, b2, b3] in quads {
                     let t0 = tag(load(b0));
                     let t1 = tag(load(b1));
@@ -1184,8 +1358,13 @@ mod neon {
                     }
                     off += BLOCK;
                 }
-                let m = mask(vcgeq_u8(tag(load(hay.last_chunk()?)), hi));
-                (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
+                if off < hay.len() {
+                    let m = mask(vcgeq_u8(tag(load(hay.last_chunk()?)), hi));
+                    if m != 0 {
+                        return Some(hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                    }
+                }
+                None
             }};
         }
         match (c1, c2) {
@@ -1443,49 +1622,11 @@ mod neon {
     }
 }
 
-/// `find_two` of the modules below, for blocks of `BLOCK` bytes. The last argument gives a bit for
+/// `rfind_two` of the modules below, for blocks of `BLOCK` bytes. The last argument gives a bit for
 /// each place of a block, set where both bytes are.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
-macro_rules! find_two_with {
+macro_rules! rfind_two_with {
     ($feature:literal, $splat:ident, |$x:ident, $y:ident, $a:ident, $b:ident| $both:expr) => {
-        /// As `find_two_by_words`; the slices are not shorter than a block.
-        #[target_feature(enable = $feature)]
-        pub(super) fn find_two(
-            a: u8,
-            b: u8,
-            at_a: &[u8],
-            at_b: &[u8],
-            is_at: impl Fn(usize) -> bool,
-        ) -> Option<usize> {
-            let ($a, $b) = ($splat(a as i8), $splat(b as i8));
-            let both = |$x: &[u8; BLOCK], $y: &[u8; BLOCK]| $both as u32;
-            let look = |p: usize, mut m: u32| {
-                while m != 0 {
-                    let p = p + m.trailing_zeros() as usize;
-                    if is_at(p) {
-                        return Some(p);
-                    }
-                    m &= m - 1;
-                }
-                None
-            };
-            let (blocks_a, _) = at_a.as_chunks::<BLOCK>();
-            let (blocks_b, _) = at_b.as_chunks::<BLOCK>();
-            for (i, (x, y)) in blocks_a.iter().zip(blocks_b).enumerate() {
-                let m = both(x, y);
-                if m != 0 {
-                    let found = look(i * BLOCK, m);
-                    if found.is_some() {
-                        return found;
-                    }
-                }
-            }
-            look(
-                at_a.len() - BLOCK,
-                both(at_a.last_chunk()?, at_b.last_chunk()?),
-            )
-        }
-
         /// As `rfind_two_by_words`; the slices are not shorter than a block.
         #[target_feature(enable = $feature)]
         pub(super) fn rfind_two(
@@ -1527,7 +1668,7 @@ macro_rules! find_two_with {
     };
 }
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
-use find_two_with;
+use rfind_two_with;
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
 #[allow(unsafe_code)]
@@ -1610,7 +1751,59 @@ mod sse2 {
         unsafe { _mm_loadu_si128(b.as_ptr().cast()) }
     }
 
-    super::find_two_with!("sse2", _mm_set1_epi8, |x, y, a, b| {
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn sum_bytes(acc: __m128i) -> usize {
+        let sad = _mm_sad_epu8(acc, _mm_setzero_si128());
+        let hi = _mm_unpackhi_epi64(sad, sad);
+        let sum = _mm_add_epi64(sad, hi);
+        _mm_cvtsi128_si32(sum) as u32 as usize
+    }
+
+    /// As `find_two_by_words`; the slices are not shorter than a block.
+    #[target_feature(enable = "sse2")]
+    pub(super) fn find_two(
+        a: u8,
+        b: u8,
+        at_a: &[u8],
+        at_b: &[u8],
+        is_at: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let (a, b) = (_mm_set1_epi8(a as i8), _mm_set1_epi8(b as i8));
+        let both = |x: &[u8; BLOCK], y: &[u8; BLOCK]| {
+            _mm_movemask_epi8(_mm_and_si128(
+                _mm_cmpeq_epi8(load(x), a),
+                _mm_cmpeq_epi8(load(y), b),
+            )) as u32
+        };
+        let look = |p: usize, mut m: u32| {
+            while m != 0 {
+                let p = p + m.trailing_zeros() as usize;
+                if is_at(p) {
+                    return Some(p);
+                }
+                m &= m - 1;
+            }
+            None
+        };
+        let (blocks_a, _) = at_a.as_chunks::<BLOCK>();
+        let (blocks_b, _) = at_b.as_chunks::<BLOCK>();
+        for (i, (x, y)) in blocks_a.iter().zip(blocks_b).enumerate() {
+            let m = both(x, y);
+            if m != 0 {
+                let found = look(i * BLOCK, m);
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+        look(
+            at_a.len() - BLOCK,
+            both(at_a.last_chunk()?, at_b.last_chunk()?),
+        )
+    }
+
+    super::rfind_two_with!("sse2", _mm_set1_epi8, |x, y, a, b| {
         _mm_movemask_epi8(_mm_and_si128(
             _mm_cmpeq_epi8(load(x), a),
             _mm_cmpeq_epi8(load(y), b),
@@ -1715,13 +1908,18 @@ mod sse2 {
         let mut last_block = 0usize;
         let mut last_mask = 0u32;
 
-        for b in blocks {
-            let m = _mm_movemask_epi8(_mm_cmpeq_epi8(load(b), target)) as u32;
-            total += m.count_ones() as usize;
-            let has = m != 0;
-            last_block = if has { off } else { last_block };
-            last_mask = if has { m } else { last_mask };
-            off += BLOCK;
+        for group in blocks.chunks(255) {
+            let mut acc = _mm_setzero_si128();
+            for b in group {
+                let eq = _mm_cmpeq_epi8(load(b), target);
+                acc = _mm_sub_epi8(acc, eq);
+                let m = _mm_movemask_epi8(eq) as u32;
+                let has = m != 0;
+                last_block = if has { off } else { last_block };
+                last_mask = if has { m } else { last_mask };
+                off += BLOCK;
+            }
+            total += sum_bytes(acc);
         }
         let mut last = (last_mask != 0).then(|| last_block + last_mask.ilog2() as usize);
         for (i, &b) in tail.iter().enumerate() {
@@ -1745,30 +1943,35 @@ mod sse2 {
 
         let mut prev_vb = bias;
         let mut off = 0usize;
-        let mut total = 0usize;
+        let mut cont = 0usize;
         let (blocks, _) = hay.as_chunks::<BLOCK>();
 
-        for b in blocks {
-            let v = load(b);
-            let vb = _mm_xor_si128(v, bias);
-            let is_cont = _mm_cmpgt_epi8(cm64, v);
-            let vb1 = _mm_or_si128(_mm_slli_si128::<1>(vb), _mm_srli_si128::<15>(prev_vb));
-            let vb2 = _mm_or_si128(_mm_slli_si128::<2>(vb), _mm_srli_si128::<14>(prev_vb));
-            let vb3 = _mm_or_si128(_mm_slli_si128::<3>(vb), _mm_srli_si128::<13>(prev_vb));
-            let exp = _mm_or_si128(
-                _mm_or_si128(_mm_cmpgt_epi8(vb1, c63), _mm_cmpgt_epi8(vb2, c95)),
-                _mm_cmpgt_epi8(vb3, c111),
-            );
-            let bad = _mm_or_si128(_mm_cmpgt_epi8(vb, c116), _mm_cmpeq_epi8(v, stop_v));
-            let err = _mm_or_si128(bad, _mm_xor_si128(is_cont, exp));
-            if _mm_movemask_epi8(err) != 0 {
-                break;
+        'outer: for group in blocks.chunks(255) {
+            let mut acc = _mm_setzero_si128();
+            for b in group {
+                let v = load(b);
+                let vb = _mm_xor_si128(v, bias);
+                let is_cont = _mm_cmpgt_epi8(cm64, v);
+                let vb1 = _mm_or_si128(_mm_slli_si128::<1>(vb), _mm_srli_si128::<15>(prev_vb));
+                let vb2 = _mm_or_si128(_mm_slli_si128::<2>(vb), _mm_srli_si128::<14>(prev_vb));
+                let vb3 = _mm_or_si128(_mm_slli_si128::<3>(vb), _mm_srli_si128::<13>(prev_vb));
+                let exp = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpgt_epi8(vb1, c63), _mm_cmpgt_epi8(vb2, c95)),
+                    _mm_cmpgt_epi8(vb3, c111),
+                );
+                let bad = _mm_or_si128(_mm_cmpgt_epi8(vb, c116), _mm_cmpeq_epi8(v, stop_v));
+                let err = _mm_or_si128(bad, _mm_xor_si128(is_cont, exp));
+                if _mm_movemask_epi8(err) != 0 {
+                    cont += sum_bytes(acc);
+                    break 'outer;
+                }
+                acc = _mm_sub_epi8(acc, is_cont);
+                prev_vb = vb;
+                off += BLOCK;
             }
-            let non_cont = (!_mm_movemask_epi8(is_cont) as u16).count_ones() as usize;
-            total += non_cont;
-            prev_vb = vb;
-            off += BLOCK;
+            cont += sum_bytes(acc);
         }
+        let total = off - cont;
         let start = super::utf8_rollback(hay, off);
         (start, total - usize::from(start < off))
     }
@@ -1786,31 +1989,36 @@ mod sse2 {
 
         let mut prev_vb = bias;
         let mut off = 0usize;
-        let mut total = 0usize;
+        let mut cont = 0usize;
         let (blocks, _) = hay.as_chunks::<BLOCK>();
 
-        for b in blocks {
-            let v = load(b);
-            let vb = _mm_xor_si128(v, bias);
-            let is_cont = _mm_cmpgt_epi8(cm64, v);
-            let vb1 = _mm_or_si128(_mm_slli_si128::<1>(vb), _mm_srli_si128::<15>(prev_vb));
-            let vb2 = _mm_or_si128(_mm_slli_si128::<2>(vb), _mm_srli_si128::<14>(prev_vb));
-            let vb3 = _mm_or_si128(_mm_slli_si128::<3>(vb), _mm_srli_si128::<13>(prev_vb));
-            let exp = _mm_or_si128(
-                _mm_or_si128(_mm_cmpgt_epi8(vb1, c63), _mm_cmpgt_epi8(vb2, c95)),
-                _mm_cmpgt_epi8(vb3, c111),
-            );
-            let stop = _mm_or_si128(_mm_cmpeq_epi8(v, s1), _mm_cmpeq_epi8(v, s2));
-            let bad = _mm_or_si128(_mm_cmpgt_epi8(vb, c116), stop);
-            let err = _mm_or_si128(bad, _mm_xor_si128(is_cont, exp));
-            if _mm_movemask_epi8(err) != 0 {
-                break;
+        'outer: for group in blocks.chunks(255) {
+            let mut acc = _mm_setzero_si128();
+            for b in group {
+                let v = load(b);
+                let vb = _mm_xor_si128(v, bias);
+                let is_cont = _mm_cmpgt_epi8(cm64, v);
+                let vb1 = _mm_or_si128(_mm_slli_si128::<1>(vb), _mm_srli_si128::<15>(prev_vb));
+                let vb2 = _mm_or_si128(_mm_slli_si128::<2>(vb), _mm_srli_si128::<14>(prev_vb));
+                let vb3 = _mm_or_si128(_mm_slli_si128::<3>(vb), _mm_srli_si128::<13>(prev_vb));
+                let exp = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpgt_epi8(vb1, c63), _mm_cmpgt_epi8(vb2, c95)),
+                    _mm_cmpgt_epi8(vb3, c111),
+                );
+                let stop = _mm_or_si128(_mm_cmpeq_epi8(v, s1), _mm_cmpeq_epi8(v, s2));
+                let bad = _mm_or_si128(_mm_cmpgt_epi8(vb, c116), stop);
+                let err = _mm_or_si128(bad, _mm_xor_si128(is_cont, exp));
+                if _mm_movemask_epi8(err) != 0 {
+                    cont += sum_bytes(acc);
+                    break 'outer;
+                }
+                acc = _mm_sub_epi8(acc, is_cont);
+                prev_vb = vb;
+                off += BLOCK;
             }
-            let non_cont = (!_mm_movemask_epi8(is_cont) as u16).count_ones() as usize;
-            total += non_cont;
-            prev_vb = vb;
-            off += BLOCK;
+            cont += sum_bytes(acc);
         }
+        let total = off - cont;
         let start = super::utf8_rollback(hay, off);
         (start, total - usize::from(start < off))
     }
@@ -1837,29 +2045,35 @@ mod sse2 {
         let mut last_mask = 0u32;
         let (blocks, _) = hay.as_chunks::<BLOCK>();
 
-        for b in blocks {
-            let v = load(b);
-            let vb = _mm_xor_si128(v, bias);
-            let is_cont = _mm_cmpgt_epi8(cm64, v);
-            let vb1 = _mm_or_si128(_mm_slli_si128::<1>(vb), _mm_srli_si128::<15>(prev_vb));
-            let vb2 = _mm_or_si128(_mm_slli_si128::<2>(vb), _mm_srli_si128::<14>(prev_vb));
-            let vb3 = _mm_or_si128(_mm_slli_si128::<3>(vb), _mm_srli_si128::<13>(prev_vb));
-            let exp = _mm_or_si128(
-                _mm_or_si128(_mm_cmpgt_epi8(vb1, c63), _mm_cmpgt_epi8(vb2, c95)),
-                _mm_cmpgt_epi8(vb3, c111),
-            );
-            let bad = _mm_or_si128(_mm_cmpgt_epi8(vb, c116), _mm_cmpeq_epi8(v, stop_v));
-            let err = _mm_or_si128(bad, _mm_xor_si128(is_cont, exp));
-            if _mm_movemask_epi8(err) != 0 {
-                break;
+        'outer: for group in blocks.chunks(255) {
+            let mut acc = _mm_setzero_si128();
+            for b in group {
+                let v = load(b);
+                let vb = _mm_xor_si128(v, bias);
+                let is_cont = _mm_cmpgt_epi8(cm64, v);
+                let vb1 = _mm_or_si128(_mm_slli_si128::<1>(vb), _mm_srli_si128::<15>(prev_vb));
+                let vb2 = _mm_or_si128(_mm_slli_si128::<2>(vb), _mm_srli_si128::<14>(prev_vb));
+                let vb3 = _mm_or_si128(_mm_slli_si128::<3>(vb), _mm_srli_si128::<13>(prev_vb));
+                let exp = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpgt_epi8(vb1, c63), _mm_cmpgt_epi8(vb2, c95)),
+                    _mm_cmpgt_epi8(vb3, c111),
+                );
+                let bad = _mm_or_si128(_mm_cmpgt_epi8(vb, c116), _mm_cmpeq_epi8(v, stop_v));
+                let err = _mm_or_si128(bad, _mm_xor_si128(is_cont, exp));
+                if _mm_movemask_epi8(err) != 0 {
+                    times += sum_bytes(acc);
+                    break 'outer;
+                }
+                let eq = _mm_cmpeq_epi8(v, target);
+                acc = _mm_sub_epi8(acc, eq);
+                let m = _mm_movemask_epi8(eq) as u32;
+                let has = m != 0;
+                last_block = if has { off } else { last_block };
+                last_mask = if has { m } else { last_mask };
+                prev_vb = vb;
+                off += BLOCK;
             }
-            let m = _mm_movemask_epi8(_mm_cmpeq_epi8(v, target)) as u32;
-            times += m.count_ones() as usize;
-            let has = m != 0;
-            last_block = if has { off } else { last_block };
-            last_mask = if has { m } else { last_mask };
-            prev_vb = vb;
-            off += BLOCK;
+            times += sum_bytes(acc);
         }
         let start = super::utf8_rollback(hay, off);
         if start < off && hay[start] == c {
@@ -1943,7 +2157,72 @@ mod ssse3 {
         _mm_movemask_epi8(m) as u32
     }
 
-    super::finders!("ssse3");
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn sum_bytes(acc: __m128i) -> usize {
+        let sad = _mm_sad_epu8(acc, _mm_setzero_si128());
+        let hi = _mm_unpackhi_epi64(sad, sad);
+        let sum = _mm_add_epi64(sad, hi);
+        _mm_cvtsi128_si32(sum) as u32 as usize
+    }
+
+    /// `hay` is not shorter than a block.
+    #[target_feature(enable = "ssse3")]
+    pub(super) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
+        macro_rules! scan {
+            ($members:expr) => {{
+                let members = $members;
+                let (blocks, _) = hay.as_chunks::<BLOCK>();
+                for (i, b) in blocks.iter().enumerate() {
+                    let m = members(b);
+                    if m != 0 {
+                        return Some(i * BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                    }
+                }
+                if blocks.len() * BLOCK < hay.len() {
+                    let m = members(hay.last_chunk()?);
+                    if m != 0 {
+                        return Some(hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                    }
+                }
+                None
+            }};
+        }
+
+        if set[4..8] == [0; 4] {
+            let w = [set[0] as i32, set[1] as i32, set[2] as i32, set[3] as i32];
+            let ascii = _mm_setr_epi32(w[0], w[1], w[2], w[3]);
+            let bits = _mm_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+            let (row_mask, low, top) = (_mm_set1_epi8(15), _mm_set1_epi8(7), _mm_set1_epi8(-128));
+            scan!(|b: &[u8; BLOCK]| {
+                let v = load(b);
+                let row = _mm_or_si128(
+                    _mm_and_si128(_mm_srli_epi16::<3>(v), row_mask),
+                    _mm_and_si128(v, top),
+                );
+                let row = _mm_shuffle_epi8(ascii, row);
+                let bit = _mm_shuffle_epi8(bits, _mm_and_si128(v, low));
+                mask(_mm_cmpeq_epi8(_mm_and_si128(row, bit), bit))
+            })
+        } else if set[4..8] == [!0; 4] {
+            let w = [set[0] as i32, set[1] as i32, set[2] as i32, set[3] as i32];
+            let ascii = _mm_setr_epi32(w[0], w[1], w[2], w[3]);
+            let bits = _mm_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+            let (row_mask, low) = (_mm_set1_epi8(15), _mm_set1_epi8(7));
+            scan!(|b: &[u8; BLOCK]| {
+                let v = load(b);
+                let row = _mm_shuffle_epi8(ascii, _mm_and_si128(_mm_srli_epi16::<3>(v), row_mask));
+                let bit = _mm_shuffle_epi8(bits, _mm_and_si128(v, low));
+                let eq = _mm_cmpeq_epi8(_mm_and_si128(row, bit), bit);
+                mask(_mm_or_si128(eq, v))
+            })
+        } else {
+            let set = Set::new(set);
+            scan!(|b: &[u8; BLOCK]| mask(set.members(load(b))))
+        }
+    }
+
+    super::finders_rest!("ssse3");
 
     #[target_feature(enable = "ssse3")]
     pub(super) fn scan_utf8_set(hay: &[u8], stop: &BitSet) -> (usize, usize) {
@@ -1957,31 +2236,36 @@ mod ssse3 {
 
         let mut prev_vb = bias;
         let mut off = 0usize;
-        let mut total = 0usize;
+        let mut cont = 0usize;
         let (blocks, _) = hay.as_chunks::<BLOCK>();
 
-        for b in blocks {
-            let v = load(b);
-            let vb = _mm_xor_si128(v, bias);
-            let is_cont = _mm_cmpgt_epi8(cm64, v);
-            let vb1 = _mm_alignr_epi8::<15>(vb, prev_vb);
-            let vb2 = _mm_alignr_epi8::<14>(vb, prev_vb);
-            let vb3 = _mm_alignr_epi8::<13>(vb, prev_vb);
-            let exp = _mm_or_si128(
-                _mm_or_si128(_mm_cmpgt_epi8(vb1, c63), _mm_cmpgt_epi8(vb2, c95)),
-                _mm_cmpgt_epi8(vb3, c111),
-            );
-            let in_stop = _mm_andnot_si128(is_cont, set.members(v));
-            let bad = _mm_or_si128(_mm_cmpgt_epi8(vb, c116), in_stop);
-            let err = _mm_or_si128(bad, _mm_xor_si128(is_cont, exp));
-            if _mm_movemask_epi8(err) != 0 {
-                break;
+        'outer: for group in blocks.chunks(255) {
+            let mut acc = _mm_setzero_si128();
+            for b in group {
+                let v = load(b);
+                let vb = _mm_xor_si128(v, bias);
+                let is_cont = _mm_cmpgt_epi8(cm64, v);
+                let vb1 = _mm_alignr_epi8::<15>(vb, prev_vb);
+                let vb2 = _mm_alignr_epi8::<14>(vb, prev_vb);
+                let vb3 = _mm_alignr_epi8::<13>(vb, prev_vb);
+                let exp = _mm_or_si128(
+                    _mm_or_si128(_mm_cmpgt_epi8(vb1, c63), _mm_cmpgt_epi8(vb2, c95)),
+                    _mm_cmpgt_epi8(vb3, c111),
+                );
+                let in_stop = _mm_andnot_si128(is_cont, set.members(v));
+                let bad = _mm_or_si128(_mm_cmpgt_epi8(vb, c116), in_stop);
+                let err = _mm_or_si128(bad, _mm_xor_si128(is_cont, exp));
+                if _mm_movemask_epi8(err) != 0 {
+                    cont += sum_bytes(acc);
+                    break 'outer;
+                }
+                acc = _mm_sub_epi8(acc, is_cont);
+                prev_vb = vb;
+                off += BLOCK;
             }
-            let non_cont = (!_mm_movemask_epi8(is_cont) as u16).count_ones() as usize;
-            total += non_cont;
-            prev_vb = vb;
-            off += BLOCK;
+            cont += sum_bytes(acc);
         }
+        let total = off - cont;
         let start = super::utf8_rollback(hay, off);
         (start, total - usize::from(start < off))
     }
@@ -2002,7 +2286,106 @@ mod avx2 {
         unsafe { _mm256_loadu_si256(b.as_ptr().cast()) }
     }
 
-    super::find_two_with!("avx2", _mm256_set1_epi8, |x, y, a, b| {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn sum_bytes(acc: __m256i) -> usize {
+        let sad = _mm256_sad_epu8(acc, _mm256_setzero_si256());
+        let lo = _mm256_castsi256_si128(sad);
+        let hi = _mm256_extracti128_si256::<1>(sad);
+        let sum128 = _mm_add_epi64(lo, hi);
+        let sum64 = _mm_add_epi64(sum128, _mm_unpackhi_epi64(sum128, sum128));
+        _mm_cvtsi128_si32(sum64) as u32 as usize
+    }
+
+    /// As `find_two_by_words`; the slices are not shorter than a block.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn find_two(
+        a: u8,
+        b: u8,
+        at_a: &[u8],
+        at_b: &[u8],
+        is_at: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let (a, b) = (_mm256_set1_epi8(a as i8), _mm256_set1_epi8(b as i8));
+        let look = |p: usize, mut m: u32| {
+            while m != 0 {
+                let p = p + m.trailing_zeros() as usize;
+                if is_at(p) {
+                    return Some(p);
+                }
+                m &= m - 1;
+            }
+            None
+        };
+        let m0 = _mm256_movemask_epi8(_mm256_and_si256(
+            _mm256_cmpeq_epi8(load(at_a.first_chunk()?), a),
+            _mm256_cmpeq_epi8(load(at_b.first_chunk()?), b),
+        )) as u32;
+        if m0 != 0 {
+            if let Some(found) = look(0, m0) {
+                return Some(found);
+            }
+        }
+        let (all_a, _) = at_a[BLOCK..].as_chunks::<BLOCK>();
+        let (all_b, _) = at_b[BLOCK..].as_chunks::<BLOCK>();
+        let (quads_a, tail_a) = all_a.as_chunks::<4>();
+        let (quads_b, tail_b) = all_b.as_chunks::<4>();
+        let mut off = BLOCK;
+        for ([x0, x1, x2, x3], [y0, y1, y2, y3]) in quads_a.iter().zip(quads_b) {
+            let e0 = _mm256_and_si256(
+                _mm256_cmpeq_epi8(load(x0), a),
+                _mm256_cmpeq_epi8(load(y0), b),
+            );
+            let e1 = _mm256_and_si256(
+                _mm256_cmpeq_epi8(load(x1), a),
+                _mm256_cmpeq_epi8(load(y1), b),
+            );
+            let e2 = _mm256_and_si256(
+                _mm256_cmpeq_epi8(load(x2), a),
+                _mm256_cmpeq_epi8(load(y2), b),
+            );
+            let e3 = _mm256_and_si256(
+                _mm256_cmpeq_epi8(load(x3), a),
+                _mm256_cmpeq_epi8(load(y3), b),
+            );
+            let any = _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_or_si256(e2, e3));
+            if _mm256_movemask_epi8(any) != 0 {
+                for (k, e) in [e0, e1, e2, e3].into_iter().enumerate() {
+                    let m = _mm256_movemask_epi8(e) as u32;
+                    if m != 0 {
+                        if let Some(found) = look(off + k * BLOCK, m) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            off += 4 * BLOCK;
+        }
+        for (x, y) in tail_a.iter().zip(tail_b) {
+            let m = _mm256_movemask_epi8(_mm256_and_si256(
+                _mm256_cmpeq_epi8(load(x), a),
+                _mm256_cmpeq_epi8(load(y), b),
+            )) as u32;
+            if m != 0 {
+                if let Some(found) = look(off, m) {
+                    return Some(found);
+                }
+            }
+            off += BLOCK;
+        }
+        if off < at_a.len() {
+            return look(
+                at_a.len() - BLOCK,
+                _mm256_movemask_epi8(_mm256_and_si256(
+                    _mm256_cmpeq_epi8(load(at_a.last_chunk()?), a),
+                    _mm256_cmpeq_epi8(load(at_b.last_chunk()?), b),
+                )) as u32,
+            );
+        }
+        None
+    }
+
+    super::rfind_two_with!("avx2", _mm256_set1_epi8, |x, y, a, b| {
         _mm256_movemask_epi8(_mm256_and_si256(
             _mm256_cmpeq_epi8(load(x), a),
             _mm256_cmpeq_epi8(load(y), b),
@@ -2059,38 +2442,178 @@ mod avx2 {
         _mm256_movemask_epi8(m) as u32
     }
 
-    super::finders!("avx2");
+    /// `hay` is not shorter than a block.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
+        macro_rules! scan {
+            ($members:expr) => {{
+                let members = $members;
+                let m0 = mask(members(load(hay.first_chunk()?)));
+                if m0 != 0 {
+                    return Some(m0.trailing_zeros() as usize / PER_BYTE);
+                }
+                let (all_blocks, _) = hay[BLOCK..].as_chunks::<BLOCK>();
+                let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
+                let mut off = BLOCK;
+                for [b0, b1, b2, b3] in quads {
+                    let e0 = members(load(b0));
+                    let e1 = members(load(b1));
+                    let e2 = members(load(b2));
+                    let e3 = members(load(b3));
+                    let any = _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_or_si256(e2, e3));
+                    if _mm256_movemask_epi8(any) != 0 {
+                        for (k, e) in [e0, e1, e2, e3].into_iter().enumerate() {
+                            let m = mask(e);
+                            if m != 0 {
+                                return Some(
+                                    off + k * BLOCK + m.trailing_zeros() as usize / PER_BYTE,
+                                );
+                            }
+                        }
+                    }
+                    off += 4 * BLOCK;
+                }
+                for b in tail_blocks {
+                    let m = mask(members(load(b)));
+                    if m != 0 {
+                        return Some(off + m.trailing_zeros() as usize / PER_BYTE);
+                    }
+                    off += BLOCK;
+                }
+                if off < hay.len() {
+                    let m = mask(members(load(hay.last_chunk()?)));
+                    if m != 0 {
+                        return Some(hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                    }
+                }
+                None
+            }};
+        }
+
+        if set[4..8] == [0; 4] {
+            let w = [set[0] as i32, set[1] as i32, set[2] as i32, set[3] as i32];
+            let ascii = _mm256_broadcastsi128_si256(_mm_setr_epi32(w[0], w[1], w[2], w[3]));
+            let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+            let (row_mask, low, top) = (
+                _mm256_set1_epi8(15),
+                _mm256_set1_epi8(7),
+                _mm256_set1_epi8(-128),
+            );
+            scan!(|v: __m256i| {
+                let row = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16::<3>(v), row_mask),
+                    _mm256_and_si256(v, top),
+                );
+                let row = _mm256_shuffle_epi8(ascii, row);
+                let bit = _mm256_shuffle_epi8(bits, _mm256_and_si256(v, low));
+                _mm256_cmpeq_epi8(_mm256_and_si256(row, bit), bit)
+            })
+        } else if set[4..8] == [!0; 4] {
+            let w = [set[0] as i32, set[1] as i32, set[2] as i32, set[3] as i32];
+            let ascii = _mm256_broadcastsi128_si256(_mm_setr_epi32(w[0], w[1], w[2], w[3]));
+            let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+            let (row_mask, low) = (_mm256_set1_epi8(15), _mm256_set1_epi8(7));
+            scan!(|v: __m256i| {
+                let row = _mm256_shuffle_epi8(
+                    ascii,
+                    _mm256_and_si256(_mm256_srli_epi16::<3>(v), row_mask),
+                );
+                let bit = _mm256_shuffle_epi8(bits, _mm256_and_si256(v, low));
+                let eq = _mm256_cmpeq_epi8(_mm256_and_si256(row, bit), bit);
+                _mm256_or_si256(eq, v)
+            })
+        } else {
+            let set = Set::new(set);
+            scan!(|v: __m256i| set.members(v))
+        }
+    }
+
+    super::finders_rest!("avx2");
 
     #[target_feature(enable = "avx2")]
     pub(super) fn find_byte(c: u8, hay: &[u8]) -> Option<usize> {
         let target = _mm256_set1_epi8(c as i8);
-        let found =
-            |b: &[u8; BLOCK]| _mm256_movemask_epi8(_mm256_cmpeq_epi8(load(b), target)) as u32;
-        let (blocks, _) = hay.as_chunks::<BLOCK>();
-        for (i, b) in blocks.iter().enumerate() {
-            let m = found(b);
+        let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(load(hay.first_chunk()?), target)) as u32;
+        if m0 != 0 {
+            return Some(m0.trailing_zeros() as usize);
+        }
+        let (all_blocks, _) = hay[BLOCK..].as_chunks::<BLOCK>();
+        let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
+        let mut off = BLOCK;
+        for [b0, b1, b2, b3] in quads {
+            let e0 = _mm256_cmpeq_epi8(load(b0), target);
+            let e1 = _mm256_cmpeq_epi8(load(b1), target);
+            let e2 = _mm256_cmpeq_epi8(load(b2), target);
+            let e3 = _mm256_cmpeq_epi8(load(b3), target);
+            let any = _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_or_si256(e2, e3));
+            if _mm256_movemask_epi8(any) != 0 {
+                for (k, e) in [e0, e1, e2, e3].into_iter().enumerate() {
+                    let m = _mm256_movemask_epi8(e) as u32;
+                    if m != 0 {
+                        return Some(off + k * BLOCK + m.trailing_zeros() as usize);
+                    }
+                }
+            }
+            off += 4 * BLOCK;
+        }
+        for b in tail_blocks {
+            let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(load(b), target)) as u32;
             if m != 0 {
-                return Some(i * BLOCK + m.trailing_zeros() as usize);
+                return Some(off + m.trailing_zeros() as usize);
+            }
+            off += BLOCK;
+        }
+        if off < hay.len() {
+            let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(load(hay.last_chunk()?), target)) as u32;
+            if m != 0 {
+                return Some(hay.len() - BLOCK + m.trailing_zeros() as usize);
             }
         }
-        let m = found(hay.last_chunk()?);
-        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize)
+        None
     }
 
     #[target_feature(enable = "avx2")]
     pub(super) fn find_not_byte(c: u8, hay: &[u8]) -> Option<usize> {
         let target = _mm256_set1_epi8(c as i8);
-        let found =
-            |b: &[u8; BLOCK]| !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(load(b), target)) as u32);
-        let (blocks, _) = hay.as_chunks::<BLOCK>();
-        for (i, b) in blocks.iter().enumerate() {
-            let m = found(b);
+        let m0 =
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(load(hay.first_chunk()?), target)) as u32);
+        if m0 != 0 {
+            return Some(m0.trailing_zeros() as usize);
+        }
+        let (all_blocks, _) = hay[BLOCK..].as_chunks::<BLOCK>();
+        let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
+        let mut off = BLOCK;
+        for [b0, b1, b2, b3] in quads {
+            let e0 = _mm256_cmpeq_epi8(load(b0), target);
+            let e1 = _mm256_cmpeq_epi8(load(b1), target);
+            let e2 = _mm256_cmpeq_epi8(load(b2), target);
+            let e3 = _mm256_cmpeq_epi8(load(b3), target);
+            let all = _mm256_and_si256(_mm256_and_si256(e0, e1), _mm256_and_si256(e2, e3));
+            if _mm256_movemask_epi8(all) != -1 {
+                for (k, e) in [e0, e1, e2, e3].into_iter().enumerate() {
+                    let m = !(_mm256_movemask_epi8(e) as u32);
+                    if m != 0 {
+                        return Some(off + k * BLOCK + m.trailing_zeros() as usize);
+                    }
+                }
+            }
+            off += 4 * BLOCK;
+        }
+        for b in tail_blocks {
+            let m = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(load(b), target)) as u32);
             if m != 0 {
-                return Some(i * BLOCK + m.trailing_zeros() as usize);
+                return Some(off + m.trailing_zeros() as usize);
+            }
+            off += BLOCK;
+        }
+        if off < hay.len() {
+            let m =
+                !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(load(hay.last_chunk()?), target)) as u32);
+            if m != 0 {
+                return Some(hay.len() - BLOCK + m.trailing_zeros() as usize);
             }
         }
-        let m = found(hay.last_chunk()?);
-        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize)
+        None
     }
 
     #[target_feature(enable = "avx2")]
@@ -2100,36 +2623,60 @@ mod avx2 {
         hay: &[u8],
     ) -> Option<usize> {
         macro_rules! scan {
-            ($found:expr) => {{
-                let found = $found;
-                let (blocks, _) = hay.as_chunks::<BLOCK>();
-                for (i, b) in blocks.iter().enumerate() {
-                    let m = found(b);
+            ($tag:expr) => {{
+                let tag = $tag;
+                let m0 = _mm256_movemask_epi8(tag(load(hay.first_chunk()?))) as u32;
+                if m0 != 0 {
+                    return Some(m0.trailing_zeros() as usize);
+                }
+                let (all_blocks, _) = hay[BLOCK..].as_chunks::<BLOCK>();
+                let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
+                let mut off = BLOCK;
+                for [b0, b1, b2, b3] in quads {
+                    let t0 = tag(load(b0));
+                    let t1 = tag(load(b1));
+                    let t2 = tag(load(b2));
+                    let t3 = tag(load(b3));
+                    let any = _mm256_or_si256(_mm256_or_si256(t0, t1), _mm256_or_si256(t2, t3));
+                    if _mm256_movemask_epi8(any) != 0 {
+                        for (k, t) in [t0, t1, t2, t3].into_iter().enumerate() {
+                            let m = _mm256_movemask_epi8(t) as u32;
+                            if m != 0 {
+                                return Some(off + k * BLOCK + m.trailing_zeros() as usize);
+                            }
+                        }
+                    }
+                    off += 4 * BLOCK;
+                }
+                for b in tail_blocks {
+                    let m = _mm256_movemask_epi8(tag(load(b))) as u32;
                     if m != 0 {
-                        return Some(i * BLOCK + m.trailing_zeros() as usize);
+                        return Some(off + m.trailing_zeros() as usize);
+                    }
+                    off += BLOCK;
+                }
+                if off < hay.len() {
+                    let m = _mm256_movemask_epi8(tag(load(hay.last_chunk()?))) as u32;
+                    if m != 0 {
+                        return Some(hay.len() - BLOCK + m.trailing_zeros() as usize);
                     }
                 }
-                let m = found(hay.last_chunk()?);
-                (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize)
+                None
             }};
         }
         match (c1, c2) {
-            (None, _) => scan!(|b: &[u8; BLOCK]| _mm256_movemask_epi8(load(b)) as u32),
+            (None, _) => scan!(|v: __m256i| v),
             (Some(a), None) => {
                 let va = _mm256_set1_epi8(a as i8);
-                scan!(|b: &[u8; BLOCK]| {
-                    let v = load(b);
-                    _mm256_movemask_epi8(_mm256_or_si256(v, _mm256_cmpeq_epi8(v, va))) as u32
-                })
+                scan!(|v: __m256i| _mm256_or_si256(v, _mm256_cmpeq_epi8(v, va)))
             }
             (Some(a), Some(c)) => {
                 let (va, vc) = (_mm256_set1_epi8(a as i8), _mm256_set1_epi8(c as i8));
-                scan!(|b: &[u8; BLOCK]| {
-                    let v = load(b);
-                    _mm256_movemask_epi8(_mm256_or_si256(
+                scan!(|v: __m256i| {
+                    _mm256_or_si256(
                         _mm256_or_si256(v, _mm256_cmpeq_epi8(v, va)),
                         _mm256_cmpeq_epi8(v, vc),
-                    )) as u32
+                    )
                 })
             }
         }
@@ -2160,13 +2707,18 @@ mod avx2 {
         let mut last_block = 0usize;
         let mut last_mask = 0u32;
 
-        for b in blocks {
-            let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(load(b), target)) as u32;
-            total += m.count_ones() as usize;
-            let has = m != 0;
-            last_block = if has { off } else { last_block };
-            last_mask = if has { m } else { last_mask };
-            off += BLOCK;
+        for group in blocks.chunks(255) {
+            let mut acc = _mm256_setzero_si256();
+            for b in group {
+                let eq = _mm256_cmpeq_epi8(load(b), target);
+                acc = _mm256_sub_epi8(acc, eq);
+                let m = _mm256_movemask_epi8(eq) as u32;
+                let has = m != 0;
+                last_block = if has { off } else { last_block };
+                last_mask = if has { m } else { last_mask };
+                off += BLOCK;
+            }
+            total += sum_bytes(acc);
         }
         let mut last = (last_mask != 0).then(|| last_block + last_mask.ilog2() as usize);
         for (i, &b) in tail.iter().enumerate() {
@@ -2190,31 +2742,37 @@ mod avx2 {
 
         let mut prev_vb = bias;
         let mut off = 0usize;
-        let mut total = 0usize;
+        let mut cont = 0usize;
         let (blocks, _) = hay.as_chunks::<BLOCK>();
 
-        for b in blocks {
-            let v = load(b);
-            let vb = _mm256_xor_si256(v, bias);
-            let is_cont = _mm256_cmpgt_epi8(cm64, v);
-            let bridge = _mm256_permute2x128_si256::<0x21>(prev_vb, vb);
-            let vb1 = _mm256_alignr_epi8::<15>(vb, bridge);
-            let vb2 = _mm256_alignr_epi8::<14>(vb, bridge);
-            let vb3 = _mm256_alignr_epi8::<13>(vb, bridge);
-            let exp = _mm256_or_si256(
-                _mm256_or_si256(_mm256_cmpgt_epi8(vb1, c63), _mm256_cmpgt_epi8(vb2, c95)),
-                _mm256_cmpgt_epi8(vb3, c111),
-            );
-            let bad = _mm256_or_si256(_mm256_cmpgt_epi8(vb, c116), _mm256_cmpeq_epi8(v, stop_v));
-            let err = _mm256_or_si256(bad, _mm256_xor_si256(is_cont, exp));
-            if _mm256_movemask_epi8(err) != 0 {
-                break;
+        'outer: for group in blocks.chunks(255) {
+            let mut acc = _mm256_setzero_si256();
+            for b in group {
+                let v = load(b);
+                let vb = _mm256_xor_si256(v, bias);
+                let is_cont = _mm256_cmpgt_epi8(cm64, v);
+                let bridge = _mm256_permute2x128_si256::<0x21>(prev_vb, vb);
+                let vb1 = _mm256_alignr_epi8::<15>(vb, bridge);
+                let vb2 = _mm256_alignr_epi8::<14>(vb, bridge);
+                let vb3 = _mm256_alignr_epi8::<13>(vb, bridge);
+                let exp = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_cmpgt_epi8(vb1, c63), _mm256_cmpgt_epi8(vb2, c95)),
+                    _mm256_cmpgt_epi8(vb3, c111),
+                );
+                let bad =
+                    _mm256_or_si256(_mm256_cmpgt_epi8(vb, c116), _mm256_cmpeq_epi8(v, stop_v));
+                let err = _mm256_or_si256(bad, _mm256_xor_si256(is_cont, exp));
+                if _mm256_movemask_epi8(err) != 0 {
+                    cont += sum_bytes(acc);
+                    break 'outer;
+                }
+                acc = _mm256_sub_epi8(acc, is_cont);
+                prev_vb = vb;
+                off += BLOCK;
             }
-            let non_cont = (!_mm256_movemask_epi8(is_cont) as u32).count_ones() as usize;
-            total += non_cont;
-            prev_vb = vb;
-            off += BLOCK;
+            cont += sum_bytes(acc);
         }
+        let total = off - cont;
         let start = super::utf8_rollback(hay, off);
         (start, total - usize::from(start < off))
     }
@@ -2232,32 +2790,37 @@ mod avx2 {
 
         let mut prev_vb = bias;
         let mut off = 0usize;
-        let mut total = 0usize;
+        let mut cont = 0usize;
         let (blocks, _) = hay.as_chunks::<BLOCK>();
 
-        for b in blocks {
-            let v = load(b);
-            let vb = _mm256_xor_si256(v, bias);
-            let is_cont = _mm256_cmpgt_epi8(cm64, v);
-            let bridge = _mm256_permute2x128_si256::<0x21>(prev_vb, vb);
-            let vb1 = _mm256_alignr_epi8::<15>(vb, bridge);
-            let vb2 = _mm256_alignr_epi8::<14>(vb, bridge);
-            let vb3 = _mm256_alignr_epi8::<13>(vb, bridge);
-            let exp = _mm256_or_si256(
-                _mm256_or_si256(_mm256_cmpgt_epi8(vb1, c63), _mm256_cmpgt_epi8(vb2, c95)),
-                _mm256_cmpgt_epi8(vb3, c111),
-            );
-            let stop = _mm256_or_si256(_mm256_cmpeq_epi8(v, s1), _mm256_cmpeq_epi8(v, s2));
-            let bad = _mm256_or_si256(_mm256_cmpgt_epi8(vb, c116), stop);
-            let err = _mm256_or_si256(bad, _mm256_xor_si256(is_cont, exp));
-            if _mm256_movemask_epi8(err) != 0 {
-                break;
+        'outer: for group in blocks.chunks(255) {
+            let mut acc = _mm256_setzero_si256();
+            for b in group {
+                let v = load(b);
+                let vb = _mm256_xor_si256(v, bias);
+                let is_cont = _mm256_cmpgt_epi8(cm64, v);
+                let bridge = _mm256_permute2x128_si256::<0x21>(prev_vb, vb);
+                let vb1 = _mm256_alignr_epi8::<15>(vb, bridge);
+                let vb2 = _mm256_alignr_epi8::<14>(vb, bridge);
+                let vb3 = _mm256_alignr_epi8::<13>(vb, bridge);
+                let exp = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_cmpgt_epi8(vb1, c63), _mm256_cmpgt_epi8(vb2, c95)),
+                    _mm256_cmpgt_epi8(vb3, c111),
+                );
+                let stop = _mm256_or_si256(_mm256_cmpeq_epi8(v, s1), _mm256_cmpeq_epi8(v, s2));
+                let bad = _mm256_or_si256(_mm256_cmpgt_epi8(vb, c116), stop);
+                let err = _mm256_or_si256(bad, _mm256_xor_si256(is_cont, exp));
+                if _mm256_movemask_epi8(err) != 0 {
+                    cont += sum_bytes(acc);
+                    break 'outer;
+                }
+                acc = _mm256_sub_epi8(acc, is_cont);
+                prev_vb = vb;
+                off += BLOCK;
             }
-            let non_cont = (!_mm256_movemask_epi8(is_cont) as u32).count_ones() as usize;
-            total += non_cont;
-            prev_vb = vb;
-            off += BLOCK;
+            cont += sum_bytes(acc);
         }
+        let total = off - cont;
         let start = super::utf8_rollback(hay, off);
         (start, total - usize::from(start < off))
     }
@@ -2274,32 +2837,37 @@ mod avx2 {
 
         let mut prev_vb = bias;
         let mut off = 0usize;
-        let mut total = 0usize;
+        let mut cont = 0usize;
         let (blocks, _) = hay.as_chunks::<BLOCK>();
 
-        for b in blocks {
-            let v = load(b);
-            let vb = _mm256_xor_si256(v, bias);
-            let is_cont = _mm256_cmpgt_epi8(cm64, v);
-            let bridge = _mm256_permute2x128_si256::<0x21>(prev_vb, vb);
-            let vb1 = _mm256_alignr_epi8::<15>(vb, bridge);
-            let vb2 = _mm256_alignr_epi8::<14>(vb, bridge);
-            let vb3 = _mm256_alignr_epi8::<13>(vb, bridge);
-            let exp = _mm256_or_si256(
-                _mm256_or_si256(_mm256_cmpgt_epi8(vb1, c63), _mm256_cmpgt_epi8(vb2, c95)),
-                _mm256_cmpgt_epi8(vb3, c111),
-            );
-            let in_stop = _mm256_andnot_si256(is_cont, set.members(v));
-            let bad = _mm256_or_si256(_mm256_cmpgt_epi8(vb, c116), in_stop);
-            let err = _mm256_or_si256(bad, _mm256_xor_si256(is_cont, exp));
-            if _mm256_movemask_epi8(err) != 0 {
-                break;
+        'outer: for group in blocks.chunks(255) {
+            let mut acc = _mm256_setzero_si256();
+            for b in group {
+                let v = load(b);
+                let vb = _mm256_xor_si256(v, bias);
+                let is_cont = _mm256_cmpgt_epi8(cm64, v);
+                let bridge = _mm256_permute2x128_si256::<0x21>(prev_vb, vb);
+                let vb1 = _mm256_alignr_epi8::<15>(vb, bridge);
+                let vb2 = _mm256_alignr_epi8::<14>(vb, bridge);
+                let vb3 = _mm256_alignr_epi8::<13>(vb, bridge);
+                let exp = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_cmpgt_epi8(vb1, c63), _mm256_cmpgt_epi8(vb2, c95)),
+                    _mm256_cmpgt_epi8(vb3, c111),
+                );
+                let in_stop = _mm256_andnot_si256(is_cont, set.members(v));
+                let bad = _mm256_or_si256(_mm256_cmpgt_epi8(vb, c116), in_stop);
+                let err = _mm256_or_si256(bad, _mm256_xor_si256(is_cont, exp));
+                if _mm256_movemask_epi8(err) != 0 {
+                    cont += sum_bytes(acc);
+                    break 'outer;
+                }
+                acc = _mm256_sub_epi8(acc, is_cont);
+                prev_vb = vb;
+                off += BLOCK;
             }
-            let non_cont = (!_mm256_movemask_epi8(is_cont) as u32).count_ones() as usize;
-            total += non_cont;
-            prev_vb = vb;
-            off += BLOCK;
+            cont += sum_bytes(acc);
         }
+        let total = off - cont;
         let start = super::utf8_rollback(hay, off);
         (start, total - usize::from(start < off))
     }
@@ -2326,30 +2894,37 @@ mod avx2 {
         let mut last_mask = 0u32;
         let (blocks, _) = hay.as_chunks::<BLOCK>();
 
-        for b in blocks {
-            let v = load(b);
-            let vb = _mm256_xor_si256(v, bias);
-            let is_cont = _mm256_cmpgt_epi8(cm64, v);
-            let bridge = _mm256_permute2x128_si256::<0x21>(prev_vb, vb);
-            let vb1 = _mm256_alignr_epi8::<15>(vb, bridge);
-            let vb2 = _mm256_alignr_epi8::<14>(vb, bridge);
-            let vb3 = _mm256_alignr_epi8::<13>(vb, bridge);
-            let exp = _mm256_or_si256(
-                _mm256_or_si256(_mm256_cmpgt_epi8(vb1, c63), _mm256_cmpgt_epi8(vb2, c95)),
-                _mm256_cmpgt_epi8(vb3, c111),
-            );
-            let bad = _mm256_or_si256(_mm256_cmpgt_epi8(vb, c116), _mm256_cmpeq_epi8(v, stop_v));
-            let err = _mm256_or_si256(bad, _mm256_xor_si256(is_cont, exp));
-            if _mm256_movemask_epi8(err) != 0 {
-                break;
+        'outer: for group in blocks.chunks(255) {
+            let mut acc = _mm256_setzero_si256();
+            for b in group {
+                let v = load(b);
+                let vb = _mm256_xor_si256(v, bias);
+                let is_cont = _mm256_cmpgt_epi8(cm64, v);
+                let bridge = _mm256_permute2x128_si256::<0x21>(prev_vb, vb);
+                let vb1 = _mm256_alignr_epi8::<15>(vb, bridge);
+                let vb2 = _mm256_alignr_epi8::<14>(vb, bridge);
+                let vb3 = _mm256_alignr_epi8::<13>(vb, bridge);
+                let exp = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_cmpgt_epi8(vb1, c63), _mm256_cmpgt_epi8(vb2, c95)),
+                    _mm256_cmpgt_epi8(vb3, c111),
+                );
+                let bad =
+                    _mm256_or_si256(_mm256_cmpgt_epi8(vb, c116), _mm256_cmpeq_epi8(v, stop_v));
+                let err = _mm256_or_si256(bad, _mm256_xor_si256(is_cont, exp));
+                if _mm256_movemask_epi8(err) != 0 {
+                    times += sum_bytes(acc);
+                    break 'outer;
+                }
+                let eq = _mm256_cmpeq_epi8(v, target);
+                acc = _mm256_sub_epi8(acc, eq);
+                let m = _mm256_movemask_epi8(eq) as u32;
+                let has = m != 0;
+                last_block = if has { off } else { last_block };
+                last_mask = if has { m } else { last_mask };
+                prev_vb = vb;
+                off += BLOCK;
             }
-            let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, target)) as u32;
-            times += m.count_ones() as usize;
-            let has = m != 0;
-            last_block = if has { off } else { last_block };
-            last_mask = if has { m } else { last_mask };
-            prev_vb = vb;
-            off += BLOCK;
+            times += sum_bytes(acc);
         }
         let start = super::utf8_rollback(hay, off);
         if start < off && hay[start] == c {
@@ -2909,5 +3484,177 @@ mod tests {
         );
         s0[1] = 1;
         assert_eq!(up_to_two_ascii(&[s0[0], s0[1], 0, s0[3]]), None);
+    }
+
+    #[test]
+    fn find_special_sets_and_unroll_boundaries() {
+        // ASCII-only (`set[4..8] == [0; 4]`), all-non-ASCII (`set[4..8] == [!0; 4]`), and mixed.
+        let mut ascii_only = BitSet::default();
+        for &b in b"az09\x00\x7f" {
+            bitset_set_bit(&mut ascii_only, u32::from(b));
+        }
+        let mut all_non_ascii = ascii_only;
+        all_non_ascii[4..8].fill(!0);
+        let mut mixed = ascii_only;
+        bitset_set_bit(&mut mixed, 0xc3);
+        bitset_set_bit(&mut mixed, 0xff);
+
+        let sets = [ascii_only, all_non_ascii, mixed];
+        let lens: &[usize] = if cfg!(miri) {
+            &[0, 1, 7, 8, 15, 16, 17, 32]
+        } else {
+            &[
+                0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 79, 80, 81, 127, 128, 129, 159,
+                160, 161, 200,
+            ]
+        };
+        for set in &sets {
+            for &len in lens {
+                let mut hay = alloc::vec![b'x'; len];
+                assert_eq!(find(set, &hay), find_bytewise(set, &hay));
+                for &needle in &[0x00u8, b'a', 0x7f, 0x80, 0xc3, 0xe6, 0xff] {
+                    for &at in &[
+                        0,
+                        1,
+                        7,
+                        8,
+                        15,
+                        16,
+                        31,
+                        32,
+                        63,
+                        64,
+                        79,
+                        80,
+                        127,
+                        128,
+                        159,
+                        160,
+                        len.saturating_sub(1),
+                    ] {
+                        if at < len {
+                            hay.fill(b'x');
+                            hay[at] = needle;
+                            let want = find_bytewise(set, &hay);
+                            assert_eq!(
+                                find(set, &hay),
+                                want,
+                                "len={len} at={at} needle={needle:#x}"
+                            );
+                            #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+                            if x86::level() >= x86::SSSE3 && hay.len() >= ssse3::BLOCK {
+                                #[allow(unsafe_code)]
+                                // SAFETY: the processor has SSSE3.
+                                let got = unsafe { ssse3::find(set, &hay) };
+                                assert_eq!(got, want, "ssse3 len={len} at={at} needle={needle:#x}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn swar_and_eq_same_len_and_sad_flushes() {
+        // 8..16 byte SWAR paths for `find_byte`, `find_not_byte`, `find_non_ascii_or_bytes`.
+        for len in 8..16 {
+            for &c in &[0u8, b'a', 0x7f, 0x80, 0xff] {
+                let mut hay = alloc::vec![c ^ 0x55; len];
+                assert_eq!(find_byte(c, &hay), None);
+                assert_eq!(find_byte_swar(c, &hay), None);
+                for at in 0..len {
+                    hay.fill(c ^ 0x55);
+                    hay[at] = c;
+                    assert_eq!(find_byte(c, &hay), Some(at));
+                    assert_eq!(find_byte_swar(c, &hay), Some(at));
+                }
+                hay.fill(c);
+                assert_eq!(find_not_byte(c, &hay), None);
+                assert_eq!(find_not_byte_swar(c, &hay), None);
+                for at in 0..len {
+                    hay.fill(c);
+                    hay[at] = c ^ 0x55;
+                    assert_eq!(find_not_byte(c, &hay), Some(at));
+                    assert_eq!(find_not_byte_swar(c, &hay), Some(at));
+                }
+            }
+            for (c1, c2) in [(None, None), (Some(0), None), (Some(b'\n'), Some(0x7f))] {
+                let mut hay = alloc::vec![b'x'; len];
+                assert_eq!(find_non_ascii_or_bytes(c1, c2, &hay), None);
+                for &needle in &[0u8, b'\n', 0x7f, 0x80, 0xff] {
+                    for at in 0..len {
+                        hay.fill(b'x');
+                        hay[at] = needle;
+                        let want = find_non_ascii_or_bytes_bytewise(c1, c2, &hay);
+                        assert_eq!(find_non_ascii_or_bytes(c1, c2, &hay), want);
+                        assert_eq!(find_non_ascii_or_bytes_swar(c1, c2, &hay), want);
+                    }
+                }
+            }
+        }
+
+        // `eq_same_len` for lengths 0..=40.
+        for len in 0..=40 {
+            let a: Vec<u8> = (0..len).map(|i| (i * 37 + 1) as u8).collect();
+            let mut b = a.clone();
+            assert!(eq_same_len(&a, &b));
+            for i in 0..len {
+                b[i] ^= 1;
+                assert!(!eq_same_len(&a, &b), "len={len} i={i}");
+                b[i] ^= 1;
+            }
+        }
+
+        // > 8160-byte inputs to force 255-block SAD accumulator flushes on SSE2, SSSE3, AVX2, NEON.
+        if !cfg!(miri) {
+            let mut big = "あ漢é😀x".repeat(1200).into_bytes();
+            assert!(big.len() > 255 * 32 + 100);
+            let (n, last) = count_and_last_byte(0xe6, &big);
+            assert_eq!((n, last), count_and_last_byte_bytewise(0xe6, &big));
+            let (done, chars) = scan_utf8_any(&big, Some(b'\n'));
+            assert!(done > 8160);
+            assert_eq!(
+                chars,
+                core::str::from_utf8(&big[..done]).unwrap().chars().count()
+            );
+            let mut s3 = BitSet::default();
+            for &b in b"\nzq" {
+                bitset_set_bit(&mut s3, u32::from(b));
+            }
+            let (sdone, schars) = scan_utf8_set(&big, &s3);
+            assert_eq!((sdone, schars), (done, chars));
+            let (pdone, pcnt, plast) = scan_utf8_peek(&big, 0xe6, Some(b'\n'));
+            assert_eq!(pdone, done);
+            assert_eq!(
+                (pcnt, plast),
+                count_and_last_byte_bytewise(0xe6, &big[..pdone])
+            );
+
+            // Early break inside the second 255-block group after flush.
+            big[8500] = b'\n';
+            let (done2, chars2) = scan_utf8_any(&big, Some(b'\n'));
+            assert!(done2 <= 8500 && done2 > 8160);
+            assert_eq!(
+                chars2,
+                core::str::from_utf8(&big[..done2]).unwrap().chars().count()
+            );
+            let (pdone2, pcnt2, plast2) = scan_utf8_peek(&big, 0xe6, Some(b'\n'));
+            assert_eq!(pdone2, done2);
+            assert_eq!(
+                (pcnt2, plast2),
+                count_and_last_byte_bytewise(0xe6, &big[..pdone2])
+            );
+            let (sdone2, schars2) = scan_utf8_set(&big, &s3);
+            assert_eq!((sdone2, schars2), (done2, chars2));
+
+            // Explicit `find_exact` across block-0, quad, tail, and last_chunk boundaries.
+            let target = b"needle12";
+            for &at in &[0usize, 1, 15, 16, 31, 32, 63, 64, 127, 128, 160, 190] {
+                let mut hay = alloc::vec![b'.'; 200];
+                hay[at..at + target.len()].copy_from_slice(target);
+                assert_eq!(find_exact(target, (0, 7), &hay), Some(at), "at={at}");
+            }
+        }
     }
 }

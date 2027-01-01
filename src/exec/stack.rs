@@ -19,6 +19,10 @@ pub(super) const STK_ALT_RUN_CHARS: u32 = 0x1000 | STK_ALT_RUN;
 /// Not one of C's: `a` dead `ALT`s that each fail in 1 backtrack with no side effects. `c` is
 /// `Now::extra` before this entry.
 pub(super) const STK_ALT_DEAD: u32 = 0x2000 | STK_ALT_RUN;
+/// Not one of C's: `zid + 1` `ALT`s for `AnyChar(Ml)StarPeekNext` / `PushIfPeekNextLoop`, each at
+/// an occurrence of needle byte `(kind >> 16) as u8` in `str[c..b]` (with `Now::extra == 0` below
+/// it). `a` is the target bytecode address.
+pub(super) const STK_ALT_PEEK: u32 = 0x4000 | STK_ALT_RUN;
 pub(super) const STK_MEM_START: u32 = 0x0010;
 pub(super) const STK_MEM_END: u32 = 0x8030;
 pub(super) const STK_REPEAT_INC: u32 = 0x0040;
