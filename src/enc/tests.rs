@@ -164,7 +164,7 @@ fn case_fold_codes_fit_their_array() {
     // Every code point, and every multi-character folding as a string; the array is indexed
     // directly, so an overflow would panic.
     let mut strings: Vec<Vec<u32>> = Vec::new();
-    U.apply_all_case_fold(DEFAULT, &mut |from, to| {
+    U.apply_all_case_fold(DEFAULT, |from, to| {
         strings.push([from].to_vec());
         strings.push(to.to_vec());
         0
@@ -182,7 +182,7 @@ fn case_fold_codes_fit_their_array() {
 #[test]
 fn apply_all_case_fold_stops_on_request() {
     let mut n = 0;
-    let r = U.apply_all_case_fold(DEFAULT, &mut |_, _| {
+    let r = U.apply_all_case_fold(DEFAULT, |_, _| {
         n += 1;
         if n == 3 {
             7
@@ -326,4 +326,96 @@ fn lead_bytes_are_those_found_one_by_one() {
             "{list:x?}"
         );
     }
+}
+
+#[test]
+fn case_fold_codes_handles_long_s_and_overlong_utf8() {
+    // 's' followed by U+017F (long s) folds to "ss" (FOLDS2).
+    let long_s = "s\u{017f}";
+    let res = codes(U, DEFAULT, long_s);
+    assert!(res.contains(&(3, [0xdf].to_vec())), "{res:?}");
+    assert!(res.contains(&(3, [0x73, 0x73].to_vec())), "{res:?}");
+
+    // Overlong UTF-8 for 'A' ([0xc1, 0x81]) must still report byte_len == 2.
+    let mut items = CaseFoldCodeItems::default();
+    let overlong_a = [0xc1, 0x81];
+    let n = U.get_case_fold_codes_by_str(DEFAULT, &overlong_a, 0, overlong_a.len(), &mut items);
+    assert_eq!(n, 1);
+    assert_eq!(items[0].byte_len, 2);
+    assert_eq!(items[0].code[0], u32::from(b'a'));
+}
+
+#[test]
+fn property_names_preserve_overlong_utf8_and_embedded_nul() {
+    // Overlong UTF-8 for 'A' ([0xc1, 0x81]) in "Alpha" decodes to 'A' in C.
+    assert_eq!(
+        prop(U, &[0xc1, 0x81, b'l', b'p', b'h', b'a']),
+        ONIGENC_CTYPE_ALPHA as i32
+    );
+    // Overlong UTF-8 for space ([0xc0, 0xa0]) is stripped like ASCII space.
+    assert_eq!(
+        prop(U, &[0xc0, 0xa0, b'A', b'l', b'p', b'h', b'a']),
+        ONIGENC_CTYPE_ALPHA as i32
+    );
+}
+
+#[test]
+fn is_valid_mbc_string_swar_edge_cases() {
+    // Pure ASCII across all lengths 0..32
+    for len in 0..32 {
+        let s = alloc::vec![b'a'; len];
+        assert!(U.is_valid_mbc_string(&s, 0, len));
+    }
+    // Mixed ASCII + multibyte at all alignments
+    for prefix in 0..16 {
+        let mut s = alloc::vec![b'x'; prefix];
+        s.extend_from_slice("é€😀".as_bytes());
+        s.extend_from_slice(&alloc::vec![b'y'; 17]);
+        assert!(U.is_valid_mbc_string(&s, 0, s.len()));
+        // Stray continuation byte anywhere is invalid
+        let mut bad = s.clone();
+        bad[prefix] = 0x80;
+        assert!(!U.is_valid_mbc_string(&bad, 0, bad.len()));
+    }
+    // Overlong UTF-8 and 0xf5..=0xff are accepted as in Oniguruma C
+    assert!(U.is_valid_mbc_string(&[0xc0, 0x80], 0, 2));
+    assert!(U.is_valid_mbc_string(&[0xf5, 0xff], 0, 2));
+    // Truncated 4-byte sequence is invalid
+    assert!(!U.is_valid_mbc_string(&[0xf0, 0x9f, 0x98], 0, 3));
+}
+
+#[test]
+fn step_and_strlen_edge_cases() {
+    let s = "aé€😀b".as_bytes();
+    assert_eq!(onigenc_strlen(U, s, 0, s.len()), 5);
+    assert_eq!(onigenc_strlen(A, b"abcdef", 1, 5), 4);
+    assert_eq!(onigenc_step(A, b"abcdef", 1, 5, 4), Some(5));
+    assert_eq!(onigenc_step(A, b"abcdef", 1, 5, 5), None);
+    assert_eq!(onigenc_step(A, b"abcdef", 1, 5, 0), Some(1));
+    assert_eq!(onigenc_step_back(A, b"abcdef", 1, 5, 4), Some(1));
+    assert_eq!(onigenc_step_back(A, b"abcdef", 1, 5, 5), None);
+    assert_eq!(onigenc_step_back(A, b"abcdef", 1, 5, 0), Some(5));
+    assert_eq!(onigenc_step_back(U, s, 0, s.len(), 5), Some(0));
+    assert_eq!(onigenc_step_back(U, s, 0, s.len(), 6), None);
+    assert_eq!(onigenc_step(U, s, 0, s.len(), 5), Some(s.len()));
+    assert_eq!(onigenc_step(U, s, 0, s.len(), 6), None);
+}
+
+#[test]
+fn ranges_contains_large_and_static() {
+    // n > 8 triggers the AtomicU32 cache path
+    let mut big = alloc::vec![20u32];
+    for i in 0..20u32 {
+        big.push(i * 10 + 1);
+        big.push(i * 10 + 5);
+    }
+    let ranges = Ranges::from(&big[..]);
+    for a in 0..210u32 {
+        assert_eq!(ranges.contains(a), onig_is_in_code_range(&big, a), "{a}");
+    }
+    // Static Ranges
+    let digit = Ranges::from_static(unicode::ctype_mb_static(ONIGENC_CTYPE_DIGIT).unwrap());
+    assert!(digit.contains(0x0660));
+    assert!(!digit.contains(0x0030));
+    assert!(!digit.contains(0x065f));
 }

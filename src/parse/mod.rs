@@ -17,7 +17,7 @@ mod token;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ops::Deref;
+use core::ops::{Deref, Index, IndexMut};
 
 use crate::bytes::Groups;
 use crate::enc::Encoding;
@@ -142,11 +142,88 @@ pub fn onig_reg_init(
     })
 }
 
+/// `SCANENV_MEMENV_SIZE`: number of capture group entries kept inline before spilling to heap.
+const SCANENV_MEMENV_SIZE: usize = 8;
+
 /// `MemEnv`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MemEnv {
     pub mem_node: Option<NodeId>,
     pub empty_repeat_node: Option<NodeId>,
+}
+
+/// C's `mem_env_static[8]` + `mem_env_dynamic`: zero heap allocation for up to 7 capture groups.
+#[derive(Debug, Clone)]
+pub struct MemEnvs {
+    len: usize,
+    inline: [MemEnv; SCANENV_MEMENV_SIZE],
+    overflow: Vec<MemEnv>,
+}
+
+impl MemEnvs {
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            inline: [MemEnv {
+                mem_node: None,
+                empty_repeat_node: None,
+            }; SCANENV_MEMENV_SIZE],
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<&MemEnv> {
+        if i >= self.len {
+            None
+        } else if i < SCANENV_MEMENV_SIZE {
+            Some(&self.inline[i])
+        } else {
+            self.overflow.get(i - SCANENV_MEMENV_SIZE)
+        }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut MemEnv> {
+        if i >= self.len {
+            None
+        } else if i < SCANENV_MEMENV_SIZE {
+            Some(&mut self.inline[i])
+        } else {
+            self.overflow.get_mut(i - SCANENV_MEMENV_SIZE)
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, val: MemEnv) {
+        if self.len < SCANENV_MEMENV_SIZE {
+            self.inline[self.len] = val;
+        } else {
+            self.overflow.push(val);
+        }
+        self.len += 1;
+    }
+}
+
+impl Index<usize> for MemEnvs {
+    type Output = MemEnv;
+
+    #[inline]
+    fn index(&self, i: usize) -> &MemEnv {
+        self.get(i).expect("mem_env index out of bounds")
+    }
+}
+
+impl IndexMut<usize> for MemEnvs {
+    #[inline]
+    fn index_mut(&mut self, i: usize) -> &mut MemEnv {
+        self.get_mut(i).expect("mem_env index out of bounds")
+    }
 }
 
 /// `ParseEnv`. It owns the tree made from the pattern.
@@ -168,7 +245,7 @@ pub struct ParseEnv<'p> {
     pub num_mem: i32,
     pub num_named: i32,
     /// Indexed by group number; 0 is the whole pattern. Empty until there is a group.
-    pub mem_env: Vec<MemEnv>,
+    pub mem_env: MemEnvs,
     pub backref_num: i32,
     pub keep_num: i32,
     pub id_num: i32,
@@ -196,7 +273,7 @@ impl<'p> ParseEnv<'p> {
             num_call: 0,
             num_mem: 0,
             num_named: 0,
-            mem_env: Vec::new(),
+            mem_env: MemEnvs::new(),
             backref_num: 0,
             keep_num: 0,
             id_num: 0,
@@ -207,23 +284,27 @@ impl<'p> ParseEnv<'p> {
                 parse_depth_limit
             },
             flags: 0,
-            // Room for a small pattern, so that the nodes are not moved as they are added.
+            // Allocated lazily on first node so early parse errors do 0 node allocations.
             tree: Tree {
-                // what glibc keeps at hand for the next time, also doubled: up to 1032 bytes
-                nodes: Vec::with_capacity(if pattern.len() > 8 { 14 } else { 7 }),
+                nodes: Vec::new(),
                 may_reduce: false,
             },
         }
     }
 
-    /// The `OnigErrorInfo` that `onig_new` fills in.
-    pub fn error_info(&self) -> OnigErrorInfo {
-        let par = self
-            .error
+    /// Borrowed error parameter slice from the pattern.
+    pub fn error_par(&self) -> &'p [u8] {
+        self.error
             .and_then(|(s, e)| self.pattern.get(s..e))
             .unwrap_or_default()
-            .to_vec();
-        OnigErrorInfo { enc: self.enc, par }
+    }
+
+    /// The `OnigErrorInfo` that `onig_new` fills in.
+    pub fn error_info(&self) -> OnigErrorInfo {
+        OnigErrorInfo {
+            enc: self.enc,
+            par: self.error_par().to_vec(),
+        }
     }
 
     /// `ID_ENTRY`.
@@ -238,7 +319,6 @@ impl<'p> ParseEnv<'p> {
             return Err(ONIGERR_TOO_MANY_CAPTURES);
         }
         if self.mem_env.is_empty() {
-            self.mem_env.reserve(8);
             self.mem_env.push(MemEnv::default());
         }
         self.mem_env.push(MemEnv::default());

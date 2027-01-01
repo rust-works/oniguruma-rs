@@ -2,13 +2,13 @@
 
 use alloc::vec::Vec;
 
-use super::node::{CClassNode, FLAG_NCCLASS_NOT};
+use super::node::{CClassNode, CodeRangeBuf, FLAG_NCCLASS_NOT};
 use super::{opton_is_ascii_mode_ctype, ParseEnv};
 use crate::enc::{onig_is_in_code_range, Encoding, ASCII_LIMIT};
 use crate::types::*;
 
 /// `BBuf` of code ranges: `[n, from1, to1, ...]`, or null.
-pub(super) type CodeRanges = Option<Vec<OnigCodePoint>>;
+pub(super) type CodeRanges = Option<CodeRangeBuf>;
 
 pub(super) fn bitset_set_range(bs: &mut BitSet, from: i32, to: i32) {
     let mut i = from;
@@ -49,12 +49,14 @@ pub(super) fn add_code_range_to_buf(
         core::mem::swap(&mut from, &mut to);
     }
 
-    let bbuf = pbuf.get_or_insert_with(|| {
-        // enough for `\s`, and so for most
-        let mut buf = Vec::with_capacity(32);
-        buf.push(0);
-        buf
-    });
+    let bbuf = pbuf
+        .get_or_insert_with(|| {
+            // enough for `\s`, and so for most
+            let mut buf = Vec::with_capacity(32);
+            buf.push(0);
+            CodeRangeBuf::Owned(buf)
+        })
+        .make_mut_vec();
     let n = bbuf[0] as usize;
 
     // A range past the last one is appended, which is what the searches below would come to:
@@ -127,7 +129,7 @@ struct AddInOrder<'a> {
 impl<'a> AddInOrder<'a> {
     fn new(pbuf: &'a mut CodeRanges) -> Self {
         AddInOrder {
-            done: pbuf.take().unwrap_or_default(),
+            done: pbuf.take().map_or_else(Vec::new, CodeRangeBuf::into_vec),
             rest: Vec::new(),
             at: 0,
             pbuf,
@@ -204,7 +206,7 @@ impl<'a> AddInOrder<'a> {
         if !self.done.is_empty() {
             self.done.extend_from_slice(&self.rest[self.at..]);
             self.done[0] = (self.done.len() / 2) as OnigCodePoint;
-            *self.pbuf = Some(self.done);
+            *self.pbuf = Some(CodeRangeBuf::Owned(self.done));
         }
     }
 }
@@ -280,8 +282,8 @@ fn or_code_range_buf<'a>(
     }
 
     // C reads bbuf1 without a null check here; it is non-null after the branches above.
-    let empty = Vec::from([0]);
-    let data1 = bbuf1.as_ref().unwrap_or(&empty);
+    let empty: &[OnigCodePoint] = &[0];
+    let data1: &[OnigCodePoint] = bbuf1.as_deref().unwrap_or(empty);
     let n1 = data1[0] as usize;
 
     if !not2 && !not1 {
@@ -467,11 +469,60 @@ fn add_ctype_to_cc_by_range(
     cc: &mut CClassNode,
     not: bool,
     sb_out: OnigCodePoint,
-    mbr: &[OnigCodePoint],
+    mbr: &'static [OnigCodePoint],
+    ctype: OnigCtype,
 ) -> Result<(), i32> {
     let n = mbr[0] as usize;
     let from_of = |i: usize| mbr[1 + i * 2];
     let to_of = |i: usize| mbr[2 + i * 2];
+
+    // Fast path: empty `mbuf` and positive ctype can borrow static range tables directly,
+    // or copy the `>= sb_out` tail in one allocation without incremental growth.
+    if !not && cc.mbuf.is_none() {
+        let mut i = 0;
+        let mut partial: Option<(OnigCodePoint, OnigCodePoint)> = None;
+        'sb_end: while i < n {
+            let mut j = from_of(i);
+            while j <= to_of(i) {
+                if j >= sb_out {
+                    if j > from_of(i) {
+                        partial = Some((j, to_of(i)));
+                        i += 1;
+                    }
+                    break 'sb_end;
+                }
+                bitset_set_bit(&mut cc.bs, j);
+                j += 1;
+            }
+            i += 1;
+        }
+        if partial.is_none() && i == 0 && n > 0 {
+            cc.mbuf = Some(CodeRangeBuf::Static(mbr));
+            return Ok(());
+        }
+        if sb_out == 0x80 && (partial.is_some() || i < n) {
+            if let Some(static_mb) = crate::enc::unicode::ctype_mb_static(ctype) {
+                cc.mbuf = Some(CodeRangeBuf::Static(static_mb));
+                return Ok(());
+            }
+        }
+        let extra = usize::from(partial.is_some()) + (n - i);
+        if extra > 0 {
+            if extra > ONIG_MAX_MULTI_BYTE_RANGES_NUM as usize {
+                return Err(ONIGERR_TOO_MANY_MULTI_BYTE_RANGES);
+            }
+            let mut buf = Vec::with_capacity(1 + extra * 2);
+            buf.push(extra as OnigCodePoint);
+            if let Some((from, to)) = partial {
+                buf.extend_from_slice(&[from, to]);
+            }
+            if i < n {
+                buf.extend_from_slice(&mbr[1 + i * 2..1 + n * 2]);
+            }
+            cc.mbuf = Some(CodeRangeBuf::Owned(buf));
+        }
+        return Ok(());
+    }
 
     let mut ranges = AddInOrder::new(&mut cc.mbuf);
     if !not {
@@ -654,7 +705,7 @@ impl ParseEnv<'_> {
         match enc.get_ctype_code_range(ctype) {
             Ok((sb_out, ranges)) => {
                 return if !ascii_mode {
-                    add_ctype_to_cc_by_range(cc, not, sb_out, ranges)
+                    add_ctype_to_cc_by_range(cc, not, sb_out, ranges, ctype)
                 } else {
                     add_ctype_to_cc_by_range_limit(cc, not, sb_out, ranges, ASCII_LIMIT)
                 };

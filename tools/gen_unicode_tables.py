@@ -97,35 +97,49 @@ def gen_fold():
         out.append("")
     write("fold_data.rs", "unicode_fold_data.c", out[:-1])
 
-    unfold = strip_comments(read("unicode_unfold_key.c"))
-    entries = [
+    unfold_raw = read("unicode_unfold_key.c")
+    unfold = strip_comments(unfold_raw)
+    assert "onig_codes_byte_at(codes, 2)+35]" in unfold_raw
+    assert "onig_codes_byte_at(codes, 1)+1]" in unfold_raw
+    assert "onig_codes_byte_at(codes, 0)]" in unfold_raw
+    unfold_asso = [number(t) for t in array_body(unfold, "asso_values")]
+    unfold_entries = [
         (int(c, 16), int(i), int(l))
         for c, i, l in re.findall(r"\{\s*0x([0-9a-f]+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*\}", unfold)
     ]
-    entries = sorted(e for e in entries if e[1] >= 0)
-    assert len(entries) == define(read("unicode_unfold_key.c"), "TOTAL_KEYWORDS")
-    assert len({e[0] for e in entries}) == len(entries)
-    out = static(
-        "UNFOLD_KEYS",
-        "[(u32, u16, u8); %d]" % len(entries),
-        ["(0x%04x, %d, %d)" % e for e in entries],
+    assert len(unfold_entries) == define(unfold_raw, "MAX_HASH_VALUE") + 1
+    assert sum(1 for e in unfold_entries if e[1] >= 0) == define(unfold_raw, "TOTAL_KEYWORDS")
+    out = static("UNFOLD_ASSO", "[u16; %d]" % len(unfold_asso), [str(v) for v in unfold_asso], 12)
+    out += [""] + static(
+        "UNFOLD_WORDLIST",
+        "[(u32, i16, u8); %d]" % len(unfold_entries),
+        ["(0x%04x, %d, %d)" % e for e in unfold_entries],
         5,
-        "`(code, index, fold_len)`, sorted by code.",
+        "`(code, index, fold_len)` or `(0xffff_ffff, -1, 0)`, indexed by gperf hash.",
     )
+    fold_hash_checks = {
+        1: ("onig_codes_byte_at(codes, 2)+3]", "onig_codes_byte_at(codes, 1)]", "onig_codes_byte_at(codes, 0)]"),
+        2: ("onig_codes_byte_at(codes, 5)]", "onig_codes_byte_at(codes, 2)]"),
+        3: ("onig_codes_byte_at(codes, 8)]", "onig_codes_byte_at(codes, 5)]", "onig_codes_byte_at(codes, 2)]"),
+    }
     for n in (1, 2, 3):
         text = read("unicode_fold%d_key.c" % n)
+        for check in fold_hash_checks[n]:
+            assert check in text, (n, check)
         body = strip_comments(text)
+        asso = [number(t) for t in array_body(body, "asso_values")]
+        asso_ty = "u16" if max(asso) > 255 else "u8"
         m = re.search(r"wordlist\[\]\s*=\s*\{(.*?)\}\s*;", body, re.S)
         indexes = [int(t) for t in m.group(1).replace("\n", " ").split(",") if t.strip()]
-        indexes = [i for i in indexes if i >= 0]
-        assert len(indexes) == define(text, "TOTAL_KEYWORDS")
-        indexes.sort(key=lambda i: folds[n][i : i + n])
+        assert len(indexes) == define(text, "MAX_HASH_VALUE") + 1
+        assert sum(1 for i in indexes if i >= 0) == define(text, "TOTAL_KEYWORDS")
+        out += [""] + static("FOLD%d_ASSO" % n, "[%s; %d]" % (asso_ty, len(asso)), [str(v) for v in asso], 12)
         out += [""] + static(
-            "FOLD%d_KEYS" % n,
-            "[u16; %d]" % len(indexes),
+            "FOLD%d_WORDLIST" % n,
+            "[i16; %d]" % len(indexes),
             [str(i) for i in indexes],
             12,
-            "Indexes into `UNICODE_FOLDS%d`, sorted by the folded code points there." % n,
+            "Indexes into `UNICODE_FOLDS%d` or -1, indexed by gperf hash." % n,
         )
     write("fold_keys.rs", "unicode_unfold_key.c and unicode_fold{1,2,3}_key.c", out)
 

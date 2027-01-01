@@ -10,8 +10,7 @@ use super::tables::{
     fold_keys::*, property_names as names, wb_data::WB_RANGES,
 };
 use super::{
-    byte_at, onigenc_get_prev_char_head, ApplyAllCaseFoldFunc, CaseFoldCodeItems, Encoding,
-    OnigCaseFoldCodeItem,
+    byte_at, onigenc_get_prev_char_head, CaseFoldCodeItems, Encoding, OnigCaseFoldCodeItem,
 };
 use crate::types::*;
 
@@ -24,30 +23,120 @@ fn is_ascii(code: OnigCodePoint) -> bool {
 }
 
 /// `onigenc_unicode_unfold_key`: `(index, fold_len)` for a code point that has a case folding.
+/// Uses C's O(1) gperf perfect hash table.
+#[inline]
 fn unfold_key(code: OnigCodePoint) -> Option<(usize, usize)> {
-    let i = UNFOLD_KEYS.binary_search_by_key(&code, |e| e.0).ok()?;
-    let (_, index, fold_len) = UNFOLD_KEYS[i];
-    Some((usize::from(index), usize::from(fold_len)))
+    let b0 = ((code >> 16) & 0xff) as usize;
+    let b1 = ((code >> 8) & 0xff) as usize;
+    let b2 = (code & 0xff) as usize;
+    let key = usize::from(UNFOLD_ASSO[b2 + 35])
+        + usize::from(UNFOLD_ASSO[b1 + 1])
+        + usize::from(UNFOLD_ASSO[b0]);
+    if let Some(&(gcode, index, fold_len)) = UNFOLD_WORDLIST.get(key) {
+        if code == gcode && index >= 0 {
+            return Some((index as usize, usize::from(fold_len)));
+        }
+    }
+    None
 }
 
-/// `onigenc_unicode_fold{1,2,3}_key`: the entry of `folds` whose folded form is `codes`.
-fn fold_key(keys: &[u16], folds: &[u32], codes: &[OnigCodePoint]) -> Option<usize> {
-    let n = codes.len();
-    let i = keys
-        .binary_search_by(|&i| folds[usize::from(i)..usize::from(i) + n].cmp(codes))
-        .ok()?;
-    Some(usize::from(keys[i]))
+/// `onigenc_unicode_fold1_key`: the `FOLDS1` entry whose folded code point is `code`.
+#[inline]
+pub(crate) fn onigenc_unicode_fold1_key(code: OnigCodePoint) -> Option<usize> {
+    let b0 = ((code >> 16) & 0xff) as usize;
+    let b1 = ((code >> 8) & 0xff) as usize;
+    let b2 = (code & 0xff) as usize;
+    let key =
+        usize::from(FOLD1_ASSO[b2 + 3]) + usize::from(FOLD1_ASSO[b1]) + usize::from(FOLD1_ASSO[b0]);
+    if let Some(&index) = FOLD1_WORDLIST.get(key) {
+        if index >= 0 && UNICODE_FOLDS1[index as usize] == code {
+            return Some(index as usize);
+        }
+    }
+    None
 }
+
+/// `onigenc_unicode_fold2_key`: the `FOLDS2` entry whose folded code points are `[c0, c1]`.
+#[inline]
+fn fold2_key(c0: OnigCodePoint, c1: OnigCodePoint) -> Option<usize> {
+    let key = usize::from(FOLD2_ASSO[(c1 & 0xff) as usize])
+        + usize::from(FOLD2_ASSO[(c0 & 0xff) as usize]);
+    if let Some(&index) = FOLD2_WORDLIST.get(key) {
+        if index >= 0 {
+            let i = index as usize;
+            if UNICODE_FOLDS2[i] == c0 && UNICODE_FOLDS2[i + 1] == c1 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// `onigenc_unicode_fold3_key`: the `FOLDS3` entry whose folded code points are `[c0, c1, c2]`.
+#[inline]
+fn fold3_key(c0: OnigCodePoint, c1: OnigCodePoint, c2: OnigCodePoint) -> Option<usize> {
+    let key = usize::from(FOLD3_ASSO[(c2 & 0xff) as usize])
+        + usize::from(FOLD3_ASSO[(c1 & 0xff) as usize])
+        + usize::from(FOLD3_ASSO[(c0 & 0xff) as usize]);
+    if let Some(&index) = FOLD3_WORDLIST.get(key) {
+        if index >= 0 {
+            let i = index as usize;
+            if UNICODE_FOLDS3[i] == c0 && UNICODE_FOLDS3[i + 1] == c1 && UNICODE_FOLDS3[i + 2] == c2
+            {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Bitset of code points in `0..0x2000` that start any `UNICODE_FOLDS2` (or `UNICODE_FOLDS3`) entry.
+const FOLDS2_START_LIMIT: u32 = 0x2000;
+const FOLDS2_START_BITS: [u64; (FOLDS2_START_LIMIT / 64) as usize] = {
+    let mut bits = [0u64; (FOLDS2_START_LIMIT / 64) as usize];
+    let mut i = 0;
+    while i < UNICODE_FOLDS2.len() {
+        let c = UNICODE_FOLDS2[i];
+        assert!(c < FOLDS2_START_LIMIT);
+        bits[(c >> 6) as usize] |= 1u64 << (c & 63);
+        i += 3 + UNICODE_FOLDS2[i + 2] as usize;
+    }
+    let mut j = 0;
+    while j < UNICODE_FOLDS3.len() {
+        let c = UNICODE_FOLDS3[j];
+        assert!(c < FOLDS2_START_LIMIT);
+        assert!(bits[(c >> 6) as usize] & (1u64 << (c & 63)) != 0);
+        j += 4 + UNICODE_FOLDS3[j + 3] as usize;
+    }
+    bits
+};
+
+const FOLDS2_ASCII_START: u128 =
+    (FOLDS2_START_BITS[0] as u128) | ((FOLDS2_START_BITS[1] as u128) << 64);
+
+#[inline]
+fn can_start_fold2(c: OnigCodePoint) -> bool {
+    c < FOLDS2_START_LIMIT && (FOLDS2_START_BITS[(c >> 6) as usize] & (1u64 << (c & 63)) != 0)
+}
+
+#[inline]
+fn can_start_fold3(c: OnigCodePoint) -> bool {
+    matches!(c, 0x66 | 0x3b1 | 0x3b7 | 0x3b9 | 0x3c5 | 0x3c9)
+}
+
+const _: () = {
+    let mut j = 0;
+    while j < UNICODE_FOLDS3.len() {
+        let c = UNICODE_FOLDS3[j];
+        assert!(matches!(c, 0x66 | 0x3b1 | 0x3b7 | 0x3b9 | 0x3c5 | 0x3c9));
+        j += 4 + UNICODE_FOLDS3[j + 3] as usize;
+    }
+};
 
 /// `FOLDSn_UNFOLDS(i)`: an entry is `n` folded code points, a count, then that many unfoldings.
 fn unfolds(folds: &[u32], n: usize, i: usize) -> &[u32] {
     let num = folds[i + n] as usize;
     &folds[i + n + 1..i + n + 1 + num]
-}
-
-/// `onigenc_unicode_fold1_key`: the `FOLDS1` entry whose folded code point is `code`.
-pub(crate) fn onigenc_unicode_fold1_key(code: OnigCodePoint) -> Option<usize> {
-    fold_key(&FOLD1_KEYS, &UNICODE_FOLDS1, &[code])
 }
 
 /// `FOLDS1_UNFOLDS`: the code points that fold to the entry at `i`.
@@ -108,14 +197,15 @@ macro_rules! call {
 
 fn apply_case_fold1(
     flag: OnigCaseFoldType,
+    ascii_keys_only: bool,
     from: usize,
     to: usize,
-    f: &mut ApplyAllCaseFoldFunc<'_>,
+    f: &mut impl FnMut(OnigCodePoint, &[OnigCodePoint]) -> i32,
 ) -> i32 {
     let mut i = from;
     while i < to {
         let fold = UNICODE_FOLDS1[i];
-        if ascii_only(flag) && !is_ascii(fold) {
+        if (ascii_only(flag) || ascii_keys_only) && !is_ascii(fold) {
             break;
         }
         let list = unfolds(&UNICODE_FOLDS1, 1, i);
@@ -144,7 +234,7 @@ fn apply_case_fold_multi(
     n: usize,
     from: usize,
     to: usize,
-    f: &mut ApplyAllCaseFoldFunc<'_>,
+    f: &mut impl FnMut(OnigCodePoint, &[OnigCodePoint]) -> i32,
 ) -> i32 {
     let mut i = from;
     while i < to {
@@ -162,16 +252,30 @@ fn apply_case_fold_multi(
     0
 }
 
-pub(super) fn onigenc_unicode_apply_all_case_fold(
+/// Applies only the ASCII-folded entries of `UNICODE_FOLDS1` (including their non-ASCII unfolds
+/// `U+017F` and `U+212A` unless `ONIGENC_CASE_FOLD_ASCII_ONLY` is set). Equivalent to
+/// `onigenc_unicode_apply_all_case_fold` for a UTF-8 character class with no multi-byte ranges.
+pub(crate) fn onigenc_unicode_apply_ascii_case_fold(
     flag: OnigCaseFoldType,
-    f: &mut ApplyAllCaseFoldFunc<'_>,
+    f: &mut impl FnMut(OnigCodePoint, &[OnigCodePoint]) -> i32,
 ) -> i32 {
-    // The Turkic block is between the NORMAL_END and END indexes, and is applied as the rest is.
-    let r = apply_case_fold1(flag, 0, FOLDS1_NORMAL_END_INDEX, f);
+    let r = apply_case_fold1(flag, true, 0, FOLDS1_NORMAL_END_INDEX, f);
     if r != 0 {
         return r;
     }
-    let r = apply_case_fold1(flag, FOLDS1_NORMAL_END_INDEX, FOLDS1_END_INDEX, f);
+    apply_case_fold1(flag, true, FOLDS1_NORMAL_END_INDEX, FOLDS1_END_INDEX, f)
+}
+
+pub(super) fn onigenc_unicode_apply_all_case_fold(
+    flag: OnigCaseFoldType,
+    f: &mut impl FnMut(OnigCodePoint, &[OnigCodePoint]) -> i32,
+) -> i32 {
+    // The Turkic block is between the NORMAL_END and END indexes, and is applied as the rest is.
+    let r = apply_case_fold1(flag, false, 0, FOLDS1_NORMAL_END_INDEX, f);
+    if r != 0 {
+        return r;
+    }
+    let r = apply_case_fold1(flag, false, FOLDS1_NORMAL_END_INDEX, FOLDS1_END_INDEX, f);
     if r != 0 {
         return r;
     }
@@ -218,7 +322,7 @@ impl Items<'_> {
 fn spellings(fold: OnigCodePoint) -> ([OnigCodePoint; 4], usize) {
     let mut cs = [fold, 0, 0, 0];
     let mut n = 1;
-    if let Some(i) = fold_key(&FOLD1_KEYS, &UNICODE_FOLDS1, &[fold]) {
+    if let Some(i) = onigenc_unicode_fold1_key(fold) {
         for &u in unfolds(&UNICODE_FOLDS1, 1, i) {
             cs[n] = u;
             n += 1;
@@ -235,6 +339,55 @@ pub(super) fn onigenc_unicode_get_case_fold_codes_by_str(
     end: usize,
     items: &mut CaseFoldCodeItems,
 ) -> usize {
+    // Fast path for a raw ASCII byte at `p` (not overlong UTF-8, which has lead byte >= 0xc0).
+    if p < end {
+        if let Some(&b0) = s.get(p) {
+            if b0 < 0x80 {
+                if !b0.is_ascii_alphabetic() {
+                    return 0;
+                }
+                let c0 = b0 | 0x20;
+                let may_multi = flag & INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR != 0
+                    && p + 1 < end
+                    && (FOLDS2_ASCII_START & (1u128 << c0) != 0)
+                    && match byte_at(s, p + 1) {
+                        // Non-ASCII byte may fold to ASCII (e.g. U+017F -> 's'), combine with c0,
+                        // or be an overlong UTF-8 encoding of an ASCII letter.
+                        b1 if b1 >= 0x80 => true,
+                        b1 if c0 == b'f' => matches!(b1 | 0x20, b'f' | b'i' | b'l'),
+                        b1 if c0 == b's' => matches!(b1 | 0x20, b's' | b't'),
+                        _ => false,
+                    };
+                if !may_multi {
+                    items[0] = OnigCaseFoldCodeItem {
+                        byte_len: 1,
+                        code_len: 1,
+                        code: [OnigCodePoint::from(b0 ^ 0x20), 0, 0],
+                    };
+                    if !ascii_only(flag) {
+                        if c0 == b'k' {
+                            items[1] = OnigCaseFoldCodeItem {
+                                byte_len: 1,
+                                code_len: 1,
+                                code: [0x212a, 0, 0],
+                            };
+                            return 2;
+                        }
+                        if c0 == b's' {
+                            items[1] = OnigCaseFoldCodeItem {
+                                byte_len: 1,
+                                code_len: 1,
+                                code: [0x017f, 0, 0],
+                            };
+                            return 2;
+                        }
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+
     let mut out = Items { items, n: 0 };
     let code = enc.mbc_to_code(s, p, end);
     if ascii_only(flag) && !is_ascii(code) {
@@ -251,22 +404,26 @@ pub(super) fn onigenc_unicode_get_case_fold_codes_by_str(
         _ => c,
     };
     let buk1 = unfold_key(code);
-    let mut codes = [fold_of(code), 0, 0];
+    let c0 = match buk1 {
+        Some((index, 1)) => UNICODE_FOLDS1[index],
+        _ => code,
+    };
+    let mut codes = [c0, 0, 0];
 
-    if flag & INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR != 0 && p < end {
+    if flag & INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR != 0 && p < end && can_start_fold2(c0) {
         orig_codes[1] = enc.mbc_to_code(s, p, end);
         let len = enc.mbc_enc_len(s, p);
         lens[1] = lens[0] + len;
         codes[1] = fold_of(orig_codes[1]);
         p += len;
 
-        if p < end {
+        if p < end && can_start_fold3(c0) {
             orig_codes[2] = enc.mbc_to_code(s, p, end);
             let len = enc.mbc_enc_len(s, p);
             lens[2] = lens[1] + len;
             codes[2] = fold_of(orig_codes[2]);
 
-            if let Some(index) = fold_key(&FOLD3_KEYS, &UNICODE_FOLDS3, &codes) {
+            if let Some(index) = fold3_key(codes[0], codes[1], codes[2]) {
                 for &u in unfolds(&UNICODE_FOLDS3, 3, index) {
                     out.push(lens[2], [u]);
                 }
@@ -286,7 +443,7 @@ pub(super) fn onigenc_unicode_get_case_fold_codes_by_str(
             }
         }
 
-        if let Some(index) = fold_key(&FOLD2_KEYS, &UNICODE_FOLDS2, &codes[..2]) {
+        if let Some(index) = fold2_key(codes[0], codes[1]) {
             for &u in unfolds(&UNICODE_FOLDS2, 2, index) {
                 out.push(lens[1], [u]);
             }
@@ -352,7 +509,7 @@ pub(super) fn onigenc_unicode_get_case_fold_codes_by_str(
             }
         }
         None => {
-            if let Some(index) = fold_key(&FOLD1_KEYS, &UNICODE_FOLDS1, &orig_codes[..1]) {
+            if let Some(index) = onigenc_unicode_fold1_key(orig_codes[0]) {
                 for &u in unfolds(&UNICODE_FOLDS1, 1, index) {
                     if !ascii_only(flag) || is_ascii(u) {
                         out.push(lens[0], [u]);
@@ -365,6 +522,7 @@ pub(super) fn onigenc_unicode_get_case_fold_codes_by_str(
 }
 
 /// `onig_is_in_code_range` (from `regcomp.c`): `ranges` is `[n, from1, to1, ...]`, sorted.
+#[inline]
 pub fn onig_is_in_code_range(ranges: &[OnigCodePoint], code: OnigCodePoint) -> bool {
     let i = first_up_to(ranges, code);
     i < ranges[0] as usize && code >= ranges[1 + i * 2]
@@ -372,17 +530,27 @@ pub fn onig_is_in_code_range(ranges: &[OnigCodePoint], code: OnigCodePoint) -> b
 
 /// The first of `ranges` that does not end below `code`, or how many there are.
 fn first_up_to(ranges: &[OnigCodePoint], code: OnigCodePoint) -> usize {
-    let data = &ranges[1..];
-    let (mut low, mut high) = (0, ranges[0] as usize);
-    while low < high {
-        let x = (low + high) >> 1;
-        if code > data[x * 2 + 1] {
-            low = x + 1;
-        } else {
-            high = x;
-        }
+    let n = ranges[0] as usize;
+    let Some((mut slice, _)) = ranges
+        .get(1..1 + n * 2)
+        .map(<[OnigCodePoint]>::as_chunks::<2>)
+    else {
+        return n;
+    };
+    let mut base = 0;
+    while slice.len() > 1 {
+        let half = slice.len() / 2;
+        let (head, tail) = slice.split_at(half);
+        let [first, ..] = tail else { break };
+        let go_right = code > first[1];
+        base += if go_right { half } else { 0 };
+        slice = if go_right { tail } else { head };
     }
-    low
+    if let Some(&[_, to]) = slice.first() {
+        base + usize::from(code > to)
+    } else {
+        base
+    }
 }
 
 /// The ranges of a class in a compiled program: `[n, from1, to1, ...]`, as
@@ -392,19 +560,47 @@ fn first_up_to(ranges: &[OnigCodePoint], code: OnigCodePoint) -> usize {
 /// in one script for a while, and then the next one is there too. That is only a hint; every
 /// value of it is right, whichever thread it is from.
 #[derive(Debug)]
-pub struct Ranges {
-    ranges: Box<[OnigCodePoint]>,
-    last: AtomicU32,
+pub enum Ranges {
+    Static {
+        ranges: &'static [OnigCodePoint],
+        last: AtomicU32,
+    },
+    Owned {
+        ranges: Box<[OnigCodePoint]>,
+        last: AtomicU32,
+    },
 }
+
+const _: () = assert!(core::mem::size_of::<Ranges>() <= 24);
 
 impl Ranges {
     #[inline]
+    pub(crate) fn from_static(ranges: &'static [OnigCodePoint]) -> Self {
+        Self::Static {
+            ranges,
+            last: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn parts(&self) -> (&[OnigCodePoint], &AtomicU32) {
+        match self {
+            Self::Static { ranges, last } => (ranges, last),
+            Self::Owned { ranges, last } => (ranges, last),
+        }
+    }
+
+    #[inline]
     pub(crate) fn contains(&self, code: OnigCodePoint) -> bool {
-        let data = &self.ranges[1..];
-        let i = self.last.load(Relaxed) as usize;
+        let (ranges, last) = self.parts();
+        let data = &ranges[1..];
+        let i = last.load(Relaxed) as usize;
         if let Some(&[from, to]) = data.get(i * 2..).and_then(|d| d.first_chunk()) {
-            if code <= to && (i == 0 || code > data[i * 2 - 1]) {
-                return code >= from;
+            if code.wrapping_sub(from) <= to - from {
+                return true;
+            }
+            if code < from && (i == 0 || code > data[i * 2 - 1]) {
+                return false;
             }
         }
         self.search(code)
@@ -424,8 +620,9 @@ impl Ranges {
         }
 
         let mut bytes = 0u128;
-        let (mut ranges, _) = self.ranges[1..].as_chunks::<2>();
-        debug_assert!(self.ranges[1..].is_sorted());
+        let slice: &[OnigCodePoint] = self;
+        let (mut ranges, _) = slice[1..].as_chunks::<2>();
+        debug_assert!(slice[1..].is_sorted());
         debug_assert!(ranges.windows(2).all(|r| r[0][1] < r[1][0]));
         while let [r, rest @ ..] = ranges {
             // the first of those for 2, 3 and 4 bytes, how many there are, and what each stands for
@@ -451,18 +648,19 @@ impl Ranges {
 
     #[inline(never)]
     fn search(&self, code: OnigCodePoint) -> bool {
-        let n = self.ranges[0] as usize;
-        let i = first_up_to(&self.ranges, code);
+        let (ranges, last) = self.parts();
+        let n = ranges[0] as usize;
+        let i = first_up_to(ranges, code);
         if i < n {
-            self.last.store(i as u32, Relaxed);
+            last.store(i as u32, Relaxed);
         }
-        i < n && code >= self.ranges[1 + i * 2]
+        i < n && code >= ranges[1 + i * 2]
     }
 }
 
 impl From<&[OnigCodePoint]> for Ranges {
     fn from(ranges: &[OnigCodePoint]) -> Self {
-        Self {
+        Self::Owned {
             ranges: ranges.into(),
             last: AtomicU32::new(0),
         }
@@ -472,24 +670,81 @@ impl From<&[OnigCodePoint]> for Ranges {
 impl Deref for Ranges {
     type Target = [OnigCodePoint];
 
+    #[inline]
     fn deref(&self) -> &[OnigCodePoint] {
-        &self.ranges
+        match self {
+            Self::Static { ranges, .. } => ranges,
+            Self::Owned { ranges, .. } => ranges,
+        }
     }
 }
 
 impl Clone for Ranges {
     fn clone(&self) -> Self {
-        Self::from(&self.ranges[..])
+        match self {
+            Self::Static { ranges, .. } => Self::from_static(ranges),
+            Self::Owned { ranges, .. } => Self::from(&ranges[..]),
+        }
     }
 }
 
 impl PartialEq for Ranges {
     fn eq(&self, other: &Self) -> bool {
-        self.ranges == other.ranges
+        **self == **other
     }
 }
 
 impl Eq for Ranges {}
+
+const fn mb_tail_len(ranges: &[OnigCodePoint]) -> usize {
+    let n = ranges[0] as usize;
+    let mut i = 0;
+    let mut out = 0;
+    while i < n {
+        if ranges[2 + i * 2] >= 0x80 {
+            out += 1;
+        }
+        i += 1;
+    }
+    1 + out * 2
+}
+
+const fn mb_tail<const N: usize>(ranges: &[OnigCodePoint]) -> [OnigCodePoint; N] {
+    let mut out = [0; N];
+    let n = ranges[0] as usize;
+    let mut i = 0;
+    let mut k = 0;
+    while i < n {
+        let from = ranges[1 + i * 2];
+        let to = ranges[2 + i * 2];
+        if to >= 0x80 {
+            out[1 + k * 2] = if from < 0x80 { 0x80 } else { from };
+            out[2 + k * 2] = to;
+            k += 1;
+        }
+        i += 1;
+    }
+    out[0] = k as OnigCodePoint;
+    out
+}
+
+const DIGIT_MB_LEN: usize = mb_tail_len(CODE_RANGES[ONIGENC_CTYPE_DIGIT as usize]);
+static DIGIT_MB: [OnigCodePoint; DIGIT_MB_LEN] = mb_tail(CODE_RANGES[ONIGENC_CTYPE_DIGIT as usize]);
+
+const SPACE_MB_LEN: usize = mb_tail_len(CODE_RANGES[ONIGENC_CTYPE_SPACE as usize]);
+static SPACE_MB: [OnigCodePoint; SPACE_MB_LEN] = mb_tail(CODE_RANGES[ONIGENC_CTYPE_SPACE as usize]);
+
+/// Static `>= 0x80` multi-byte range table for a ctype, when one is available without allocation.
+pub(crate) fn ctype_mb_static(ctype: OnigCtype) -> Option<&'static [OnigCodePoint]> {
+    match ctype {
+        ONIGENC_CTYPE_DIGIT => Some(&DIGIT_MB),
+        ONIGENC_CTYPE_SPACE => Some(&SPACE_MB),
+        _ => {
+            let ranges = *CODE_RANGES.get(ctype as usize)?;
+            (ranges[0] > 0 && ranges[1] >= 0x80).then_some(ranges)
+        }
+    }
+}
 
 /// A bit for each code point below 0x10000: whether it is a `ONIGENC_CTYPE_WORD`.
 static WORD_BELOW_10000: [u32; 2048] = {
@@ -523,14 +778,13 @@ static WORD_BELOW_10000: [u32; 2048] = {
     bits
 };
 
-/// `onigenc_unicode_is_code_ctype` for `ONIGENC_CTYPE_WORD`, by a table where there is one.
-#[inline]
 /// `is_code_word` for 0x80 to 0xff, a bit for each.
 pub(crate) fn words_below_256() -> [u32; 4] {
     let w = &WORD_BELOW_10000;
     [w[4], w[5], w[6], w[7]]
 }
 
+/// `onigenc_unicode_is_code_ctype` for `ONIGENC_CTYPE_WORD`, by a table where there is one.
 pub(super) fn is_code_word(code: OnigCodePoint) -> bool {
     match WORD_BELOW_10000.get(code as usize / 32) {
         Some(bits) => bits & 1 << (code % 32) != 0,
@@ -558,17 +812,30 @@ pub(super) fn onigenc_unicode_ctype_code_range(
 }
 
 /// gperf's `hash`; `name` is ASCII and not empty.
+#[inline]
 fn hash(name: &[u8]) -> usize {
     let asso = |i: usize| usize::from(names::ASSO_VALUES[i]);
     let len = name.len();
-    let mut h = len;
-    for at in [15, 11, 5, 4, 2, 1] {
-        if len > at {
-            h += asso(usize::from(name[at]));
+    let mut h = len + asso(usize::from(name[0]) + 2) + asso(usize::from(name[len - 1]));
+    if len > 1 {
+        h += asso(usize::from(name[1]));
+        if len > 2 {
+            h += asso(usize::from(name[2]));
+            if len > 4 {
+                h += asso(usize::from(name[4]));
+                if len > 5 {
+                    h += asso(usize::from(name[5]));
+                    if len > 11 {
+                        h += asso(usize::from(name[11]));
+                        if len > 15 {
+                            h += asso(usize::from(name[15]));
+                        }
+                    }
+                }
+            }
         }
     }
-    h += asso(usize::from(name[0]) + 2);
-    h + asso(usize::from(name[len - 1]))
+    h
 }
 
 /// gperf's `unicode_lookup_property_name`: ASCII case is ignored. As in C, a NUL in `name` that
@@ -584,24 +851,24 @@ fn unicode_lookup_property_name(name: &[u8]) -> Option<OnigCtype> {
     }
     let (offset, ctype) = names::WORDLIST[key];
     let pool = &names::POOL[usize::try_from(offset).ok()?..];
+    // C reads past the last name here; that is never taken as the terminator.
+    if pool.get(len) != Some(&0) {
+        return None;
+    }
     if (name[0] ^ pool[0]) & !32 != 0 {
         return None;
     }
-    for (i, &c) in name.iter().enumerate() {
-        let (c1, c2) = (
-            c.to_ascii_lowercase(),
-            byte_at(pool, i).to_ascii_lowercase(),
-        );
-        if c1 != 0 && c1 == c2 {
-            continue;
-        }
-        if c1 != c2 {
+    // `names::POOL` is already lowercase ASCII.
+    for (&c, &p) in name.iter().zip(&pool[..len]) {
+        let c1 = c.to_ascii_lowercase();
+        if c1 != p {
             return None;
         }
-        break;
+        if c1 == 0 {
+            break;
+        }
     }
-    // C reads past the last name here; that is never taken as the terminator.
-    (pool.get(len) == Some(&0)).then_some(OnigCtype::from(ctype))
+    Some(OnigCtype::from(ctype))
 }
 
 pub(super) fn onigenc_unicode_property_name_to_ctype(
@@ -610,6 +877,20 @@ pub(super) fn onigenc_unicode_property_name_to_ctype(
     mut p: usize,
     end: usize,
 ) -> i32 {
+    // Zero-copy fast path for plain ASCII names without separators. Bytes >= 0x80 fall back so
+    // overlong UTF-8 sequences like [0xc0, 0x80] still decode as in C.
+    if let Some(slice) = s.get(p..end) {
+        if slice.len() < PROPERTY_NAME_MAX_SIZE
+            && slice
+                .iter()
+                .all(|&b| b < 0x80 && b != b' ' && b != b'-' && b != b'_')
+        {
+            return match unicode_lookup_property_name(slice) {
+                Some(ctype) => ctype as i32,
+                None => ONIGERR_INVALID_CHAR_PROPERTY_NAME,
+            };
+        }
+    }
     let mut buf = [0u8; PROPERTY_NAME_MAX_SIZE];
     let mut len = 0;
     while p < end {
@@ -693,22 +974,202 @@ fn range_type<T: Copy>(
     ranges.get(i).filter(|r| code >= r.0).map(|r| r.2)
 }
 
+const fn latin1_table<T: Copy>(ranges: &[(u32, u32, T)], default: T) -> [T; 256] {
+    let mut table = [default; 256];
+    let mut i = 0;
+    while i < ranges.len() {
+        let (from, to, val) = ranges[i];
+        if from >= 256 {
+            break;
+        }
+        let mut c = from;
+        let end = if to < 255 { to } else { 255 };
+        while c <= end {
+            table[c as usize] = val;
+            c += 1;
+        }
+        i += 1;
+    }
+    table
+}
+
+#[inline]
 fn wb_get_type(code: OnigCodePoint) -> WbType {
+    static LATIN1: [WbType; 256] = latin1_table(&WB_RANGES, WbType::Any);
+    if code < 256 {
+        return LATIN1[code as usize];
+    }
     static FIRST: Blocks = blocks(&WB_RANGES);
     range_type(&WB_RANGES, &FIRST, code).unwrap_or(WbType::Any)
 }
 
-fn is_wb_ignore_tail(t: WbType) -> bool {
+const fn is_wb_ignore_tail(t: WbType) -> bool {
     matches!(t, WbType::Extend | WbType::Format | WbType::ZWJ)
 }
 
-fn is_wb_ahletter(t: WbType) -> bool {
+const fn is_wb_ahletter(t: WbType) -> bool {
     matches!(t, WbType::ALetter | WbType::Hebrew_Letter)
 }
 
-fn is_wb_midnumletq(t: WbType) -> bool {
+const fn is_wb_midnumletq(t: WbType) -> bool {
     matches!(t, WbType::MidNumLet | WbType::Single_Quote)
 }
+
+const WB_TYPES: [WbType; 19] = [
+    WbType::Any,
+    WbType::ALetter,
+    WbType::CR,
+    WbType::Double_Quote,
+    WbType::Extend,
+    WbType::ExtendNumLet,
+    WbType::Format,
+    WbType::Hebrew_Letter,
+    WbType::Katakana,
+    WbType::LF,
+    WbType::MidLetter,
+    WbType::MidNum,
+    WbType::MidNumLet,
+    WbType::Newline,
+    WbType::Numeric,
+    WbType::Regional_Indicator,
+    WbType::Single_Quote,
+    WbType::WSegSpace,
+    WbType::ZWJ,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WbAction {
+    Break,
+    NotBreak,
+    CheckZwj,
+    SkipExtendLeft,
+    NextAhLetter,
+    PrevAhLetter,
+    NextHebrew,
+    PrevHebrew,
+    NextNumeric,
+    PrevNumeric,
+    RiPair,
+}
+
+const fn wb_action(from: WbType, to: WbType) -> WbAction {
+    use WbAction::*;
+    use WbType as W;
+
+    if matches!(from, W::Any) && matches!(to, W::Any) {
+        return Break;
+    }
+    // WB3: CR + LF
+    if matches!(from, W::CR) && matches!(to, W::LF) {
+        return NotBreak;
+    }
+    // WB3a: (Newline|CR|LF) /
+    if matches!(from, W::Newline | W::CR | W::LF) {
+        return Break;
+    }
+    // WB3b: / (Newline|CR|LF)
+    if matches!(to, W::Newline | W::CR | W::LF) {
+        return Break;
+    }
+    // WB4 (right): X (Extend|Format|ZWJ)* -> X. Also subsumes WB3c when `to` is ignored.
+    if is_wb_ignore_tail(to) {
+        return NotBreak;
+    }
+    // WB3c: ZWJ + {Extended_Pictographic}, otherwise falls through to WB4 (left).
+    if matches!(from, W::ZWJ) {
+        return CheckZwj;
+    }
+    // WB3d: WSegSpace + WSegSpace
+    if matches!(from, W::WSegSpace) && matches!(to, W::WSegSpace) {
+        return NotBreak;
+    }
+    // WB4 (left): skip Extend|Format before `from`.
+    if is_wb_ignore_tail(from) {
+        return SkipExtendLeft;
+    }
+    if is_wb_ahletter(from) {
+        // WB5: AHLetter + AHLetter
+        if is_wb_ahletter(to) {
+            return NotBreak;
+        }
+        // WB7a: Hebrew_Letter + Single_Quote (unconditional, subsumes WB6 for this pair)
+        if matches!(from, W::Hebrew_Letter) && matches!(to, W::Single_Quote) {
+            return NotBreak;
+        }
+        // WB6: AHLetter + (MidLetter | MidNumLetQ) AHLetter
+        if matches!(to, W::MidLetter) || is_wb_midnumletq(to) {
+            return NextAhLetter;
+        }
+    }
+    // WB7: AHLetter (MidLetter | MidNumLetQ) + AHLetter
+    if (matches!(from, W::MidLetter) || is_wb_midnumletq(from)) && is_wb_ahletter(to) {
+        return PrevAhLetter;
+    }
+    // WB7b: Hebrew_Letter + Double_Quote Hebrew_Letter
+    if matches!(from, W::Hebrew_Letter) && matches!(to, W::Double_Quote) {
+        return NextHebrew;
+    }
+    // WB7c: Hebrew_Letter Double_Quote + Hebrew_Letter
+    if matches!(from, W::Double_Quote) && matches!(to, W::Hebrew_Letter) {
+        return PrevHebrew;
+    }
+    if matches!(to, W::Numeric) {
+        // WB8: Numeric + Numeric; WB9: AHLetter + Numeric
+        if matches!(from, W::Numeric) || is_wb_ahletter(from) {
+            return NotBreak;
+        }
+        // WB11: Numeric (MidNum | MidNumLetQ) + Numeric
+        if matches!(from, W::MidNum) || is_wb_midnumletq(from) {
+            return PrevNumeric;
+        }
+    }
+    if matches!(from, W::Numeric) {
+        // WB10: Numeric + AHLetter
+        if is_wb_ahletter(to) {
+            return NotBreak;
+        }
+        // WB12: Numeric + (MidNum | MidNumLetQ) Numeric
+        if matches!(to, W::MidNum) || is_wb_midnumletq(to) {
+            return NextNumeric;
+        }
+    }
+    // WB13: Katakana + Katakana
+    if matches!(from, W::Katakana) && matches!(to, W::Katakana) {
+        return NotBreak;
+    }
+    // WB13a: (AHLetter | Numeric | Katakana | ExtendNumLet) + ExtendNumLet
+    if (is_wb_ahletter(from) || matches!(from, W::Numeric | W::Katakana | W::ExtendNumLet))
+        && matches!(to, W::ExtendNumLet)
+    {
+        return NotBreak;
+    }
+    // WB13b: ExtendNumLet + (AHLetter | Numeric | Katakana)
+    if matches!(from, W::ExtendNumLet)
+        && (is_wb_ahletter(to) || matches!(to, W::Numeric | W::Katakana))
+    {
+        return NotBreak;
+    }
+    // WB15/WB16: RI + RI
+    if matches!(from, W::Regional_Indicator) && matches!(to, W::Regional_Indicator) {
+        return RiPair;
+    }
+    // WB999: Any / Any
+    Break
+}
+
+static WB_TABLE: [[WbAction; 19]; 19] = {
+    let mut t = [[WbAction::Break; 19]; 19];
+    let mut i = 0;
+    while i < 19 {
+        let mut j = 0;
+        while j < 19 {
+            t[WB_TYPES[i] as usize][WB_TYPES[j] as usize] = wb_action(WB_TYPES[i], WB_TYPES[j]);
+            j += 1;
+        }
+        i += 1;
+    }
+    t
+};
 
 fn wb_get_next_main_code(
     enc: Encoding,
@@ -749,37 +1210,9 @@ pub fn onigenc_wb_is_break_position(
     };
 
     let cto = enc.mbc_to_code(s, p, end);
-    let mut from = wb_get_type(enc.mbc_to_code(s, prev, end));
+    let from = wb_get_type(enc.mbc_to_code(s, prev, end));
     let to = wb_get_type(cto);
 
-    // short cut
-    if from == Any && to == Any {
-        return true;
-    }
-    // WB3: CR + LF
-    if from == CR && to == LF {
-        return false;
-    }
-    // WB3a: (Newline|CR|LF) /
-    if matches!(from, Newline | CR | LF) {
-        return true;
-    }
-    // WB3b: / (Newline|CR|LF)
-    if matches!(to, Newline | CR | LF) {
-        return true;
-    }
-    // WB3c: ZWJ + {Extended_Pictographic}
-    if from == ZWJ && onigenc_unicode_is_code_ctype(cto, PROP_INDEX_EXTENDEDPICTOGRAPHIC) {
-        return false;
-    }
-    // WB3d: WSegSpace + WSegSpace
-    if from == WSegSpace && to == WSegSpace {
-        return false;
-    }
-    // WB4: X (Extend|Format|ZWJ)* -> X
-    if is_wb_ignore_tail(to) {
-        return false;
-    }
     // The type of the nearest character before `prev` that is not ignored; moves `prev` to it.
     let back = |prev: &mut usize, mut t: WbType| {
         while let Some(pp) = onigenc_get_prev_char_head(enc, s, start, *prev) {
@@ -791,107 +1224,50 @@ pub fn onigenc_wb_is_break_position(
         }
         t
     };
-    if is_wb_ignore_tail(from) {
-        from = back(&mut prev, from);
-    }
-    let next_is = |pred: &dyn Fn(WbType) -> bool| {
-        wb_get_next_main_code(enc, s, p, end).is_some_and(|(_, t)| pred(t))
-    };
 
-    if is_wb_ahletter(from) {
-        // WB5: AHLetter + AHLetter
-        if is_wb_ahletter(to) {
+    let mut action = WB_TABLE[from as usize][to as usize];
+    if matches!(action, WbAction::CheckZwj | WbAction::SkipExtendLeft) {
+        if action == WbAction::CheckZwj
+            && onigenc_unicode_is_code_ctype(cto, PROP_INDEX_EXTENDEDPICTOGRAPHIC)
+        {
             return false;
         }
-        // WB6: AHLetter + (MidLetter | MidNumLetQ) AHLetter
-        if (to == MidLetter || is_wb_midnumletq(to)) && next_is(&is_wb_ahletter) {
-            return false;
+        let from2 = back(&mut prev, from);
+        // WB3d (WSegSpace + WSegSpace) does not apply across Extend/Format/ZWJ.
+        if is_wb_ignore_tail(from2) || from2 == WSegSpace {
+            return true;
         }
+        action = WB_TABLE[from2 as usize][to as usize];
     }
 
-    // WB7: AHLetter (MidLetter | MidNumLetQ) + AHLetter
-    if (from == MidLetter || is_wb_midnumletq(from))
-        && is_wb_ahletter(to)
-        && is_wb_ahletter(back(&mut prev, Any))
-    {
-        return false;
-    }
-
-    if from == Hebrew_Letter {
-        // WB7a: Hebrew_Letter + Single_Quote
-        if to == Single_Quote {
-            return false;
+    match action {
+        WbAction::Break | WbAction::CheckZwj | WbAction::SkipExtendLeft => true,
+        WbAction::NotBreak => false,
+        WbAction::NextAhLetter => {
+            !wb_get_next_main_code(enc, s, p, end).is_some_and(|(_, t)| is_wb_ahletter(t))
         }
-        // WB7b: Hebrew_Letter + Double_Quote Hebrew_Letter
-        if to == Double_Quote && next_is(&|t| t == Hebrew_Letter) {
-            return false;
+        WbAction::PrevAhLetter => !is_wb_ahletter(back(&mut prev, Any)),
+        WbAction::NextHebrew => {
+            !wb_get_next_main_code(enc, s, p, end).is_some_and(|(_, t)| t == Hebrew_Letter)
         }
-    }
-
-    // WB7c: Hebrew_Letter Double_Quote + Hebrew_Letter
-    if from == Double_Quote && to == Hebrew_Letter && back(&mut prev, Any) == Hebrew_Letter {
-        return false;
-    }
-
-    if to == Numeric {
-        // WB8: Numeric + Numeric
-        if from == Numeric {
-            return false;
+        WbAction::PrevHebrew => back(&mut prev, Any) != Hebrew_Letter,
+        WbAction::NextNumeric => {
+            !wb_get_next_main_code(enc, s, p, end).is_some_and(|(_, t)| t == Numeric)
         }
-        // WB9: AHLetter + Numeric
-        if is_wb_ahletter(from) {
-            return false;
-        }
-        // WB11: Numeric (MidNum | MidNumLetQ) + Numeric
-        if (from == MidNum || is_wb_midnumletq(from)) && back(&mut prev, Any) == Numeric {
-            return false;
-        }
-    }
-
-    if from == Numeric {
-        // WB10: Numeric + AHLetter
-        if is_wb_ahletter(to) {
-            return false;
-        }
-        // WB12: Numeric + (MidNum | MidNumLetQ) Numeric
-        if (to == MidNum || is_wb_midnumletq(to)) && next_is(&|t| t == Numeric) {
-            return false;
-        }
-    }
-
-    // WB13: Katakana + Katakana
-    if from == Katakana && to == Katakana {
-        return false;
-    }
-    // WB13a: (AHLetter | Numeric | Katakana | ExtendNumLet) + ExtendNumLet
-    if (is_wb_ahletter(from) || matches!(from, Numeric | Katakana | ExtendNumLet))
-        && to == ExtendNumLet
-    {
-        return false;
-    }
-    // WB13b: ExtendNumLet + (AHLetter | Numeric | Katakana)
-    if from == ExtendNumLet && (is_wb_ahletter(to) || matches!(to, Numeric | Katakana)) {
-        return false;
-    }
-
-    // WB15: sot (RI RI)* RI + RI, WB16: [^RI] (RI RI)* RI + RI
-    if from == Regional_Indicator && to == Regional_Indicator {
-        let mut n = 0;
-        let mut q = prev;
-        while let Some(pp) = onigenc_get_prev_char_head(enc, s, start, q) {
-            q = pp;
-            if wb_get_type(enc.mbc_to_code(s, q, end)) != Regional_Indicator {
-                break;
+        WbAction::PrevNumeric => back(&mut prev, Any) != Numeric,
+        WbAction::RiPair => {
+            let mut n = 0;
+            let mut q = prev;
+            while let Some(pp) = onigenc_get_prev_char_head(enc, s, start, q) {
+                q = pp;
+                if wb_get_type(enc.mbc_to_code(s, q, end)) != Regional_Indicator {
+                    break;
+                }
+                n += 1;
             }
-            n += 1;
-        }
-        if n % 2 == 0 {
-            return false;
+            n % 2 != 0
         }
     }
-
-    // WB999: Any / Any
-    true
 }
 
 /// `enum EGCB_TYPE`; the order matters to the range tests below.
@@ -914,7 +1290,12 @@ pub(super) enum EgcbType {
     V,
 }
 
+#[inline]
 fn egcb_get_type(code: OnigCodePoint) -> EgcbType {
+    static LATIN1: [EgcbType; 256] = latin1_table(&EGCB_RANGES, EgcbType::Other);
+    if code < 256 {
+        return LATIN1[code as usize];
+    }
     static FIRST: Blocks = blocks(&EGCB_RANGES);
     range_type(&EGCB_RANGES, &FIRST, code).unwrap_or(EgcbType::Other)
 }
@@ -926,30 +1307,49 @@ enum EgcbBreak {
     UndefRiRi,
 }
 
-/// GB1 and GB2 are outside of this function.
-fn unicode_egcb_is_break_2code(from_code: OnigCodePoint, to_code: OnigCodePoint) -> EgcbBreak {
-    use EgcbBreak::*;
+#[derive(Clone, Copy)]
+enum EgcbAction {
+    NotBreak,
+    Break,
+    CheckGb11,
+    UndefRiRi,
+}
+
+const EGCB_TYPES: [EgcbType; 14] = [
+    EgcbType::Other,
+    EgcbType::CR,
+    EgcbType::LF,
+    EgcbType::Control,
+    EgcbType::Extend,
+    EgcbType::Prepend,
+    EgcbType::Regional_Indicator,
+    EgcbType::SpacingMark,
+    EgcbType::ZWJ,
+    EgcbType::L,
+    EgcbType::LV,
+    EgcbType::LVT,
+    EgcbType::T,
+    EgcbType::V,
+];
+
+const fn egcb_action(from: EgcbType, to: EgcbType) -> EgcbAction {
+    use EgcbAction::*;
     use EgcbType as E;
 
-    let from = egcb_get_type(from_code);
-    let to = egcb_get_type(to_code);
-    let is_control = |t| matches!(t, E::CR | E::LF | E::Control);
-
-    // short cut
-    if from == E::Other && to == E::Other {
+    if matches!(from, E::Other) && matches!(to, E::Other) {
         return Break;
     }
     // GB3
-    if from == E::CR && to == E::LF {
+    if matches!(from, E::CR) && matches!(to, E::LF) {
         return NotBreak;
     }
     // GB4, GB5
-    if is_control(from) || is_control(to) {
+    if matches!(from, E::CR | E::LF | E::Control) || matches!(to, E::CR | E::LF | E::Control) {
         return Break;
     }
-    if from >= E::L && to >= E::L {
+    if (from as u8) >= (E::L as u8) && (to as u8) >= (E::L as u8) {
         // GB6
-        if from == E::L && to != E::T {
+        if matches!(from, E::L) && !matches!(to, E::T) {
             return NotBreak;
         }
         // GB7
@@ -957,28 +1357,59 @@ fn unicode_egcb_is_break_2code(from_code: OnigCodePoint, to_code: OnigCodePoint)
             return NotBreak;
         }
         // GB8
-        if to == E::T && matches!(from, E::LVT | E::T) {
+        if matches!(to, E::T) && matches!(from, E::LVT | E::T) {
             return NotBreak;
         }
         return Break;
     }
     // GB9, GB9a, GB9b
-    if matches!(to, E::Extend | E::ZWJ | E::SpacingMark) || from == E::Prepend {
+    if matches!(to, E::Extend | E::ZWJ | E::SpacingMark) || matches!(from, E::Prepend) {
         return NotBreak;
     }
     // GB11
-    if from == E::ZWJ {
-        if onigenc_unicode_is_code_ctype(to_code, PROP_INDEX_EXTENDEDPICTOGRAPHIC) {
-            return UndefGb11;
-        }
-        return Break;
+    if matches!(from, E::ZWJ) {
+        return CheckGb11;
     }
     // GB12, GB13
-    if from == E::Regional_Indicator && to == E::Regional_Indicator {
+    if matches!(from, E::Regional_Indicator) && matches!(to, E::Regional_Indicator) {
         return UndefRiRi;
     }
     // GB999
     Break
+}
+
+static EGCB_TABLE: [[EgcbAction; 14]; 14] = {
+    let mut t = [[EgcbAction::Break; 14]; 14];
+    let mut i = 0;
+    while i < 14 {
+        let mut j = 0;
+        while j < 14 {
+            t[EGCB_TYPES[i] as usize][EGCB_TYPES[j] as usize] =
+                egcb_action(EGCB_TYPES[i], EGCB_TYPES[j]);
+            j += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
+/// GB1 and GB2 are outside of this function.
+#[inline]
+fn unicode_egcb_is_break_2code(from_code: OnigCodePoint, to_code: OnigCodePoint) -> EgcbBreak {
+    let from = egcb_get_type(from_code);
+    let to = egcb_get_type(to_code);
+    match EGCB_TABLE[from as usize][to as usize] {
+        EgcbAction::NotBreak => EgcbBreak::NotBreak,
+        EgcbAction::Break => EgcbBreak::Break,
+        EgcbAction::CheckGb11 => {
+            if onigenc_unicode_is_code_ctype(to_code, PROP_INDEX_EXTENDEDPICTOGRAPHIC) {
+                EgcbBreak::UndefGb11
+            } else {
+                EgcbBreak::Break
+            }
+        }
+        EgcbAction::UndefRiRi => EgcbBreak::UndefRiRi,
+    }
 }
 
 /// Is there a grapheme cluster boundary at `p`? `prev` is the head of the character before it,
@@ -1063,5 +1494,130 @@ mod tests {
     fn the_blocks_lead_to_the_range() {
         is_that_of_all(&EGCB_RANGES);
         is_that_of_all(&WB_RANGES);
+    }
+
+    #[test]
+    fn latin1_tables_match_ranges() {
+        let wb_blocks = blocks(&WB_RANGES);
+        let egcb_blocks = blocks(&EGCB_RANGES);
+        for code in 0..256u32 {
+            assert_eq!(
+                wb_get_type(code),
+                range_type(&WB_RANGES, &wb_blocks, code).unwrap_or(WbType::Any),
+                "wb {code:#x}"
+            );
+            assert_eq!(
+                egcb_get_type(code),
+                range_type(&EGCB_RANGES, &egcb_blocks, code).unwrap_or(EgcbType::Other),
+                "egcb {code:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn gperf_fold_and_unfold_tables_are_exact() {
+        // Every entry in UNICODE_FOLDS{1,2,3} must round-trip through fold{1,2,3}_key and unfold_key.
+        let mut expected_unfold = alloc::collections::BTreeMap::new();
+        let mut i = 0;
+        while i < UNICODE_FOLDS1.len() {
+            let fold = UNICODE_FOLDS1[i];
+            assert_eq!(onigenc_unicode_fold1_key(fold), Some(i), "fold1 {fold:#x}");
+            let list = unfolds(&UNICODE_FOLDS1, 1, i);
+            for &u in list {
+                expected_unfold.insert(u, (i, 1usize));
+            }
+            i += 2 + list.len();
+        }
+        let mut i = 0;
+        while i < UNICODE_FOLDS2.len() {
+            let (c0, c1) = (UNICODE_FOLDS2[i], UNICODE_FOLDS2[i + 1]);
+            assert_eq!(fold2_key(c0, c1), Some(i), "fold2 {c0:#x} {c1:#x}");
+            assert!(can_start_fold2(c0));
+            let list = unfolds(&UNICODE_FOLDS2, 2, i);
+            for &u in list {
+                expected_unfold.insert(u, (i, 2usize));
+            }
+            i += 3 + list.len();
+        }
+        let mut i = 0;
+        while i < UNICODE_FOLDS3.len() {
+            let (c0, c1, c2) = (
+                UNICODE_FOLDS3[i],
+                UNICODE_FOLDS3[i + 1],
+                UNICODE_FOLDS3[i + 2],
+            );
+            assert_eq!(
+                fold3_key(c0, c1, c2),
+                Some(i),
+                "fold3 {c0:#x} {c1:#x} {c2:#x}"
+            );
+            assert!(can_start_fold2(c0));
+            assert!(can_start_fold3(c0));
+            let list = unfolds(&UNICODE_FOLDS3, 3, i);
+            for &u in list {
+                expected_unfold.insert(u, (i, 3usize));
+            }
+            i += 4 + list.len();
+        }
+        let limit = if cfg!(miri) { 0x400 } else { 0x11_0000 };
+        for code in (0..limit).chain([0x0100_0041, u32::MAX]) {
+            assert_eq!(
+                unfold_key(code),
+                expected_unfold.get(&code).copied(),
+                "unfold {code:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn wb_table_handles_wsegspace_across_extend_and_zwj() {
+        // WSegSpace + WSegSpace => no break (WB3d)
+        let s = b"  ";
+        assert!(!onigenc_wb_is_break_position(
+            Encoding::Utf8,
+            s,
+            1,
+            None,
+            0,
+            s.len()
+        ));
+        // WSegSpace + Extend + WSegSpace => break (WB3d does NOT apply across Extend!)
+        let s = " \u{0301} ".as_bytes();
+        assert!(!onigenc_wb_is_break_position(
+            Encoding::Utf8,
+            s,
+            1,
+            None,
+            0,
+            s.len()
+        ));
+        assert!(onigenc_wb_is_break_position(
+            Encoding::Utf8,
+            s,
+            3,
+            None,
+            0,
+            s.len()
+        ));
+        // ZWJ + Extended_Pictographic => no break (WB3c)
+        let s = "\u{200d}\u{1f469}".as_bytes();
+        assert!(!onigenc_wb_is_break_position(
+            Encoding::Utf8,
+            s,
+            3,
+            None,
+            0,
+            s.len()
+        ));
+        // Hebrew_Letter + Single_Quote => no break (WB7a)
+        let s = "\u{05d0}'".as_bytes();
+        assert!(!onigenc_wb_is_break_position(
+            Encoding::Utf8,
+            s,
+            2,
+            None,
+            0,
+            s.len()
+        ));
     }
 }

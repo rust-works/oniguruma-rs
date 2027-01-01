@@ -1,8 +1,8 @@
 //! `ascii.c`, and the ASCII parts of `regenc.c`.
 
 use super::{
-    byte_at, onigenc_strlen, onigenc_with_ascii_strncmp, tables::ctype, ApplyAllCaseFoldFunc,
-    CaseFoldCodeItems, Encoding, OnigCaseFoldCodeItem,
+    byte_at, onigenc_strlen, onigenc_with_ascii_strncmp, tables::ctype, CaseFoldCodeItems,
+    Encoding, OnigCaseFoldCodeItem,
 };
 use crate::types::*;
 
@@ -24,7 +24,9 @@ pub(super) fn mbc_case_fold(s: &[u8], pp: &mut usize, lower: &mut [u8]) -> usize
     1
 }
 
-pub(super) fn onigenc_ascii_apply_all_case_fold(f: &mut ApplyAllCaseFoldFunc<'_>) -> i32 {
+pub(super) fn onigenc_ascii_apply_all_case_fold(
+    f: &mut impl FnMut(OnigCodePoint, &[OnigCodePoint]) -> i32,
+) -> i32 {
     // OnigAsciiLowerMap
     for upper in 0x41..=0x5au32 {
         let lower = upper + 0x20;

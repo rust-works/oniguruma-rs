@@ -4,7 +4,7 @@
 //! The choices made here change which start positions are tried, so they are C's, oddities
 //! included.
 
-use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use super::passes::*;
 use super::tune::{distance_add, distance_multiply};
@@ -169,8 +169,18 @@ struct OptStr {
     mm: MinMaxLen,
     anc: OptAnc,
     reach_end: bool,
-    len: usize,
+    len: u8,
     s: [u8; OPT_EXACT_MAXLEN],
+}
+
+impl OptStr {
+    #[inline]
+    fn clear(&mut self, mm: MinMaxLen) {
+        self.mm = mm;
+        self.anc = OptAnc::default();
+        self.reach_end = false;
+        self.len = 0;
+    }
 }
 
 /// `OptMap`: the bytes a match can have at a position.
@@ -198,21 +208,95 @@ pub(super) struct OptNode {
     map: OptMap,
 }
 
-/// One on the heap, as the recursion over the tree has no room on the stack, and the next that is
-/// not in use.
-#[derive(Debug, Default)]
-pub(super) struct Spare {
-    opt: OptNode,
-    next: Option<Box<Self>>,
+/// Inline `[OptNode; 4]` + overflow `Vec<OptNode>` pool on [`Compiler`].
+/// Recursive `optimize_*` functions pass `usize` slot indices instead of holding `OptNode`s on
+/// the call stack, avoiding both stack bloat and heap allocations for shallow trees.
+#[derive(Debug)]
+pub(super) struct OptPool {
+    inline: [OptNode; 4],
+    overflow: Vec<OptNode>,
+    used: usize,
+}
+
+impl OptPool {
+    pub(super) fn new() -> Self {
+        Self {
+            inline: [OptNode::default(); 4],
+            overflow: Vec::new(),
+            used: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self) -> usize {
+        let idx = self.used;
+        self.used += 1;
+        if idx >= 4 && idx - 4 >= self.overflow.len() {
+            self.grow_overflow();
+        }
+        idx
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_overflow(&mut self) {
+        self.overflow.push(OptNode::default());
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        self.used -= 1;
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> &OptNode {
+        if idx < 4 {
+            &self.inline[idx]
+        } else {
+            &self.overflow[idx - 4]
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, idx: usize) -> &mut OptNode {
+        if idx < 4 {
+            &mut self.inline[idx]
+        } else {
+            &mut self.overflow[idx - 4]
+        }
+    }
+
+    /// Returns mutable references to slots `a` and `b`, where `a < b`.
+    #[inline]
+    fn pair_mut(&mut self, a: usize, b: usize) -> (&mut OptNode, &mut OptNode) {
+        debug_assert!(a < b);
+        if b < 4 {
+            let (left, right) = self.inline.split_at_mut(b);
+            (&mut left[a], &mut right[0])
+        } else if a < 4 {
+            (&mut self.inline[a], &mut self.overflow[b - 4])
+        } else {
+            let (left, right) = self.overflow.split_at_mut(b - 4);
+            (&mut left[a - 4], &mut right[0])
+        }
+    }
 }
 
 impl OptNode {
-    /// `clear_node_opt_info` and `set_bound_node_opt_info`.
+    /// `clear_node_opt_info` and `set_bound_node_opt_info`. Skips zeroing unused `s` arrays and
+    /// skips zeroing `map.map` when `map.value == 0` (already all zeros).
     #[inline(never)]
     fn reset(&mut self, mm: MinMaxLen) {
-        *self = Self::default();
-        self.sb.mm = mm;
-        self.spr.mm = mm;
+        self.len = MinMaxLen::default();
+        self.anc = OptAnc::default();
+        self.sb.clear(mm);
+        self.sm.clear(MinMaxLen::default());
+        self.spr.clear(mm);
+        if self.map.value != 0 {
+            self.map = OptMap::default();
+        } else {
+            self.map.anc = OptAnc::default();
+        }
         self.map.mm = mm;
     }
 
@@ -221,7 +305,7 @@ impl OptNode {
     fn repeat_exact(&mut self, lower: i32, enc: Encoding) {
         let sb = self.sb;
         let mut i = 2;
-        while i <= lower && self.sb.len < OPT_EXACT_MAXLEN {
+        while i <= lower && usize::from(self.sb.len) < OPT_EXACT_MAXLEN {
             if concat_opt_exact(&mut self.sb, &sb, enc) {
                 break;
             }
@@ -298,23 +382,33 @@ fn comp_distance_value(d1: &MinMaxLen, d2: &MinMaxLen, v1: i32, v2: i32) -> i32 
 
 /// `concat_opt_exact`: true if `to` is full.
 fn concat_opt_exact(to: &mut OptStr, add: &OptStr, enc: Encoding) -> bool {
-    let mut full = false;
-    let s = &add.s[..add.len];
-    let mut p = 0;
-    let mut i = to.len;
-    while p < s.len() {
-        let len = enc.mbc_enc_len(s, p);
-        if i + len > OPT_EXACT_MAXLEN {
-            full = true;
-            break;
+    let s = &add.s[..usize::from(add.len)];
+    let i = usize::from(to.len);
+    let (p, full) = if enc == Encoding::Ascii {
+        let avail = OPT_EXACT_MAXLEN - i;
+        if s.len() <= avail {
+            (s.len(), false)
+        } else {
+            (avail, true)
         }
-        let n = len.min(s.len() - p);
-        to.s[i..i + n].copy_from_slice(&s[p..p + n]);
-        i += n;
-        p += n;
-    }
+    } else if i + s.len() + 3 <= OPT_EXACT_MAXLEN {
+        (s.len(), false)
+    } else {
+        let mut p = 0;
+        let mut full = false;
+        while p < s.len() {
+            let len = enc.mbc_enc_len(s, p);
+            if i + p + len > OPT_EXACT_MAXLEN {
+                full = true;
+                break;
+            }
+            p += len.min(s.len() - p);
+        }
+        (p, full)
+    };
+    to.s[i..i + p].copy_from_slice(&s[..p]);
 
-    to.len = i;
+    to.len = (i + p) as u8;
     to.reach_end = p == s.len() && add.reach_end;
 
     let mut anc = OptAnc::concat(to.anc, add.anc, 1, 1);
@@ -327,20 +421,25 @@ fn concat_opt_exact(to: &mut OptStr, add: &OptStr, enc: Encoding) -> bool {
 
 /// `concat_opt_exact_str`.
 fn concat_opt_exact_str(to: &mut OptStr, s: &[u8], enc: Encoding) {
-    let mut p = 0;
-    let mut i = to.len;
-    while p < s.len() && i < OPT_EXACT_MAXLEN {
-        let len = enc.mbc_enc_len(s, p);
-        if i + len > OPT_EXACT_MAXLEN {
-            break;
+    let i = usize::from(to.len);
+    let p = if enc == Encoding::Ascii {
+        s.len().min(OPT_EXACT_MAXLEN - i)
+    } else if i + s.len() + 3 <= OPT_EXACT_MAXLEN {
+        s.len()
+    } else {
+        let mut p = 0;
+        while p < s.len() && i + p < OPT_EXACT_MAXLEN {
+            let len = enc.mbc_enc_len(s, p);
+            if i + p + len > OPT_EXACT_MAXLEN {
+                break;
+            }
+            p += len.min(s.len() - p);
         }
-        let n = len.min(s.len() - p);
-        to.s[i..i + n].copy_from_slice(&s[p..p + n]);
-        i += n;
-        p += n;
-    }
+        p
+    };
+    to.s[i..i + p].copy_from_slice(&s[..p]);
 
-    to.len = i;
+    to.len = (i + p) as u8;
     if p >= s.len() {
         to.reach_end = true;
     }
@@ -348,27 +447,31 @@ fn concat_opt_exact_str(to: &mut OptStr, s: &[u8], enc: Encoding) {
 
 fn alt_merge_opt_exact(to: &mut OptStr, add: &OptStr, enc: Encoding) {
     if add.len == 0 || to.len == 0 || to.mm != add.mm {
-        *to = OptStr::default();
+        to.clear(MinMaxLen::default());
         return;
     }
 
+    let to_len = usize::from(to.len);
+    let add_len = usize::from(add.len);
+    let to_s = &to.s[..to_len];
+    let add_s = &add.s[..add_len];
     let mut i = 0;
-    while i < to.len && i < add.len {
-        if to.s[i] != add.s[i] {
+    while i < to_len && i < add_len {
+        if to_s[i] != add_s[i] {
             break;
         }
-        let len = enc.mbc_enc_len(&to.s, i);
-        if (1..len).any(|j| to.s.get(i + j) != add.s.get(i + j)) {
+        let len = enc.mbc_enc_len(to_s, i);
+        if (1..len).any(|j| to_s.get(i + j) != add_s.get(i + j)) {
             break;
         }
         i += len;
     }
     let i = i.min(OPT_EXACT_MAXLEN);
 
-    if !add.reach_end || i < add.len || i < to.len {
+    if !add.reach_end || i < add_len || i < to_len {
         to.reach_end = false;
     }
-    to.len = i;
+    to.len = i as u8;
 
     to.anc.alt_merge(&add.anc);
     if !to.reach_end {
@@ -492,10 +595,10 @@ fn concat_left_node_opt_info(enc: Encoding, to: &mut OptNode, add: &mut OptNode)
     if add.sb.len > 0 {
         if sb_reach {
             concat_opt_exact(&mut to.sb, &add.sb, enc);
-            add.sb = OptStr::default();
+            add.sb.clear(MinMaxLen::default());
         } else if sm_reach {
             concat_opt_exact(&mut to.sm, &add.sb, enc);
-            add.sb = OptStr::default();
+            add.sb.clear(MinMaxLen::default());
         }
     }
     select_opt_exact(&mut to.sm, &add.sb);
@@ -672,37 +775,18 @@ impl Compiler<'_, '_> {
         len.max(elen)
     }
 
-    #[inline(never)]
-    fn take_spare(&mut self) -> Box<Spare> {
-        let Some(mut x) = self.spare_opt.take() else {
-            return Box::default();
-        };
-        self.spare_opt = x.next.take();
-        x
-    }
-
-    fn give_back(&mut self, mut x: Box<Spare>) {
-        x.next = self.spare_opt.take();
-        self.spare_opt = Some(x);
-    }
-
     /// `optimize_nodes`; `mm` is the position of `node` in the match. What `opt` had before is
     /// gone.
-    fn optimize_nodes(
-        &mut self,
-        node: NodeId,
-        opt: &mut OptNode,
-        mm: MinMaxLen,
-    ) -> Result<(), i32> {
+    fn optimize_nodes(&mut self, node: NodeId, opt: usize, mm: MinMaxLen) -> Result<(), i32> {
         // these start with what is below them
-        match &self.env.tree[node].kind {
+        match &self.tuner.env.tree[node].kind {
             NodeKind::Alt(_) => return self.optimize_alt(node, opt, mm),
             NodeKind::Quant(_) => return self.optimize_quant(node, opt, mm),
             NodeKind::Bag(_) => return self.optimize_bag(node, opt, mm),
-            _ => opt.reset(mm),
+            _ => self.opt_pool.get_mut(opt).reset(mm),
         }
 
-        match &self.env.tree[node].kind {
+        match &self.tuner.env.tree[node].kind {
             NodeKind::List(_) => self.optimize_list(node, opt, mm),
             NodeKind::Ctype(_) => {
                 self.optimize_ctype(node, opt);
@@ -714,8 +798,8 @@ impl Compiler<'_, '_> {
                 Ok(())
             }
             NodeKind::Call(c) => {
-                if self.env.tree[node].has_status(ND_ST_RECURSION) {
-                    opt.len = MinMaxLen {
+                if self.tuner.env.tree[node].has_status(ND_ST_RECURSION) {
+                    self.opt_pool.get_mut(opt).len = MinMaxLen {
                         min: 0,
                         max: INFINITE_LEN,
                     };
@@ -733,10 +817,12 @@ impl Compiler<'_, '_> {
     /// `optimize_nodes` for what has nothing below it. On its own, as its locals would add to the
     /// native stack for each level in a build without optimization.
     #[inline]
-    fn optimize_plain(&mut self, node: NodeId, opt: &mut OptNode) {
-        match &self.env.tree[node].kind {
+    fn optimize_plain(&mut self, node: NodeId, opt: usize) {
+        let enc = self.tuner.reg.enc;
+        match &self.tuner.env.tree[node].kind {
             NodeKind::String(s) => {
-                concat_opt_exact_str(&mut opt.sb, &s.s, self.reg.enc);
+                let opt = self.opt_pool.get_mut(opt);
+                concat_opt_exact_str(&mut opt.sb, &s.s, enc);
                 if let Some(&c) = s.s.first() {
                     add_char_opt_map(&mut opt.map, c);
                 }
@@ -744,11 +830,12 @@ impl Compiler<'_, '_> {
                 opt.len = MinMaxLen { min: len, max: len };
             }
             NodeKind::CClass(cc) => {
+                let opt = self.opt_pool.get_mut(opt);
                 // no need to check ignore case (set in tune_tree())
                 if cc.mbuf.is_some() || cc.is_not() {
                     opt.len = MinMaxLen {
-                        min: self.reg.enc.min_enc_len() as OnigLen,
-                        max: self.reg.enc.max_enc_len() as OnigLen,
+                        min: enc.min_enc_len() as OnigLen,
+                        max: enc.max_enc_len() as OnigLen,
                     };
                 } else {
                     for (w, &bits) in (0..).zip(&cc.bs) {
@@ -761,10 +848,10 @@ impl Compiler<'_, '_> {
                     opt.len = MinMaxLen { min: 1, max: 1 };
                 }
             }
-            NodeKind::BackRef(_) if !self.env.tree[node].has_status(ND_ST_CHECKER) => {
+            NodeKind::BackRef(_) if !self.tuner.env.tree[node].has_status(ND_ST_CHECKER) => {
                 let min = self.node_min_byte_len(node);
                 let max = self.node_max_byte_len(node);
-                opt.len = MinMaxLen { min, max };
+                self.opt_pool.get_mut(opt).len = MinMaxLen { min, max };
             }
             _ => {}
         }
@@ -772,8 +859,8 @@ impl Compiler<'_, '_> {
 
     /// The length that `optimize_nodes` finds for a string or a class.
     fn plain_len(&self, node: NodeId) -> Option<MinMaxLen> {
-        let enc = self.reg.enc;
-        let (min, max) = match &self.env.tree[node].kind {
+        let enc = self.tuner.reg.enc;
+        let (min, max) = match &self.tuner.env.tree[node].kind {
             NodeKind::String(s) => (s.s.len(), s.s.len()),
             NodeKind::CClass(cc) if cc.mbuf.is_none() && !cc.is_not() => (1, 1),
             NodeKind::CClass(_) => (enc.min_enc_len(), enc.max_enc_len()),
@@ -786,10 +873,10 @@ impl Compiler<'_, '_> {
         })
     }
 
-    fn optimize_list(&mut self, node: NodeId, opt: &mut OptNode, mm: MinMaxLen) -> Result<(), i32> {
-        let mut spare = self.take_spare();
-        self.optimize_list_with(node, opt, mm, &mut spare.opt)?;
-        self.give_back(spare);
+    fn optimize_list(&mut self, node: NodeId, opt: usize, mm: MinMaxLen) -> Result<(), i32> {
+        let xo = self.opt_pool.push();
+        self.optimize_list_with(node, opt, mm, xo)?;
+        self.opt_pool.pop();
         Ok(())
     }
 
@@ -797,43 +884,47 @@ impl Compiler<'_, '_> {
     fn optimize_list_with(
         &mut self,
         node: NodeId,
-        opt: &mut OptNode,
+        opt: usize,
         mm: MinMaxLen,
-        xo: &mut OptNode,
+        xo: usize,
     ) -> Result<(), i32> {
         let mut pos = mm;
         let mut next = Some(node);
         while let Some(n) = next {
-            let c = self.env.tree[n].cons();
+            let c = self.tuner.env.tree[n].cons();
             self.optimize_nodes(c.car, xo, pos)?;
-            pos.add(&xo.len);
-            concat_left_node_opt_info(self.reg.enc, opt, xo);
+            let enc = self.tuner.reg.enc;
+            let (opt_node, xo_node) = self.opt_pool.pair_mut(opt, xo);
+            pos.add(&xo_node.len);
+            concat_left_node_opt_info(enc, opt_node, xo_node);
             next = c.cdr;
         }
         Ok(())
     }
 
-    fn optimize_alt(&mut self, node: NodeId, opt: &mut OptNode, mm: MinMaxLen) -> Result<(), i32> {
-        let c = self.env.tree[node].cons();
+    fn optimize_alt(&mut self, node: NodeId, opt: usize, mm: MinMaxLen) -> Result<(), i32> {
+        let c = self.tuner.env.tree[node].cons();
         self.optimize_nodes(c.car, opt, mm)?;
-        let mut spare = self.take_spare();
-        let xo = &mut spare.opt;
+        let xo = self.opt_pool.push();
         let mut next = c.cdr;
         while let Some(n) = next {
-            let c = self.env.tree[n].cons();
+            let c = self.tuner.env.tree[n].cons();
             self.optimize_nodes(c.car, xo, mm)?;
-            alt_merge_node_opt_info(opt, xo, self.reg.enc);
+            let enc = self.tuner.reg.enc;
+            let (opt_node, xo_node) = self.opt_pool.pair_mut(opt, xo);
+            alt_merge_node_opt_info(opt_node, xo_node, enc);
             next = c.cdr;
         }
-        self.give_back(spare);
+        self.opt_pool.pop();
         Ok(())
     }
 
-    fn optimize_ctype(&mut self, node: NodeId, opt: &mut OptNode) {
-        let enc = self.reg.enc;
-        let c = self.env.tree[node].ctype();
+    fn optimize_ctype(&mut self, node: NodeId, opt: usize) {
+        let enc = self.tuner.reg.enc;
+        let c = self.tuner.env.tree[node].ctype();
         let max = enc.max_enc_len() as OnigLen;
         let min;
+        let opt = self.opt_pool.get_mut(opt);
 
         if max == 1 {
             min = 1;
@@ -862,53 +953,43 @@ impl Compiler<'_, '_> {
         opt.len = MinMaxLen { min, max };
     }
 
-    fn optimize_anchor(
-        &mut self,
-        node: NodeId,
-        opt: &mut OptNode,
-        mm: MinMaxLen,
-    ) -> Result<(), i32> {
-        let anchor_type = self.env.tree[node].anchor().anchor_type;
+    fn optimize_anchor(&mut self, node: NodeId, opt: usize, mm: MinMaxLen) -> Result<(), i32> {
+        let anchor_type = self.tuner.env.tree[node].anchor().anchor_type;
         match anchor_type {
             ANCR_BEGIN_BUF | ANCR_BEGIN_POSITION | ANCR_BEGIN_LINE | ANCR_END_BUF
             | ANCR_SEMI_END_BUF | ANCR_END_LINE | ANCR_PREC_READ_NOT | ANCR_LOOK_BEHIND => {
-                opt.anc.add(anchor_type);
+                self.opt_pool.get_mut(opt).anc.add(anchor_type);
             }
             ANCR_PREC_READ => {
                 let body = self.body(node)?;
-                let mut spare = self.take_spare();
-                let xo = &mut spare.opt;
+                let xo = self.opt_pool.push();
                 self.optimize_nodes(body, xo, mm)?;
-                if xo.sb.len > 0 {
-                    opt.spr = xo.sb;
-                } else if xo.sm.len > 0 {
-                    opt.spr = xo.sm;
+                let (opt_node, xo_node) = self.opt_pool.pair_mut(opt, xo);
+                if xo_node.sb.len > 0 {
+                    opt_node.spr = xo_node.sb;
+                } else if xo_node.sm.len > 0 {
+                    opt_node.spr = xo_node.sm;
                 }
-                opt.spr.reach_end = false;
+                opt_node.spr.reach_end = false;
 
-                if xo.map.value > 0 {
-                    opt.map = xo.map;
+                if xo_node.map.value > 0 {
+                    opt_node.map = xo_node.map;
                 }
-                self.give_back(spare);
+                self.opt_pool.pop();
             }
             _ => {}
         }
         Ok(())
     }
 
-    fn optimize_quant(
-        &mut self,
-        node: NodeId,
-        opt: &mut OptNode,
-        mm: MinMaxLen,
-    ) -> Result<(), i32> {
-        let q = self.env.tree[node].quant();
+    fn optimize_quant(&mut self, node: NodeId, opt: usize, mm: MinMaxLen) -> Result<(), i32> {
+        let q = self.tuner.env.tree[node].quant();
         let (lower, upper, greedy) = (q.lower, q.upper, q.greedy);
 
         // Issue #175, ex. /\g<1>{0}(?<=|())/: empty and unused nodes in look-behind are
         // removed in tune_look_behind(), so the body is not looked at.
         if upper == 0 {
-            opt.reset(mm);
+            self.opt_pool.get_mut(opt).reset(mm);
             return Ok(());
         }
 
@@ -923,32 +1004,34 @@ impl Compiler<'_, '_> {
             Some(len) => len,
             None => {
                 self.optimize_nodes(body, opt, mm)?;
-                opt.len
+                self.opt_pool.get(opt).len
             }
         };
 
+        let enc = self.tuner.reg.enc;
+        let opt_node = self.opt_pool.get_mut(opt);
         if lower > 0 {
-            if lower > 1 && opt.sb.len > 0 && opt.sb.reach_end {
-                opt.repeat_exact(lower, self.reg.enc);
+            if lower > 1 && opt_node.sb.len > 0 && opt_node.sb.reach_end {
+                opt_node.repeat_exact(lower, enc);
             }
             if lower != upper {
-                opt.sb.reach_end = false;
-                opt.sm.reach_end = false;
+                opt_node.sb.reach_end = false;
+                opt_node.sm.reach_end = false;
             }
             if lower > 1 {
-                opt.sm.reach_end = false;
+                opt_node.sm.reach_end = false;
             }
         } else {
-            opt.reset(mm);
+            opt_node.reset(mm);
         }
 
         let max = if upper == INFINITE_REPEAT {
-            let n = &self.env.tree[body];
+            let n = &self.tuner.env.tree[body];
             if mm.max == 0
                 && greedy
                 && matches!(&n.kind, NodeKind::Ctype(c) if c.ctype == CTYPE_ANYCHAR)
             {
-                opt.anc.add(if n.has_status(ND_ST_MULTILINE) {
+                opt_node.anc.add(if n.has_status(ND_ST_MULTILINE) {
                     ANCR_ANYCHAR_INF_ML
                 } else {
                     ANCR_ANYCHAR_INF
@@ -964,21 +1047,22 @@ impl Compiler<'_, '_> {
         };
 
         let min = distance_multiply(len.min, lower);
-        opt.len = MinMaxLen { min, max };
+        opt_node.len = MinMaxLen { min, max };
         Ok(())
     }
 
-    fn optimize_bag(&mut self, node: NodeId, opt: &mut OptNode, mm: MinMaxLen) -> Result<(), i32> {
+    fn optimize_bag(&mut self, node: NodeId, opt: usize, mm: MinMaxLen) -> Result<(), i32> {
         let body = self.body(node)?;
-        match self.env.tree[node].bag().bag {
+        match self.tuner.env.tree[node].bag().bag {
             BagType::StopBacktrack | BagType::Option { .. } => self.optimize_nodes(body, opt, mm),
             BagType::Memory { regnum, .. } => {
-                let b = self.env.tree[node].bag_mut();
+                let b = self.tuner.env.tree[node].bag_mut();
                 b.opt_count = b.opt_count.saturating_add(1);
                 if b.opt_count > MAX_ND_OPT_INFO_REF_COUNT {
-                    opt.reset(mm);
-                    let n = &self.env.tree[node];
-                    opt.len = MinMaxLen {
+                    let opt_node = self.opt_pool.get_mut(opt);
+                    opt_node.reset(mm);
+                    let n = &self.tuner.env.tree[node];
+                    opt_node.len = MinMaxLen {
                         min: if n.has_status(ND_ST_FIXED_MIN) {
                             n.bag().min_len
                         } else {
@@ -993,52 +1077,58 @@ impl Compiler<'_, '_> {
                     return Ok(());
                 }
                 self.optimize_nodes(body, opt, mm)?;
-                if opt.anc.is_set(ANCR_ANYCHAR_INF_MASK)
-                    && mem_status_at0(self.env.backrefed_mem, regnum)
+                let opt_node = self.opt_pool.get_mut(opt);
+                if opt_node.anc.is_set(ANCR_ANYCHAR_INF_MASK)
+                    && mem_status_at0(self.tuner.env.backrefed_mem, regnum)
                 {
-                    opt.anc.remove(ANCR_ANYCHAR_INF_MASK);
+                    opt_node.anc.remove(ANCR_ANYCHAR_INF_MASK);
                 }
                 Ok(())
             }
             BagType::IfElse { then, els } => {
-                opt.reset(mm);
+                self.opt_pool.get_mut(opt).reset(mm);
                 // nothing is known without an Else, not even that it can take something
                 let Some(els) = els else {
                     self.re.lacks_else = true;
                     return Ok(());
                 };
                 let mut pos = mm;
-                let mut spare = self.take_spare();
-                let xo = &mut spare.opt;
+                let xo = self.opt_pool.push();
                 self.optimize_nodes(body, xo, pos)?;
-                pos.add(&xo.len);
-                concat_left_node_opt_info(self.reg.enc, opt, xo);
+                let enc = self.tuner.reg.enc;
+                {
+                    let (opt_node, xo_node) = self.opt_pool.pair_mut(opt, xo);
+                    pos.add(&xo_node.len);
+                    concat_left_node_opt_info(enc, opt_node, xo_node);
+                }
                 if let Some(then) = then {
                     self.optimize_nodes(then, xo, pos)?;
-                    concat_left_node_opt_info(self.reg.enc, opt, xo);
+                    let (opt_node, xo_node) = self.opt_pool.pair_mut(opt, xo);
+                    concat_left_node_opt_info(enc, opt_node, xo_node);
                 }
                 self.optimize_nodes(els, xo, mm)?;
-                alt_merge_node_opt_info(opt, xo, self.reg.enc);
-                self.give_back(spare);
+                {
+                    let (opt_node, xo_node) = self.opt_pool.pair_mut(opt, xo);
+                    alt_merge_node_opt_info(opt_node, xo_node, enc);
+                }
+                self.opt_pool.pop();
                 Ok(())
             }
         }
     }
 
     fn set_optimize_exact(&mut self, e: &OptStr) {
-        if e.len == 0 {
+        let len = usize::from(e.len);
+        if len == 0 {
             return;
         }
-        let enc = self.reg.enc;
-        let s = &e.s[..e.len];
-        self.re.exact = Exact {
-            len: e.len as u8,
-            s: e.s,
-        };
+        let enc = self.tuner.reg.enc;
+        let s = &e.s[..len];
+        self.re.exact = Exact { len: e.len, s: e.s };
 
         let allow_reverse = enc.is_allowed_reverse_match(s, 0, s.len());
 
-        if e.len >= 2 || allow_reverse {
+        if len >= 2 || allow_reverse {
             self.re.optimize = if allow_reverse {
                 self.re.exact_pair = rarest_two(s);
                 OptimizeType::StrFast
@@ -1053,7 +1143,7 @@ impl Compiler<'_, '_> {
         self.re.dist_max = e.mm.max;
 
         if self.re.dist_min != INFINITE_LEN {
-            self.re.threshold_len = self.re.dist_min.wrapping_add(e.len as OnigLen) as i32;
+            self.re.threshold_len = self.re.dist_min.wrapping_add(len as OnigLen) as i32;
         }
     }
 
@@ -1064,7 +1154,7 @@ impl Compiler<'_, '_> {
         self.re.dist_max = m.mm.max;
 
         if self.re.dist_min != INFINITE_LEN {
-            let min = self.reg.enc.min_enc_len() as OnigLen;
+            let min = self.tuner.reg.enc.min_enc_len() as OnigLen;
             self.re.threshold_len = self.re.dist_min.wrapping_add(min) as i32;
         }
     }
@@ -1076,15 +1166,10 @@ impl Compiler<'_, '_> {
 
     /// `set_optimize_info_from_tree`.
     pub(super) fn set_optimize_info_from_tree(&mut self, root: NodeId) -> Result<(), i32> {
-        let mut opt = OptNode::default();
-        if self.env.tree[root].is_list() {
-            // most are, and need no other than this one
-            let mut xo = OptNode::default();
-            self.optimize_list_with(root, &mut opt, MinMaxLen::default(), &mut xo)?;
-        } else {
-            self.optimize_nodes(root, &mut opt, MinMaxLen::default())?;
-        }
-        self.spare_opt = None;
+        let opt_idx = self.opt_pool.push();
+        self.optimize_nodes(root, opt_idx, MinMaxLen::default())?;
+        let mut opt = *self.opt_pool.get(opt_idx);
+        self.opt_pool.pop();
 
         self.re.anchor = opt.anc.left
             & (ANCR_BEGIN_BUF

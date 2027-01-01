@@ -10,6 +10,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use super::fuse::{HAS_JUMP, HAS_POP, HAS_SPECIALIZABLE};
 use super::tune::MinMaxCharLen;
 use super::{CheckPositionType, TextSegmentBoundaryType};
 use super::{Compiler, Follow, Next, Op, RepeatRange};
@@ -133,12 +134,20 @@ impl Compiler<'_, '_> {
 
     #[inline(never)]
     fn add_push(&mut self, addr: i32) {
+        self.codegen_flags |= HAS_SPECIALIZABLE;
         self.add_op(|| Op::Push { addr });
     }
 
     #[inline(never)]
     fn add_jump(&mut self, addr: i32) {
+        self.codegen_flags |= HAS_JUMP;
         self.add_op(|| Op::Jump { addr });
+    }
+
+    #[inline(never)]
+    fn add_pop(&mut self) {
+        self.codegen_flags |= HAS_POP;
+        self.add_op(|| Op::Pop);
     }
 
     #[inline(never)]
@@ -161,6 +170,7 @@ impl Compiler<'_, '_> {
         next_head_exact: Option<NodeId>,
     ) {
         let op = if let Some(h) = head_exact {
+            self.codegen_flags |= HAS_SPECIALIZABLE;
             Op::PushOrJumpExact1 {
                 addr,
                 c: self.first_byte(h),
@@ -171,6 +181,7 @@ impl Compiler<'_, '_> {
                 c: self.first_byte(n),
             }
         } else {
+            self.codegen_flags |= HAS_SPECIALIZABLE;
             Op::Push { addr }
         };
         self.add_op(|| op);
@@ -467,6 +478,9 @@ impl Compiler<'_, '_> {
             if c.cdr.is_some() {
                 let addr = len.wrapping_add(2);
                 let is_super = self.env.tree[n].has_status(ND_ST_SUPER);
+                if !is_super {
+                    self.codegen_flags |= HAS_SPECIALIZABLE;
+                }
                 self.add_op(|| {
                     if is_super {
                         Op::PushSuper { addr }
@@ -478,7 +492,7 @@ impl Compiler<'_, '_> {
             self.compile_tree(c.car)?;
             if c.cdr.is_some() {
                 let addr = goal.wrapping_sub(self.re.ops.len() as i32);
-                self.add_op(|| Op::Jump { addr });
+                self.add_jump(addr);
             }
             next = c.cdr;
         }
@@ -486,7 +500,7 @@ impl Compiler<'_, '_> {
     }
 
     fn compile_string(&mut self, node: NodeId) {
-        let sn = self.env.tree[node].str_();
+        let sn = self.tuner.env.tree[node].str_();
         if sn.s.is_empty() {
             return;
         }
@@ -494,7 +508,8 @@ impl Compiler<'_, '_> {
         if sn.flag & ND_STRING_CRUDE != 0 {
             add_string(ops, s, 1, s.len());
         } else {
-            for (start, mb_len, n) in string_runs(self.reg.enc, s) {
+            let enc = self.tuner.reg.enc;
+            for (start, mb_len, n) in string_runs(enc, s) {
                 add_string(ops, &s[start..], mb_len, n);
             }
         }
@@ -509,12 +524,17 @@ impl Compiler<'_, '_> {
             None if not => Op::CClassNot { bs, next },
             None => Op::CClass { bs, next },
             Some(m) => {
-                // mbuf->used: the count and the ranges
-                let used = m
-                    .first()
-                    .map_or(0, |&n| (n as usize).saturating_mul(2).saturating_add(1))
-                    .min(m.len());
-                let mb = Ranges::from(&m[..used]);
+                let mb = match m {
+                    CodeRangeBuf::Static(s) => Ranges::from_static(s),
+                    CodeRangeBuf::Owned(m) => {
+                        // mbuf->used: the count and the ranges
+                        let used = m
+                            .first()
+                            .map_or(0, |&n| (n as usize).saturating_mul(2).saturating_add(1))
+                            .min(m.len());
+                        Ranges::from(&m[..used])
+                    }
+                };
                 if bs.iter().all(|&w| w == 0) {
                     if not {
                         Op::CClassMbNot { mb }
@@ -710,12 +730,18 @@ impl Compiler<'_, '_> {
                     Op::AnyCharStarPeekNext { c }
                 }
             }
-            None if ml => Op::AnyCharMlStar {
-                follow: Follow::default(),
-            },
-            None => Op::AnyCharStar {
-                follow: Follow::default(),
-            },
+            None if ml => {
+                self.codegen_flags |= HAS_SPECIALIZABLE;
+                Op::AnyCharMlStar {
+                    follow: Follow::default(),
+                }
+            }
+            None => {
+                self.codegen_flags |= HAS_SPECIALIZABLE;
+                Op::AnyCharStar {
+                    follow: Follow::default(),
+                }
+            }
         };
         self.add_op(|| op);
         Ok(())
@@ -757,7 +783,7 @@ impl Compiler<'_, '_> {
         for i in 0..n {
             let addr = positive_int_multiply(n - i, tlen.wrapping_add(1))
                 .ok_or(ONIGERR_TOO_BIG_NUMBER_FOR_REPEAT_RANGE)?;
-            self.add_op(|| Op::Push { addr });
+            self.add_push(addr);
             self.compile_tree(body)?;
         }
         Ok(())
@@ -776,6 +802,9 @@ impl Compiler<'_, '_> {
         let id = self.re.num_repeat;
         self.re.num_repeat += 1;
         let addr = mod_tlen.wrapping_add(2);
+        if greedy {
+            self.codegen_flags |= HAS_SPECIALIZABLE;
+        }
         self.add_op(|| {
             if greedy {
                 Op::Repeat { id, addr }
@@ -876,7 +905,7 @@ impl Compiler<'_, '_> {
 
             self.add_push(len.wrapping_add(3));
             self.compile_tree(body)?;
-            self.add_op(|| Op::Pop);
+            self.add_pop();
             self.add_jump(len.wrapping_add(2).wrapping_neg());
         } else {
             let body = self.body(node)?;
@@ -978,7 +1007,7 @@ impl Compiler<'_, '_> {
         self.add_mark(id, false);
         self.compile_tree(body)?;
         self.add_op(|| Op::PopToMark { id });
-        self.add_op(|| Op::Pop);
+        self.add_pop();
         self.add_op(|| Op::Fail);
         Ok(())
     }
@@ -1089,7 +1118,7 @@ impl Compiler<'_, '_> {
             self.compile_tree(body)?;
             self.add_op(|| Op::PopToMark { id });
             self.add_op(|| Op::Fail);
-            self.add_op(|| Op::Pop);
+            self.add_pop();
             return Ok(());
         }
 
@@ -1107,7 +1136,7 @@ impl Compiler<'_, '_> {
             let clen = self.compile_length_tree(lead).unwrap_or_else(|e| e);
             addr = addr.wrapping_add(clen.wrapping_add(1));
         }
-        self.add_op(|| Op::Push { addr });
+        self.add_push(addr);
 
         if let Some(lead) = lead {
             self.compile_lead_node(lead)?;
@@ -1124,11 +1153,11 @@ impl Compiler<'_, '_> {
         });
         self.add_op(|| Op::PopToMark { id: mid2 });
         self.restore_right_range(mid1, false);
-        self.add_op(|| Op::Pop); // pop save val
+        self.add_pop(); // pop save val
         self.add_op(|| Op::Fail);
         self.restore_right_range(mid1, false);
-        self.add_op(|| Op::Pop); // pop mark
-        self.add_op(|| Op::Pop); // pop save val
+        self.add_pop(); // pop mark
+        self.add_pop(); // pop save val
         Ok(())
     }
 
