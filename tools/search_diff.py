@@ -8,6 +8,7 @@ needs gcc.
 Exits 1 on a difference. A case that crashes or hangs the C is counted and left out.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import random
 import re
@@ -296,6 +297,19 @@ def rewrite_limits(line, ca):
     return ' '.join(parts) + '\n'
 
 
+def run_parallel(program, lines, timeout, args=(), batch=200):
+    """Runs independent batches concurrently, preserving output order."""
+    workers = min(8, os.cpu_count() or 1)
+    if workers <= 1 or len(lines) <= batch:
+        return run(program, lines, timeout, args, batch=batch)
+    chunks = [lines[i:i + batch] for i in range(0, len(lines), batch)]
+    out = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for got in pool.map(lambda c: run(program, c, timeout, args, batch=batch), chunks):
+            out.extend(got)
+    return out
+
+
 def compare_results(lines, c_out, rs_out, extra, c_exe):
     """ADR-0006 differential oracle:
     - When neither C nor port hits a limit (-15, -17, -18), require exact equality (ignoring
@@ -354,7 +368,7 @@ def compare_results(lines, c_out, rs_out, extra, c_exe):
         ulines = [rewrite_limits(item[1], item[4]) for item in need_unlim]
         uniq_ulines = list(dict.fromkeys(ulines))
         uargs = [x for x in extra if x == 'primed']
-        u_map = dict(zip(uniq_ulines, run(c_exe, uniq_ulines, 15, uargs, batch=200)))
+        u_map = dict(zip(uniq_ulines, run_parallel(c_exe, uniq_ulines, 15, uargs, batch=200)))
         for (idx, _line, a, b, ca, pb), uline in zip(need_unlim, ulines):
             u = u_map[uline]
             if u.startswith('CRASH'):
@@ -384,7 +398,7 @@ def compare_results(lines, c_out, rs_out, extra, c_exe):
         flines = [item[1] for item in need_fresh]
         uniq_flines = list(dict.fromkeys(flines))
         # 'state' without 'shared' gives each start offset a fresh MatchParam in search_dump.
-        f_map = dict(zip(uniq_flines, run(c_exe, uniq_flines, 60, ['state'], batch=200)))
+        f_map = dict(zip(uniq_flines, run_parallel(c_exe, uniq_flines, 60, ['state'], batch=200)))
         failed_idx = {d[0] for d in diffs}
         for (idx, fline, a, b, ca, pb) in need_fresh:
             if idx in failed_idx:
