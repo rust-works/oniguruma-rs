@@ -19,6 +19,8 @@ thread_local! {
     /// How many allocations are still granted, and how many are refused after that.
     static LEFT: Cell<(usize, usize)> = const { Cell::new((usize::MAX, 0)) };
     static REFUSED: Cell<usize> = const { Cell::new(0) };
+    /// Total bytes allocated in the current thread while measuring.
+    static BYTES_ALLOCED: Cell<usize> = const { Cell::new(0) };
 }
 
 fn is_refused() -> bool {
@@ -44,6 +46,7 @@ unsafe impl GlobalAlloc for Refusing {
         if is_refused() {
             return core::ptr::null_mut();
         }
+        BYTES_ALLOCED.with(|b| b.set(b.get().saturating_add(layout.size())));
         // SAFETY: as the caller has promised.
         unsafe { System.alloc(layout) }
     }
@@ -57,6 +60,7 @@ unsafe impl GlobalAlloc for Refusing {
         if is_refused() {
             return core::ptr::null_mut();
         }
+        BYTES_ALLOCED.with(|b| b.set(b.get().saturating_add(size.saturating_sub(layout.size()))));
         // SAFETY: as the caller has promised.
         unsafe { System.realloc(p, layout, size) }
     }
@@ -72,6 +76,13 @@ fn with_refusals<T>(granted: usize, refused: usize, f: impl FnOnce() -> T) -> (T
     let r = f();
     LEFT.with(|left| left.set((usize::MAX, 0)));
     (r, REFUSED.with(Cell::get))
+}
+
+/// Runs `f` and returns its result together with the bytes allocated on this thread.
+fn measure_bytes<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    BYTES_ALLOCED.with(|b| b.set(0));
+    let r = f();
+    (r, BYTES_ALLOCED.with(Cell::get))
 }
 
 type Found = Result<Option<usize>, i32>;
@@ -658,5 +669,57 @@ fn nested_many_groups_oom_and_deferred_clear() {
         assert_eq!(region.num_regs(), n + 1);
         assert!(region.beg.iter().all(|&b| b == ONIG_REGION_NOTPOS as isize));
         assert!(region.end.iter().all(|&e| e == ONIG_REGION_NOTPOS as isize));
+    }
+}
+
+/// Verifies that `match_stack_limit` and `retry_limit_in_search` bound actual memory and time in
+/// `Mode::KNOWN` (even on large inputs where an unchecked `Mode::KNOWN` would allocate tens of
+/// megabytes or spend many seconds).
+#[test]
+fn limits_bound_memory_and_time_in_known_mode() {
+    // 1. `match_stack_limit = 1_000` must cap `Mode::KNOWN` stack memory on a 500 KB input
+    //    (without the check this allocated ~73 MiB and returned mismatch).
+    {
+        let re = compile(br"(?:(?:b|b)*q|b*(?:a|a)*[cd])[xz]", 0);
+        let sub = format!("{}{}cy", "b".repeat(8), "a".repeat(500_000));
+        let mut mp = MatchParam::new();
+        mp.retry_limit_in_match = 10_000_000;
+        mp.match_stack_limit = 1_000;
+        // Warm up so `Mode::KNOWN` is active on the measured call.
+        for _ in 0..3 {
+            let _ = onig_search_with_param(&re, b"bbbbbbbbacy", 0, 11, None, 0, &mut mp);
+        }
+        let mut fresh = MatchParam::new();
+        fresh.retry_limit_in_match = 10_000_000;
+        fresh.match_stack_limit = 1_000;
+        let (res, bytes) = measure_bytes(|| {
+            onig_search_with_param(&re, sub.as_bytes(), 0, sub.len(), None, 0, &mut fresh)
+        });
+        assert_eq!(res, Err(ONIGERR_MATCH_STACK_LIMIT_OVER));
+        assert!(
+            bytes < 4 * 1024 * 1024,
+            "Mode::KNOWN allocated {bytes} bytes with match_stack_limit=1000"
+        );
+    }
+
+    // 2. `retry_limit_in_search = 100_000` must bound `Mode::KNOWN` (`per_attempt == true`) time
+    //    on `(.)(?:a|a)*\1[yz]` over 32,000 `'a'`s (without the check this took ~10s).
+    {
+        let re = compile(br"(.)(?:a|a)*\1[yz]", 0);
+        let sub = format!("{}by", "a".repeat(32_000));
+        let mut mp = MatchParam::new();
+        mp.retry_limit_in_match = 10_000_000;
+        mp.retry_limit_in_search = 100_000;
+        for _ in 0..3 {
+            let _ = onig_search_with_param(&re, b"aaaaaby", 0, 7, None, 0, &mut mp);
+        }
+        let start = std::time::Instant::now();
+        let res = onig_search_with_param(&re, sub.as_bytes(), 0, sub.len(), None, 0, &mut mp);
+        let elapsed = start.elapsed();
+        assert_eq!(res, Err(ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER));
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "Mode::KNOWN took {elapsed:?} with retry_limit_in_search=100000"
+        );
     }
 }

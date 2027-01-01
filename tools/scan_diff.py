@@ -24,10 +24,28 @@ RUNS = [0, 1, 3, 7, 14, 15, 16, 17, 18, 30, 31, 32, 33, 34, 47, 48, 49, 63, 64, 
 OTHERS = [c.encode() for c in '@#,éあ漢\n0xKſ\U0001f600\x7f']
 MALFORMED = [bytes([c]) for c in (0x80, 0xa9, 0xbf, 0xc0, 0xc3, 0xe3, 0xf0, 0xf4, 0xf8, 0xfc,
                                   0xff, 0)] + [b'\xe3\x81', b'\xf0\x9f', b'\xf0\x9f\x98']
+TEDDY_LITERALS = ['ab', 'cd', 'ef', 'gh', 'aa', 'bb', 'xy', 'foo', 'bar', 'baz',
+                  'é', 'ß', 'あ', 'éa', 'あい', '[@#][@#]', '[ab][cd]', '[!@][#$]']
+TEDDY_PREFIXES = ['', '', '(?<=\\w)', '(?<=a)', '(?<!a)', '(?=(?:\\s|\\s\\s)*!)',
+                  '(?=(?:a|aa)*!)', '(?=a)', '(?!z)', '^', '\\b', '\\G']
+
+
+def teddy_pattern(r):
+    branches = [r.choice(TEDDY_LITERALS) for _ in range(r.randint(2, 6))]
+    prefix = r.choice(TEDDY_PREFIXES)
+    if not prefix:
+        return '|'.join(branches)
+    if r.random() < 0.5:
+        branches[0] = prefix + branches[0]
+        return '|'.join(branches)
+    return prefix + '(?:' + '|'.join(branches) + ')'
 
 
 def pattern(r):
-    if r.random() < 0.45:
+    x = r.random()
+    if x < 0.22:
+        return teddy_pattern(r)
+    if x < 0.55:
         return r.choice(SETS) + r.choice(['', '', r.choice(POSSESSIVE), r.choice(BODIES)])
     body = r.choice(BODIES)
     before = r.choice(['', '', '', '(', '(?:', '(?>', 'x', '(?<=a)', '\\b', '[ab]'])
@@ -41,6 +59,11 @@ def pattern(r):
 
 
 def subject(r):
+    if r.random() < 0.2:
+        # Short mixes of malformed UTF-8 bytes, spaces, and short literals for Teddy edge cases.
+        atoms = [b'a', b'b', b'ab', b' ', b'  ', b'x', b'!', 'é'.encode(), 'ß'.encode(),
+                 b'\xc3', b'\x80', b'\xe3', b'\xff', b'\xc3\x9f']
+        return b''.join(r.choice(atoms) for _ in range(r.randint(4, 24)))
     s = b''
     malformed = r.random() < 0.6
     for _ in range(r.randint(1, 5)):
