@@ -29,7 +29,7 @@ enum LazyOutcome {
 const ASCII_WORD: [u32; 4] = [0, 0x03ff_0000, 0x87ff_fffe, 0x07ff_fffe];
 
 /// How many entries the way that `other` of `Op::PushSet` is about can push before it fails.
-pub(super) const OTHER_ROOM: u16 = 3;
+pub(crate) const OTHER_ROOM: u16 = 3;
 
 /// The set of `c` alone. Made as a whole: it is mostly read at once, and a processor lets a read of
 /// all wait for a write to a part of it just before.
@@ -888,15 +888,19 @@ impl Program {
         Some(Box::new(AltTable { by_byte, branches }))
     }
 
-    /// What the matcher's unchecked accesses rest on: every operation it can go to from
-    /// another is one of `ops` (the next one, the last being `End`; the one after that where
-    /// an empty loop skips; the targets of jumps, calls and repeats), and every group number
-    /// it indexes the captures with is at most `num_mem`.
+    /// What the matcher's unchecked accesses rest on: `ops` ends with `[.., Op::End, Op::Finish]`,
+    /// no other `Op::Finish` appears in `ops`, every operation the matcher can go to from another
+    /// is in `0..ops.len() - 1` (the next one, the last being `End`; the one after that where an
+    /// empty loop skips; the targets of jumps, calls and repeats), and every group number it
+    /// indexes the captures with is at most `num_mem`.
     ///
     /// The numbers of repeats and callouts are checked too, though the matcher indexes with
     /// those as usual.
     pub(super) fn verify(&self) -> bool {
-        let len = self.ops.len();
+        let Some((Op::Finish, code)) = self.ops.split_last() else {
+            return false;
+        };
+        let len = code.len();
         let inside = |i: usize, addr: i32| target(i, addr, len).is_some();
         let next_in = |i: usize, next: Next| next.target(i, len).is_some();
         let groups = self.num_mem;
@@ -904,9 +908,10 @@ impl Program {
         let repeat = |id: i32| usize::try_from(id).is_ok_and(|id| id < self.repeat_range.len());
         let callout = |num: i32| num >= 1 && num as usize <= self.extra.callouts.len();
         groups >= 0
-            && matches!(self.ops.last(), Some(Op::End))
+            && matches!(code.last(), Some(Op::End))
             && self.repeat_range.iter().all(|r| r.pcode < len)
-            && self.ops.iter().enumerate().all(|(i, op)| match *op {
+            && code.iter().enumerate().all(|(i, op)| match *op {
+                Op::Finish => false,
                 Op::Str1 { next, .. }
                 | Op::Str2 { next, .. }
                 | Op::Str { next, .. }

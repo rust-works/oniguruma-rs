@@ -359,7 +359,7 @@ fn rounds(ops: &[Op], i: usize, c: u8, rest: &[u8]) -> usize {
 
 #[cold]
 #[inline(never)]
-fn rounds_far(bs: &BitSet, is_not: bool, c: u8, d: u8, rest: &[u8]) -> usize {
+pub(super) fn rounds_far(bs: &BitSet, is_not: bool, c: u8, d: u8, rest: &[u8]) -> usize {
     let mut ascii_stop: Ascii = if is_not {
         [bs[0], bs[1], bs[2], bs[3]]
     } else {
@@ -2556,7 +2556,7 @@ pub(super) struct PeekRun {
 }
 
 #[inline(never)]
-fn peek_run(enc: Encoding, ml: bool, str: &[u8], s: usize, c: u8) -> PeekRun {
+pub(super) fn peek_run(enc: Encoding, ml: bool, str: &[u8], s: usize, c: u8) -> PeekRun {
     if enc == Encoding::Utf8 {
         let stop = if ml { None } else { Some(b'\n') };
         peek_run_utf8_stop(str, s, c, stop, true, 0, 0)

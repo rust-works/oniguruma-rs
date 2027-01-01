@@ -1389,9 +1389,15 @@ fn general_search(
     // as the limit. Then a later attempt can meet the limit that needs less than those before it.
     let stack_limit = mp.match_stack_limit;
     let num_regs = reg.num_mem as usize + 1;
-    if !has_room_for(&mut mp.mem, num_regs) {
-        return search_without_memory(reg, str, area, region);
-    }
+    let mut local_mem = [[INVALID; 2]; 1];
+    let mem: &mut [[usize; 2]] = if reg.num_mem == 0 {
+        &mut local_mem
+    } else {
+        if !has_room_for(&mut mp.mem, num_regs) {
+            return search_without_memory(reg, str, area, region);
+        }
+        &mut mp.mem[..num_regs]
+    };
     let can_skip = is_plain
         && has_room_for_first(mp.retry_limit_in_match, first_cap)
         && (stack_limit == 0 || stack_limit > MOST_BEFORE);
@@ -1410,7 +1416,7 @@ fn general_search(
         retry_limit_in_search_counter: 0,
         best_len: ONIG_MISMATCH as isize,
         best_s: 0,
-        mem: &mut mp.mem[..num_regs],
+        mem,
         now: Now::default(),
     };
 

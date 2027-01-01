@@ -287,7 +287,9 @@ fn run(out: &mut String, enc: Encoding, options: u32, depth: u32, pattern: &[u8]
     }
 
     out.push_str(" ops:");
-    for o in re.ops() {
+    let ops = re.ops();
+    let ops = ops.strip_suffix(&[Op::Finish]).unwrap_or(ops);
+    for o in ops {
         out.push_str(" (");
         op(out, o);
         out.push(')');

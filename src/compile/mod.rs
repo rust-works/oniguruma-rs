@@ -23,6 +23,7 @@ use crate::parse::*;
 use crate::syntax::*;
 use crate::types::*;
 
+pub(crate) use fuse::OTHER_ROOM;
 pub(crate) use one_pass::{
     First, MOST_BEFORE, MOST_LOOKED_AT, MOST_REPEATS, MOST_TRIED, MOST_TRIED_OPS, SHORT,
 };
@@ -296,6 +297,7 @@ fn compile_program(
     re.num_mem = reg.num_mem;
     re.extra = core::mem::take(&mut reg.extra);
     re.specialize(flags);
+    re.ops.push(Op::Finish);
     re.literal = re.only_literal();
     Ok(())
 }
@@ -312,7 +314,7 @@ pub(crate) const NOT_FIRST_MATCH: OnigOptionType =
 impl Program {
     /// For `literal`.
     fn only_literal(&self) -> Literal {
-        let (string, anchor, kind) = match &self.ops[..] {
+        let (string, anchor, kind) = match self.code() {
             [string, Op::End] => (string, 0, Literal::Anywhere),
             [string, Op::EndBuf, Op::End] => (string, ANCR_END_BUF, Literal::AtEnd),
             [string, Op::SemiEndBuf, Op::End] if !self.exact.contains(&b'\n') => {
@@ -400,6 +402,15 @@ impl Program {
     /// The byte code.
     pub fn ops(&self) -> &[Op] {
         &self.ops
+    }
+
+    /// The byte code without the trailing [`Op::Finish`] sentinel.
+    #[inline(always)]
+    pub(crate) fn code(&self) -> &[Op] {
+        match self.ops.split_last() {
+            Some((Op::Finish, code)) => code,
+            _ => &self.ops,
+        }
     }
 
     /// The number of capture groups, counted from 1.
@@ -498,7 +509,7 @@ impl Compiler<'_, '_> {
         self.set_optimize_info_from_tree(root)?;
 
         // Pre-size from the tuned tree so most patterns emit bytecode without reallocating.
-        let room = self.tuner.env.tree.nodes.len() + self.tuner.env.num_mem.max(0) as usize + 4;
+        let room = self.tuner.env.tree.nodes.len() + self.tuner.env.num_mem.max(0) as usize + 5;
         self.re.ops = Vec::with_capacity(room);
         self.compile_tree(root)?;
         if self.tuner.env.keep_num > 0 {
@@ -534,12 +545,14 @@ mod tests {
 
     use super::*;
 
-    /// `verify` on `ops` followed by `End`, with two groups and one repeat.
+    /// `verify` on `ops` followed by `End` and the trailing `Finish` sentinel, with two groups
+    /// and one repeat.
     fn accepts(ops: &[Op]) -> bool {
         let reg = onig_reg_init(0, 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG).unwrap();
         let mut p = Program::empty(&reg);
         p.ops = ops.to_vec();
         p.ops.push(Op::End);
+        p.ops.push(Op::Finish);
         p.num_mem = 2;
         p.repeat_range.push(RepeatRange::default());
         p.verify()
@@ -680,6 +693,7 @@ mod tests {
             assert!(!accepts(&[Op::RepeatInc { id }]));
         }
         assert!(!accepts(&[Op::CalloutName { num: 1, id: 1 }]));
+        assert!(!accepts(&[Op::Finish]));
     }
 
     /// Each entry of the table on its own, at the least number that is wrong and around it.
@@ -724,7 +738,7 @@ mod tests {
         let reg = onig_reg_init(0, 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG).unwrap();
         for (op, is_right) in [(Op::Jump { addr: 1 }, true), (Op::Jump { addr: 2 }, false)] {
             let mut p = Program::empty(&reg);
-            p.ops = [op, Op::End].to_vec();
+            p.ops = [op, Op::End, Op::Finish].to_vec();
             let is_made = Regex::verified(p, |_| (), || ()).is_ok();
             assert_eq!(is_made, is_right);
         }
@@ -843,6 +857,14 @@ mod tests {
         assert!(!p.verify());
         p.ops.push(Op::Fail);
         assert!(!p.verify());
+        p.ops = [Op::End].to_vec();
+        assert!(!p.verify());
+        p.ops = [Op::Finish].to_vec();
+        assert!(!p.verify());
+        p.ops = [Op::Fail, Op::Finish].to_vec();
+        assert!(!p.verify());
+        p.ops = [Op::End, Op::Finish].to_vec();
+        assert!(p.verify());
     }
 
     /// Whether the parser says that there may be strings to join in `pattern`, and whether there
