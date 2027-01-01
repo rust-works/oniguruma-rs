@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Self-test for tools/search_diff.py's compare_results oracle.
+
+Ensures real outcome differences (including with --state '#...' annotations, unexpected port limit
+errors, and wrong answers when C hits a limit) are always reported as differences.
+"""
+import os
+import unittest
+
+from parse_diff import build
+import search_diff as sd
+
+
+class CompareResultsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build('search_dump')
+        cls.c_exe = os.path.join(sd.OUT, 'search_dump')
+
+    def test_detects_non_limit_difference(self):
+        line = 'utf8 256 0 100000 0 0 0 61 61\n'
+        c_out = ['R 0=0,1;/0/ 0=0,1;']
+        rs_out = ['R -1/-1/ -1']
+        crashes, diffs, verified, capped = sd.compare_results([line], c_out, rs_out, [], self.c_exe)
+        self.assertEqual(crashes, [])
+        self.assertEqual(len(diffs), 1)
+        self.assertEqual((verified, capped), (0, 0))
+
+    def test_state_strips_annotations_but_catches_real_diffs(self):
+        line = 'utf8 256 0 100000 0 0 0 61 61\n'
+        # Same outcomes, differing '#state': allowed under ADR-0006.
+        c_same = ['R -1#320,2/-1#320,2/ -1#320,2']
+        rs_same = ['R -1#-/-1#-/ -1#-']
+        _, diffs, _, _ = sd.compare_results([line], c_same, rs_same, ['state'], self.c_exe)
+        self.assertEqual(diffs, [])
+
+        # Differing outcomes with '#state': MUST be flagged as a difference.
+        c_diff = ['R 319=319,320;#320,2/319#320,2/ 319=319,320;#320,2']
+        rs_diff = ['R -15#-/-15#-/ -15#-']
+        _, diffs, _, _ = sd.compare_results([line], c_diff, rs_diff, ['state'], self.c_exe)
+        self.assertEqual(len(diffs), 1)
+
+    def test_port_limit_error_where_c_succeeds_is_diff(self):
+        line = 'utf8 256 0 100000 0 0 0 61 61\n'
+        c_out = ['R -1/-1/ -1']
+        for code in ('-15', '-17', '-18'):
+            rs_out = [f'R {code}/{code}/ {code}']
+            _, diffs, _, _ = sd.compare_results([line], c_out, rs_out, ['state'], self.c_exe)
+            self.assertEqual(len(diffs), 1, f'port {code} vs C -1 should diff')
+
+    def test_c_limit_oracle_checks_unlimited_c_answer(self):
+        # Pattern 'a' on 'a' (3 start offsets: 0, 1, 2): unlimited C matches 0..1 at start 0, -1 at 1 and 2.
+        line = 'utf8 256 0 1 0 0 0 61 61\n'
+        c_out = ['R -17/-17/ -17 -1/-1/ -1 -1/-1/ -1']
+
+        # Port matches unlimited C -> verified relaxed-limit win.
+        rs_ok = ['R 0=0,1;/0/ 0=0,1; -1/-1/ -1 -1/-1/ -1']
+        _, diffs, verified, capped = sd.compare_results([line], c_out, rs_ok, [], self.c_exe)
+        self.assertEqual(diffs, [])
+        self.assertEqual((verified, capped), (1, 0))
+
+        # Port disagrees with unlimited C -> MUST be flagged as a difference.
+        rs_bad = ['R -1/-1/ -1 -1/-1/ -1 -1/-1/ -1']
+        _, diffs, verified, capped = sd.compare_results([line], c_out, rs_bad, [], self.c_exe)
+        self.assertEqual(len(diffs), 1)
+        self.assertEqual((verified, capped), (0, 0))
+
+
+if __name__ == '__main__':
+    unittest.main()
