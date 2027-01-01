@@ -115,9 +115,15 @@ impl Encoding {
     /// The length the lead byte at `p` announces; it is not checked against what follows.
     #[inline]
     pub fn mbc_enc_len(self, s: &[u8], p: usize) -> usize {
+        self.mbc_enc_len_byte(byte_at(s, p))
+    }
+
+    /// The length the lead byte `c` announces; it is not checked against what follows.
+    #[inline(always)]
+    pub(crate) fn mbc_enc_len_byte(self, c: u8) -> usize {
         match self {
             Self::Ascii => 1,
-            Self::Utf8 => utf8::mbc_enc_len(byte_at(s, p)),
+            Self::Utf8 => utf8::mbc_enc_len(c),
         }
     }
 
