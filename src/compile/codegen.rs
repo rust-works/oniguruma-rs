@@ -176,6 +176,7 @@ impl Compiler<'_, '_> {
                 c: self.first_byte(h),
             }
         } else if let Some(n) = next_head_exact {
+            self.codegen_flags |= HAS_SPECIALIZABLE;
             Op::PushIfPeekNext {
                 addr,
                 c: self.first_byte(n),

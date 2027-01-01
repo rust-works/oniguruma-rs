@@ -1,10 +1,11 @@
 //! `match_at`.
 
 use super::callout::{CalloutData, Callouts, ONIG_CALLOUT_FAIL, ONIG_CALLOUT_SUCCESS};
+use super::one_pass::peek_body_run;
 use super::stack::*;
 use super::{fill, Region};
 use crate::compile::{
-    CheckPositionType, Follow, Next, Op, Regex, StackPopLevel, TextSegmentBoundaryType,
+    CheckPositionType, Follow, Lazy, Next, Op, Regex, StackPopLevel, TextSegmentBoundaryType,
 };
 use crate::enc::{
     onigenc_egcb_is_break_position, onigenc_get_prev_char_head, onigenc_step_back,
@@ -1520,7 +1521,7 @@ fn run<const UTF8: bool>(
                             // with those up to here these are more than there are left
                             let most = few_enough(msa.now.backtracks_left, 0);
                             let (e, passed, can) =
-                                lazy_run::<false>(reg, body, first, str, s, right_range, most);
+                                lazy_run::<false>(reg, body, lazy, str, s, right_range, most);
                             s = e;
                             n += passed as u64;
                             if can {
@@ -1679,6 +1680,85 @@ fn run<const UTF8: bool>(
                     }
                     pc = pc.wrapping_add(1);
                     continue 'vm;
+                }
+
+                Op::PushIfPeekNextLoop {
+                    addr,
+                    c,
+                    disjoint: true,
+                } => {
+                    let exit = rel(pc, *addr);
+                    debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
+                    // SAFETY: `verify` checked that there is an operation after this one.
+                    let body = unsafe { &*pc.wrapping_add(1) };
+                    if let Some(e) = end_of_run(body, enc, str, s, right_range) {
+                        if e < right_range && byte(str, e) == *c {
+                            if !full!() {
+                                backtracks!(1);
+                                s = e;
+                                pc = exit;
+                                continue 'vm;
+                            }
+                            push_alt!(exit.addr(), e);
+                        }
+                        break 'fail;
+                    }
+                    if s < right_range && *c == byte(str, s) {
+                        push_alt!(exit.addr(), s);
+                    }
+                    pc = pc.wrapping_add(1);
+                    continue 'vm;
+                }
+
+                Op::PushIfPeekNextLoop {
+                    addr,
+                    c,
+                    disjoint: false,
+                } => {
+                    let exit = rel(pc, *addr);
+                    debug_assert!(ops.as_ptr_range().contains(&pc.wrapping_add(1)));
+                    // SAFETY: `verify` checked that there is an operation after this one.
+                    let body = unsafe { &*pc.wrapping_add(1) };
+                    if right_range <= end {
+                        if let Some(peek) = peek_body_run(body, enc, str, s, right_range, *c) {
+                            if peek.times == 0 {
+                                break 'fail;
+                            }
+                            if peek.times == 1 {
+                                if !full!() {
+                                    backtracks!(1);
+                                    s = peek.last;
+                                    pc = exit;
+                                    continue 'vm;
+                                }
+                                push_alt!(exit.addr(), peek.last);
+                                break 'fail;
+                            }
+                            if peek.can_back {
+                                let stop_at = peek.last + 1;
+                                let mut p = s;
+                                while let Some(off) = simd::find_byte(*c, &str[p..stop_at]) {
+                                    p += off;
+                                    push_alt!(exit.addr(), p);
+                                    p += 1;
+                                }
+                                break 'fail;
+                            }
+                        }
+                    }
+                    loop {
+                        if s < right_range && *c == byte(str, s) {
+                            push_alt!(exit.addr(), s);
+                        }
+                        let next = match body {
+                            Op::Str1 { c: d, .. } => step_byte(str, s, right_range, *d),
+                            _ => step_other(body, enc, str, s, right_range),
+                        };
+                        match next {
+                            Some(e) => s = e,
+                            None => break 'fail,
+                        }
+                    }
                 }
 
                 Op::Repeat { id, addr } => {
@@ -2658,6 +2738,13 @@ pub(super) fn chars(
     fn scan_not(str: &[u8], mut s: usize, right_range: usize, bs: &BitSet) -> (usize, usize) {
         let str = str.get(..right_range).unwrap_or(str);
         let mut n = 0;
+        if let Some(rest) = str.get(s..) {
+            if rest.len() >= 16 {
+                let (done, count) = crate::simd::scan_utf8_set(rest, bs);
+                s += done;
+                n += count;
+            }
+        }
         while let Some(rest @ &[a, ..]) = str.get(s..) {
             if bitset_at(bs, u32::from(a)) {
                 break;
@@ -2712,7 +2799,7 @@ pub(super) fn chars(
 
 /// If `set` has exactly one bit set, returns that byte.
 #[inline]
-fn only_byte(set: &BitSet) -> Option<u8> {
+pub(super) fn only_byte(set: &BitSet) -> Option<u8> {
     let mut found = None;
     for (w, &bits) in set.iter().enumerate() {
         if bits != 0 {
@@ -2908,11 +2995,38 @@ pub(super) fn skip_ascii(
     #[cold]
     #[inline(never)]
     fn far(set: &Ascii, invert: u32, str: &[u8], s: usize, right_range: usize) -> usize {
-        // what is not in it, and all that is not ASCII
-        let mut stop: BitSet = [!0; BITSET_REAL_SIZE];
-        for (w, &bits) in stop.iter_mut().zip(set) {
-            *w = !(bits ^ invert);
+        let ascii_stop = [
+            !(set[0] ^ invert),
+            !(set[1] ^ invert),
+            !(set[2] ^ invert),
+            !(set[3] ^ invert),
+        ];
+        if let Some((c1, c2)) = simd::up_to_two_ascii(&ascii_stop) {
+            let end = right_range.min(str.len());
+            let rest = str.get(s..end).unwrap_or(&[]);
+            if let Some(i) = simd::find_non_ascii_or_bytes(c1, c2, rest) {
+                return s + i;
+            }
+            let past = s + rest.len();
+            if past < right_range {
+                let b = byte(str, past);
+                if b < 0x80 && Some(b) != c1 && Some(b) != c2 {
+                    return right_range;
+                }
+            }
+            return past;
         }
+        // what is not in it, and all that is not ASCII
+        let stop: BitSet = [
+            ascii_stop[0],
+            ascii_stop[1],
+            ascii_stop[2],
+            ascii_stop[3],
+            !0,
+            !0,
+            !0,
+            !0,
+        ];
         find_stop(&stop, str, s, right_range)
     }
 
@@ -2937,9 +3051,16 @@ pub(super) fn skip_byte(c: u8, str: &[u8], mut s: usize, right_range: usize) -> 
     #[cold]
     #[inline(never)]
     fn far(c: u8, str: &[u8], s: usize, right_range: usize) -> usize {
-        let mut stop: BitSet = [!0; BITSET_REAL_SIZE];
-        bitset_clear_bit(&mut stop, u32::from(c));
-        find_stop(&stop, str, s, right_range)
+        let end = right_range.min(str.len());
+        let rest = str.get(s..end).unwrap_or(&[]);
+        if let Some(i) = simd::find_not_byte(c, rest) {
+            return s + i;
+        }
+        let past = s + rest.len();
+        if past < right_range && byte(str, past) == c {
+            return right_range;
+        }
+        past
     }
 
     let near = right_range.min(s + NEAR);
@@ -3093,28 +3214,87 @@ fn can_then(then: &BitSet, str: &[u8], p: usize, right_range: usize) -> bool {
     p >= right_range || str.get(p).is_none_or(|&c| bitset_at(then, u32::from(c)))
 }
 
-/// Goes on in a lazy loop from `s`, where what follows it, `follow`, has failed: to the next place
-/// where that can succeed, or the last one that `body`, which takes one character, comes to. How
-/// often it has failed on the way, that last place included, and whether it can succeed there. It goes
-/// no further than to the first place from `most` on, as if it could there, if it `HAS_MARK`, and else
-/// than until it has failed `most` times, which is 1 or more.
+/// Offset of the first byte in `rest` matching `stop`, using `find_non_ascii_or_bytes` when
+/// `stop` stops on all non-ASCII bytes and at most two ASCII bytes.
+#[cold]
+#[inline(never)]
+pub(super) fn find_lazy_ascii_stop(stop: &BitSet, rest: &[u8]) -> usize {
+    if stop[4..] == [!0; 4] {
+        if let Some((c1, c2)) = simd::up_to_two_ascii(&[stop[0], stop[1], stop[2], stop[3]]) {
+            return simd::find_non_ascii_or_bytes(c1, c2, rest).unwrap_or(rest.len());
+        }
+    }
+    simd::find(stop, rest).unwrap_or(rest.len())
+}
+
+/// Goes on in a lazy loop from `s`, where what follows it, `lazy.first`, has failed: to the next
+/// place where that can succeed, or the last one that `body`, which takes one character, comes to.
+/// How often it has failed on the way, that last place included, and whether it can succeed there.
+/// It goes no further than to the first place from `most` on, as if it could there, if it
+/// `HAS_MARK`, and else than until it has failed `most` times, which is 1 or more.
 #[inline(never)]
 pub(super) fn lazy_run<const HAS_MARK: bool>(
     reg: &Regex,
     body: &Op,
-    follow: &Follow,
+    lazy: &Lazy,
     str: &[u8],
     mut s: usize,
     right_range: usize,
     most: usize,
 ) -> (usize, usize, bool) {
+    let follow = &lazy.first;
     let ascii = ascii_of(body);
     let then = second(reg, follow);
+    let cap_end = right_range.min(str.len());
+    let utf8_stop: Option<BitSet> = if reg.enc == Encoding::Utf8 {
+        match body {
+            Op::AnyChar => {
+                let mut st = follow.set;
+                bitset_set_bit(&mut st, u32::from(b'\n'));
+                Some(st)
+            }
+            Op::AnyCharMl => Some(follow.set),
+            Op::CClassNot { bs, .. } => Some(core::array::from_fn(|w| follow.set[w] | bs[w])),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut n = 0;
     while s < right_range {
         let Some(&c) = str.get(s) else {
             break;
         };
+        let limit_end = if HAS_MARK {
+            cap_end.min(most)
+        } else {
+            cap_end.min(s.saturating_add(most.saturating_sub(n)))
+        };
+        if limit_end.saturating_sub(s) >= 16 {
+            let (bytes, chars) = if c < 0x80 {
+                let off = find_lazy_ascii_stop(&lazy.stop, &str[s..limit_end]);
+                (off, off)
+            } else if let Some(ref stop_set) = utf8_stop {
+                simd::scan_utf8_set(&str[s..limit_end], stop_set)
+            } else {
+                (0, 0)
+            };
+            if bytes > 0 {
+                s += bytes;
+                n += chars - 1;
+                if HAS_MARK && s >= most
+                    || can_follow(follow, str, s, right_range)
+                        && then.is_none_or(|_| can_go_on(reg, follow, str, s, right_range))
+                {
+                    return (s, n, true);
+                }
+                n += 1;
+                if !HAS_MARK && n >= most {
+                    break;
+                }
+                continue;
+            }
+        }
         let next = match (ascii, body) {
             (Some((set, invert)), _) if c < 0x80 => {
                 ((set[usize::from(c >> 5)] ^ invert) & 1 << (c & 0x1f) != 0).then_some(s + 1)

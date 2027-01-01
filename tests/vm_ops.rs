@@ -79,6 +79,13 @@ const PATTERNS: &[&str] = &[
     "(?:[ab]??(c)){3,5}?d",
     "(xa??){3}\\z",
     "(?m)(.*?)\\1y",
+    "[a-z]+@",
+    "[^,]+,",
+    "[^z]+漢字",
+    "[a-z]+a",
+    "[^z]+?漢字",
+    ".*?漢字",
+    "(?m).*?漢字",
 ];
 
 const SUBJECTS: &[&str] = &[
@@ -94,6 +101,8 @@ const SUBJECTS: &[&str] = &[
     "aAabBé",
     "あいうabc\n",
     "cabbbdaabcd",
+    "abc@def,漢字xyz漢字",
+    "éaaaaaaaaaaaaaaaaaaaaaaaaaa漢字",
 ];
 
 #[test]

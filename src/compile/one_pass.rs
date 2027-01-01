@@ -605,6 +605,7 @@ impl Program {
             | Op::PushOrJumpExact1 { .. }
             | Op::PushOrJumpMem { .. }
             | Op::PushIfPeekNext { .. }
+            | Op::PushIfPeekNextLoop { .. }
             | Op::Pop
             | Op::Mark { .. }
             | Op::CutToMark { .. }
@@ -914,6 +915,7 @@ impl Program {
                 | Op::PushLoop { addr, .. }
                 | Op::PushPopLoop { addr }
                 | Op::PushOrJumpLoop { addr, .. }
+                | Op::PushIfPeekNextLoop { addr, .. }
                 | Op::RepeatOne { addr, .. } => {
                     let Some(to) = target(i, addr, len) else {
                         return false;
@@ -1014,6 +1016,7 @@ impl Program {
                 | Op::PushTable { .. }
                 | Op::PushOrJumpExact1 { .. }
                 | Op::PushOrJumpMem { .. }
+                | Op::PushIfPeekNextLoop { .. }
                 | Op::Repeat { .. }
                 | Op::RepeatInc { .. }
                 | Op::Return
@@ -1249,7 +1252,7 @@ impl Program {
                 self.starts(exit, look, &mut |b| are_apart(&first, &b))
             }
             // only if it is `c` can what follows the way it leads into match
-            Op::PushIfPeekNext { addr, c } => {
+            Op::PushIfPeekNext { addr, c } | Op::PushIfPeekNextLoop { addr, c, .. } => {
                 let first = Start {
                     set: only(c),
                     at_end: false,
@@ -1651,7 +1654,8 @@ impl Program {
                 | Op::PushTable { addr, .. }
                 | Op::PushLoop { addr, .. }
                 | Op::PushPopLoop { addr }
-                | Op::PushIfPeekNext { addr, .. } => {
+                | Op::PushIfPeekNext { addr, .. }
+                | Op::PushIfPeekNextLoop { addr, .. } => {
                     look.push(1);
                     if !self.starts(at + 1, look, f) {
                         break false;

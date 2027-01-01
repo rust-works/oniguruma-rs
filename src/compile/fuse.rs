@@ -151,6 +151,7 @@ impl Program {
                     op,
                     Op::Push { .. }
                         | Op::PushOrJumpExact1 { .. }
+                        | Op::PushIfPeekNext { .. }
                         | Op::Repeat { .. }
                         | Op::AnyCharStar { .. }
                         | Op::AnyCharMlStar { .. }
@@ -265,6 +266,15 @@ impl Program {
                 Op::PushLoop { addr, .. } => {
                     if !seconds_full {
                         self.attach_second(i, addr, 1, &mut seconds_full);
+                    }
+                }
+                Op::PushIfPeekNext { addr, c } => {
+                    if let Some([body, Op::Jump { addr: -2 }, ..]) = self.ops.get(i + 1..) {
+                        if takes_one(body) {
+                            let disjoint =
+                                first_bytes(body).is_some_and(|fb| !bitset_at(&fb, u32::from(c)));
+                            self.ops[i] = Op::PushIfPeekNextLoop { addr, c, disjoint };
+                        }
                     }
                 }
                 Op::Repeat { id, addr } => {
@@ -905,7 +915,9 @@ impl Program {
                 | Op::CClassMix { next, .. }
                 | Op::Word { next } => next_in(i, next),
                 // and the operation that the loop reads is there
-                Op::PushPopLoop { addr } => inside(i, addr) && i + 1 < len,
+                Op::PushPopLoop { addr } | Op::PushIfPeekNextLoop { addr, .. } => {
+                    inside(i, addr) && i + 1 < len
+                }
                 Op::PushLoop { addr, ref follow } => {
                     inside(i, addr) && i + 1 < len && group(follow.mem_end)
                 }

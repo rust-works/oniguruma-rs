@@ -1186,3 +1186,130 @@ fn search_prefilters_utf8_and_malformed() {
         }
     }
 }
+
+/// `Op::PushIfPeekNextLoop` (both `disjoint == true` and `disjoint == false`) and mixed-UTF-8
+/// lazy loops (`lazy_run` + `PushLazy` returning to ASCII SIMD) and `rounds()` SIMD path.
+#[test]
+fn push_if_peek_next_loop_and_mixed_utf8_lazy_loops() {
+    let peek_patterns = [
+        // disjoint == true
+        r"[a-z]+@",
+        r"[a-z]*@",
+        r"[^,]+,",
+        r"\w+ ",
+        r"([a-z]+)@([a-z]+)",
+        // disjoint == false (ASCII-only and UTF-8 CClassNot)
+        r"[a-z]+a",
+        r"[a-z]*a",
+        r"[^a]+b",
+        r"[^z]+漢字",
+        r"[^z]*漢字",
+        r"[^z]+漢",
+        r"[^z]+漢字x",
+        r"[^ \t]+漢字",
+        r"\w+a",
+        r"(?:[a-z]+a)+x",
+        // rounds() SIMD path
+        r"\((?:[^()]|\g<0>)*\)",
+    ];
+    let long_ascii_at = format!("{}@{}", "a".repeat(80), "b".repeat(40));
+    let long_comma = format!("{},", "x".repeat(80));
+    let long_utf8_kanji = format!("{}漢字{}漢字x", "あéx".repeat(25), "ab".repeat(30));
+    let long_parens = format!("({}({}){})", "a".repeat(40), "b".repeat(40), "c".repeat(40));
+    let peek_subjects: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        b"@".to_vec(),
+        b"a".to_vec(),
+        b"aa".to_vec(),
+        b"bbba".to_vec(),
+        b"bbbabbba".to_vec(),
+        b"bbbabbbaax".to_vec(),
+        long_ascii_at.into_bytes(),
+        long_comma.into_bytes(),
+        long_utf8_kanji.into_bytes(),
+        long_parens.into_bytes(),
+        // Malformed UTF-8 and truncated trailing sequences
+        b"abc\xe6\x80".to_vec(),
+        b"a\xe6\x80\xe6\xbc\xa2\xe5\xad\x97".to_vec(),
+        [&b"aaa"[..], "漢字".as_bytes(), &b"\xe6\x80"[..]].concat(),
+        [
+            &b"a"[..],
+            "漢".as_bytes(),
+            &b"\xe6\x80"[..],
+            "漢字".as_bytes(),
+        ]
+        .concat(),
+        [
+            &"あ".repeat(20).into_bytes()[..],
+            &b"\xf5\x80\x80\x80"[..],
+            "漢字".as_bytes(),
+        ]
+        .concat(),
+    ];
+    for pattern in peek_patterns {
+        for opt in [
+            ONIG_OPTION_CAPTURE_GROUP,
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_FIND_LONGEST,
+        ] {
+            let re = compile(pattern, opt).unwrap();
+            for subject in &peek_subjects {
+                for &(retries, stack) in &[
+                    (10_000, 0),
+                    (0, 0),
+                    (1, 0),
+                    (2, 0),
+                    (5, 0),
+                    (20, 0),
+                    (10_000, 2),
+                    (10_000, 5),
+                ] {
+                    agree(&re, pattern, subject, retries, stack);
+                }
+            }
+        }
+    }
+
+    let lazy_patterns = [
+        r".*?z",
+        r"(?m:.*?)z",
+        r".*?za",
+        r".*?漢字",
+        r"(?m:.*?)漢字",
+        r"[^z]+?漢字",
+        r"[^ \t]+?漢字",
+        r"[^()]+?z",
+        r"\w+?a",
+        r"[a-z\u{e9}]+?z",
+        r"(a+)+?z",
+        r".*?$",
+        r"(.*?)漢字",
+    ];
+    let lazy_subjects: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        "é".as_bytes().to_vec(),
+        format!("é{}z", "a".repeat(200)).into_bytes(),
+        format!("é{}za", "a".repeat(200)).into_bytes(),
+        format!("é{}zb{}za", "a".repeat(50), "a".repeat(50)).into_bytes(),
+        format!("{}z", "漢".repeat(80)).into_bytes(),
+        format!("{}漢字", "あé😀abc".repeat(30)).into_bytes(),
+        format!("{}漢字", "a漢b漢c漢".repeat(30)).into_bytes(),
+        format!("{}y", "あ".repeat(80)).into_bytes(),
+        // Malformed UTF-8 & truncated chars
+        ["é".as_bytes(), &b"a".repeat(40)[..], &b"\xe6\x80"[..]].concat(),
+        [&"あ".repeat(15).into_bytes()[..], &b"\x80\xf5z"[..]].concat(),
+        [
+            &"あ".repeat(15).into_bytes()[..],
+            &b"\xe6\x80"[..],
+            "漢字".as_bytes(),
+        ]
+        .concat(),
+    ];
+    for pattern in lazy_patterns {
+        let re = compile(pattern, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for subject in &lazy_subjects {
+            for &retries in &[0, 1, 2, 5, 10, 20, 50, 10_000] {
+                agree(&re, pattern, subject, retries, 0);
+            }
+        }
+    }
+}

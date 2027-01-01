@@ -400,6 +400,14 @@ pub enum Op {
         addr: i32,
         c: u8,
     },
+    /// A `PushIfPeekNext` whose next operation takes one character and whose next but one jumps
+    /// back to it: a greedy loop peeking the first byte of what follows. `disjoint` is true when
+    /// the body cannot start with `c`. Made and used as `PushLoop`.
+    PushIfPeekNextLoop {
+        addr: i32,
+        c: u8,
+        disjoint: bool,
+    },
     Repeat {
         id: i32,
         addr: i32,
