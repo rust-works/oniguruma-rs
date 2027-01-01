@@ -4,14 +4,14 @@ use core::arch::x86_64::*;
 pub(super) const BLOCK: usize = 32;
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 fn load(b: &[u8; BLOCK]) -> __m256i {
     // SAFETY: `b` is 32 readable bytes, and the load needs no alignment.
     unsafe { _mm256_loadu_si256(b.as_ptr().cast()) }
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 fn sum_bytes(acc: __m256i) -> usize {
     let sad = _mm256_sad_epu8(acc, _mm256_setzero_si256());
     let lo = _mm256_castsi256_si128(sad);
@@ -22,7 +22,7 @@ fn sum_bytes(acc: __m256i) -> usize {
 }
 
 /// As `find_two_by_words`; the slices are not shorter than a block.
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 pub(super) fn find_two(
     a: u8,
     b: u8,
@@ -109,7 +109,7 @@ pub(super) fn find_two(
     None
 }
 
-super::rfind_two_with!("avx2", _mm256_set1_epi8, |x, y, a, b| {
+super::rfind_two_with!("avx2,popcnt,bmi1", _mm256_set1_epi8, |x, y, a, b| {
     _mm256_movemask_epi8(_mm256_and_si256(
         _mm256_cmpeq_epi8(load(x), a),
         _mm256_cmpeq_epi8(load(y), b),
@@ -127,7 +127,7 @@ struct Set {
 
 impl Set {
     #[inline]
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,popcnt,bmi1")]
     fn new(set: &BitSet) -> Self {
         let w = set.map(|w| w as i32);
         Self {
@@ -138,7 +138,7 @@ impl Set {
 
     /// All bits of each byte that is in the set.
     #[inline]
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,popcnt,bmi1")]
     fn members(&self, v: __m256i) -> __m256i {
         let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
         let (row_mask, low) = (_mm256_set1_epi8(15), _mm256_set1_epi8(7));
@@ -155,19 +155,19 @@ impl Set {
 
 /// Those of `a` that are also of `b` or, in `v`, not ASCII. Of each byte the top bit counts.
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 fn pair(a: __m256i, b: __m256i, v: __m256i) -> __m256i {
     _mm256_and_si256(a, _mm256_or_si256(b, v))
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 fn mask(m: __m256i) -> u32 {
     _mm256_movemask_epi8(m) as u32
 }
 
 /// `hay` is not shorter than a block.
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 pub(super) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
     macro_rules! scan {
         ($members:expr) => {{
@@ -248,9 +248,9 @@ pub(super) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
     }
 }
 
-super::finders_rest!("avx2");
+super::finders_rest!("avx2,popcnt,bmi1");
 
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 pub(super) fn find_byte(c: u8, hay: &[u8]) -> Option<usize> {
     let target = _mm256_set1_epi8(c as i8);
     let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(load(hay.first_chunk()?), target)) as u32;
@@ -292,7 +292,7 @@ pub(super) fn find_byte(c: u8, hay: &[u8]) -> Option<usize> {
     None
 }
 
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 pub(super) fn find_not_byte(c: u8, hay: &[u8]) -> Option<usize> {
     let target = _mm256_set1_epi8(c as i8);
     let m0 = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(load(hay.first_chunk()?), target)) as u32);
@@ -334,7 +334,7 @@ pub(super) fn find_not_byte(c: u8, hay: &[u8]) -> Option<usize> {
     None
 }
 
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 pub(super) fn find_non_ascii_or_bytes(c1: Option<u8>, c2: Option<u8>, hay: &[u8]) -> Option<usize> {
     macro_rules! scan {
         ($tag:expr) => {{
@@ -396,7 +396,7 @@ pub(super) fn find_non_ascii_or_bytes(c1: Option<u8>, c2: Option<u8>, hay: &[u8]
     }
 }
 
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 pub(super) fn rfind_byte(c: u8, hay: &[u8]) -> Option<usize> {
     let target = _mm256_set1_epi8(c as i8);
     let found = |b: &[u8; BLOCK]| _mm256_movemask_epi8(_mm256_cmpeq_epi8(load(b), target)) as u32;
@@ -411,7 +411,7 @@ pub(super) fn rfind_byte(c: u8, hay: &[u8]) -> Option<usize> {
     (m != 0).then(|| m.ilog2() as usize)
 }
 
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 pub(super) fn count_and_last_byte(c: u8, hay: &[u8]) -> (usize, Option<usize>) {
     let target = _mm256_set1_epi8(c as i8);
     let (blocks, tail) = hay.as_chunks::<BLOCK>();
@@ -443,7 +443,7 @@ pub(super) fn count_and_last_byte(c: u8, hay: &[u8]) -> (usize, Option<usize>) {
     (total, last)
 }
 
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 pub(super) fn scan_utf8_any(hay: &[u8], stop: Option<u8>) -> (usize, usize) {
     let bias = _mm256_set1_epi8(-128);
     let c63 = _mm256_set1_epi8(63);
@@ -489,7 +489,7 @@ pub(super) fn scan_utf8_any(hay: &[u8], stop: Option<u8>) -> (usize, usize) {
     (start, total - usize::from(start < off))
 }
 
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 pub(super) fn scan_utf8_any2(hay: &[u8], c1: u8, c2: u8) -> (usize, usize) {
     let bias = _mm256_set1_epi8(-128);
     let c63 = _mm256_set1_epi8(63);
@@ -537,7 +537,7 @@ pub(super) fn scan_utf8_any2(hay: &[u8], c1: u8, c2: u8) -> (usize, usize) {
     (start, total - usize::from(start < off))
 }
 
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 pub(super) fn scan_utf8_set(hay: &[u8], stop: &BitSet) -> (usize, usize) {
     let bias = _mm256_set1_epi8(-128);
     let c63 = _mm256_set1_epi8(63);
@@ -584,7 +584,7 @@ pub(super) fn scan_utf8_set(hay: &[u8], stop: &BitSet) -> (usize, usize) {
     (start, total - usize::from(start < off))
 }
 
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 pub(super) fn scan_utf8_peek(hay: &[u8], c: u8, stop: Option<u8>) -> (usize, usize, Option<usize>) {
     let bias = _mm256_set1_epi8(-128);
     let c63 = _mm256_set1_epi8(63);

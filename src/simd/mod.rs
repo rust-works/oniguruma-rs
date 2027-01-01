@@ -1,5 +1,5 @@
-//! Looking for a byte of a set at many places at once: NEON on aarch64, AVX2 or SSSE3 on x86_64
-//! where the processor has them, and a byte at a time elsewhere.
+//! Looking for a byte of a set at many places at once: NEON on aarch64, AVX-512, AVX2 or SSSE3
+//! on x86_64 where the processor has them, and a byte at a time elsewhere.
 //!
 //! # Safety
 //!
@@ -25,9 +25,14 @@ pub(crate) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
     if hay.len() >= ssse3::BLOCK {
         let level = x86::level();
+        if level >= x86::AVX512VBMI && hay.len() >= avx512::BLOCK {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has AVX-512 F/BW/VL/VBMI and POPCNT, and the system saves ZMM registers.
+            return unsafe { avx512::find(set, hay) };
+        }
         if level >= x86::AVX2 && hay.len() >= avx2::BLOCK {
             #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
+            // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
             return unsafe { avx2::find(set, hay) };
         }
         if level >= x86::SSSE3 {
@@ -96,9 +101,14 @@ pub(crate) fn find_pair(a: &BitSet, b: &BitSet, hay: &[u8]) -> Option<usize> {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
     if hay.len() > ssse3::BLOCK {
         let level = x86::level();
+        if level >= x86::AVX512VBMI && hay.len() > avx512::BLOCK {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has AVX-512 F/BW/VL/VBMI and POPCNT, and the system saves ZMM registers.
+            return unsafe { avx512::find_pair(a, b, hay) };
+        }
         if level >= x86::AVX2 && hay.len() > avx2::BLOCK {
             #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
+            // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
             return unsafe { avx2::find_pair(a, b, hay) };
         }
         if level >= x86::SSSE3 {
@@ -133,9 +143,14 @@ pub(crate) fn rfind(set: &BitSet, hay: &[u8]) -> Option<usize> {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
     if hay.len() >= ssse3::BLOCK {
         let level = x86::level();
+        if level >= x86::AVX512VBMI && hay.len() >= avx512::BLOCK {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has AVX-512 F/BW/VL/VBMI and POPCNT, and the system saves ZMM registers.
+            return unsafe { avx512::rfind(set, hay) };
+        }
         if level >= x86::AVX2 && hay.len() >= avx2::BLOCK {
             #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
+            // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
             return unsafe { avx2::rfind(set, hay) };
         }
         if level >= x86::SSSE3 {
@@ -173,9 +188,14 @@ pub(crate) fn rfind_pair(a: &BitSet, b: &BitSet, hay: &[u8]) -> Option<usize> {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
     if hay.len() > ssse3::BLOCK {
         let level = x86::level();
+        if level >= x86::AVX512VBMI && hay.len() > avx512::BLOCK {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has AVX-512 F/BW/VL/VBMI and POPCNT, and the system saves ZMM registers.
+            return unsafe { avx512::rfind_pair(a, b, hay) };
+        }
         if level >= x86::AVX2 && hay.len() > avx2::BLOCK {
             #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
+            // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
             return unsafe { avx2::rfind_pair(a, b, hay) };
         }
         if level >= x86::SSSE3 {
@@ -211,7 +231,7 @@ pub(crate) fn find_byte(c: u8, hay: &[u8]) -> Option<usize> {
     if hay.len() >= sse2::BLOCK {
         if hay.len() >= avx2::BLOCK && x86::level() >= x86::AVX2 {
             #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
+            // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
             return unsafe { avx2::find_byte(c, hay) };
         }
         #[allow(unsafe_code)]
@@ -264,7 +284,7 @@ pub(crate) fn find_not_byte(c: u8, hay: &[u8]) -> Option<usize> {
     if hay.len() >= sse2::BLOCK {
         if hay.len() >= avx2::BLOCK && x86::level() >= x86::AVX2 {
             #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
+            // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
             return unsafe { avx2::find_not_byte(c, hay) };
         }
         #[allow(unsafe_code)]
@@ -321,7 +341,7 @@ pub(crate) fn find_non_ascii_or_bytes(c1: Option<u8>, c2: Option<u8>, hay: &[u8]
     if hay.len() >= sse2::BLOCK {
         if hay.len() >= avx2::BLOCK && x86::level() >= x86::AVX2 {
             #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
+            // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
             return unsafe { avx2::find_non_ascii_or_bytes(c1, c2, hay) };
         }
         #[allow(unsafe_code)]
@@ -399,7 +419,7 @@ pub(crate) fn rfind_byte(c: u8, hay: &[u8]) -> Option<usize> {
     if hay.len() >= sse2::BLOCK {
         if hay.len() >= avx2::BLOCK && x86::level() >= x86::AVX2 {
             #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
+            // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
             return unsafe { avx2::rfind_byte(c, hay) };
         }
         #[allow(unsafe_code)]
@@ -425,10 +445,18 @@ pub(crate) fn count_and_last_byte(c: u8, hay: &[u8]) -> (usize, Option<usize>) {
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
     if hay.len() >= sse2::BLOCK {
-        if hay.len() >= avx2::BLOCK && x86::level() >= x86::AVX2 {
-            #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
-            return unsafe { avx2::count_and_last_byte(c, hay) };
+        if hay.len() >= avx2::BLOCK {
+            let level = x86::level();
+            if level >= x86::AVX512VBMI && hay.len() >= avx512::BLOCK {
+                #[allow(unsafe_code)]
+                // SAFETY: the processor has AVX-512 F/BW/VL/VBMI and POPCNT, and the system saves ZMM registers.
+                return unsafe { avx512::count_and_last_byte(c, hay) };
+            }
+            if level >= x86::AVX2 {
+                #[allow(unsafe_code)]
+                // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
+                return unsafe { avx2::count_and_last_byte(c, hay) };
+            }
         }
         #[allow(unsafe_code)]
         // SAFETY: the target has SSE2.
@@ -468,10 +496,18 @@ pub(crate) fn scan_utf8_any(hay: &[u8], stop: Option<u8>) -> (usize, usize) {
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
     if hay.len() >= sse2::BLOCK {
-        if hay.len() >= avx2::BLOCK && x86::level() >= x86::AVX2 {
-            #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
-            return unsafe { avx2::scan_utf8_any(hay, stop) };
+        if hay.len() >= avx2::BLOCK {
+            let level = x86::level();
+            if level >= x86::AVX512VBMI && hay.len() >= avx512::BLOCK {
+                #[allow(unsafe_code)]
+                // SAFETY: the processor has AVX-512 F/BW/VL/VBMI and POPCNT, and the system saves ZMM registers.
+                return unsafe { avx512::scan_utf8_any(hay, stop) };
+            }
+            if level >= x86::AVX2 {
+                #[allow(unsafe_code)]
+                // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
+                return unsafe { avx2::scan_utf8_any(hay, stop) };
+            }
         }
         #[allow(unsafe_code)]
         // SAFETY: the target has SSE2.
@@ -501,10 +537,18 @@ pub(crate) fn scan_utf8_peek(hay: &[u8], c: u8, stop: Option<u8>) -> (usize, usi
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
     if hay.len() >= sse2::BLOCK {
-        if hay.len() >= avx2::BLOCK && x86::level() >= x86::AVX2 {
-            #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
-            return unsafe { avx2::scan_utf8_peek(hay, c, stop) };
+        if hay.len() >= avx2::BLOCK {
+            let level = x86::level();
+            if level >= x86::AVX512VBMI && hay.len() >= avx512::BLOCK {
+                #[allow(unsafe_code)]
+                // SAFETY: the processor has AVX-512 F/BW/VL/VBMI and POPCNT, and the system saves ZMM registers.
+                return unsafe { avx512::scan_utf8_peek(hay, c, stop) };
+            }
+            if level >= x86::AVX2 {
+                #[allow(unsafe_code)]
+                // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
+                return unsafe { avx2::scan_utf8_peek(hay, c, stop) };
+            }
         }
         #[allow(unsafe_code)]
         // SAFETY: the target has SSE2.
@@ -569,9 +613,14 @@ pub(crate) fn scan_utf8_set(hay: &[u8], stop: &BitSet) -> (usize, usize) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
     if hay.len() >= ssse3::BLOCK {
         let level = x86::level();
+        if level >= x86::AVX512VBMI && hay.len() >= avx512::BLOCK {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has AVX-512 F/BW/VL/VBMI and POPCNT, and the system saves ZMM registers.
+            return unsafe { avx512::scan_utf8_set(hay, stop) };
+        }
         if level >= x86::AVX2 && hay.len() >= avx2::BLOCK {
             #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
+            // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
             return unsafe { avx2::scan_utf8_set(hay, stop) };
         }
         if level >= x86::SSSE3 {
@@ -602,10 +651,18 @@ fn scan_utf8_any2(hay: &[u8], c1: u8, c2: u8) -> (usize, usize) {
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
     if hay.len() >= sse2::BLOCK {
-        if hay.len() >= avx2::BLOCK && x86::level() >= x86::AVX2 {
-            #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
-            return unsafe { avx2::scan_utf8_any2(hay, c1, c2) };
+        if hay.len() >= avx2::BLOCK {
+            let level = x86::level();
+            if level >= x86::AVX512VBMI && hay.len() >= avx512::BLOCK {
+                #[allow(unsafe_code)]
+                // SAFETY: the processor has AVX-512 F/BW/VL/VBMI and POPCNT, and the system saves ZMM registers.
+                return unsafe { avx512::scan_utf8_any2(hay, c1, c2) };
+            }
+            if level >= x86::AVX2 {
+                #[allow(unsafe_code)]
+                // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
+                return unsafe { avx2::scan_utf8_any2(hay, c1, c2) };
+            }
         }
         #[allow(unsafe_code)]
         // SAFETY: the target has SSE2.
@@ -666,7 +723,7 @@ pub(crate) fn find_exact(target: &[u8], pair: (u8, u8), hay: &[u8]) -> Option<us
     if places >= sse2::BLOCK {
         if places >= avx2::BLOCK && x86::level() >= x86::AVX2 {
             #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
+            // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
             return unsafe { avx2::find_two(a, b, at_a, at_b, is_at) };
         }
         #[allow(unsafe_code)]
@@ -701,7 +758,7 @@ pub(crate) fn rfind_exact(target: &[u8], pair: (u8, u8), hay: &[u8]) -> Option<u
     if places >= sse2::BLOCK {
         if places >= 4 * avx2::BLOCK && x86::level() >= x86::AVX2 {
             #[allow(unsafe_code)]
-            // SAFETY: the processor has AVX2 and the system saves its registers.
+            // SAFETY: the processor has AVX2, POPCNT, and BMI1, and the system saves its registers.
             return unsafe { avx2::rfind_two(a, b, at_a, at_b, is_at) };
         }
         #[allow(unsafe_code)]
@@ -1008,6 +1065,10 @@ mod ssse3;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
 #[allow(unsafe_code)]
 mod avx2;
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+#[allow(unsafe_code)]
+mod avx512;
 
 #[cfg(test)]
 mod tests;

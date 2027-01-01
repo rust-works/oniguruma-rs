@@ -18,8 +18,9 @@ SETS = ['[@#%]', '[ab]', 'é|0', 'é|あ', '[é,]', '[^a-z.]', '(?i)k', '(?i)ss'
 POSSESSIVE = ['*+', '++', '*+', '++']
 REPEATS = POSSESSIVE + ['{2,}+', '*', '+', '?+']
 FILLERS = [c.encode() for c in 'aaazk..0_ ']
-# around the blocks of 8, 16 and 32 bytes
-RUNS = [0, 1, 3, 7, 14, 15, 16, 17, 18, 30, 31, 32, 33, 34, 47, 48, 49, 63, 64, 65]
+# around the blocks of 8, 16, 32, 64 and 256 bytes
+RUNS = [0, 1, 3, 7, 14, 15, 16, 17, 18, 30, 31, 32, 33, 34, 47, 48, 49, 63, 64, 65,
+        127, 128, 129, 255, 256, 257, 319, 320, 321]
 OTHERS = [c.encode() for c in '@#,éあ漢\n0xKſ\U0001f600\x7f']
 MALFORMED = [bytes([c]) for c in (0x80, 0xa9, 0xbf, 0xc0, 0xc3, 0xe3, 0xf0, 0xf4, 0xf8, 0xfc,
                                   0xff, 0)] + [b'\xe3\x81', b'\xf0\x9f', b'\xf0\x9f\x98']
@@ -46,7 +47,7 @@ def subject(r):
         s += r.choice(FILLERS) * r.choice(RUNS)
         for _ in range(r.randint(0, 3)):
             s += r.choice(MALFORMED if malformed and r.random() < 0.6 else OTHERS)
-    return s[:260]
+    return s[:600]
 
 
 def cases(count, seed):
