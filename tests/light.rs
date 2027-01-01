@@ -1648,3 +1648,262 @@ fn known_mode_truncated_utf8_ignores_stale_bits_from_longer_search() {
         assert_eq!(search(&re, &mut scratch, &subject, 0), Ok(None));
     }
 }
+
+/// Truncated UTF-8 (`[^a]` / `\W`) can advance `s` past `str.len()`. `Known::is_failed` and
+/// `Known::mark_failed` must handle `s > str.len()` cleanly under `FIND_LONGEST` as well.
+#[test]
+fn known_max_s_truncated_utf8_no_stale_words() {
+    let primer = compile(r"(?:a|aa)+z", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let long_miss = [b'a'; 60];
+
+    let patterns = [
+        r"(?:a|aa)+x|(?:a|aa)+[^a](?:b|bb)*",
+        r"(?:a|aa)+x|(?:a|aa)+\W(?:b|bb)*",
+        r"(?:[^a]|[^a][^a])+b",
+        r"(?:\W|\W\W)+b",
+        r"(?:[^a]|[^a][^a])+",
+    ];
+    let subjects: &[&[u8]] = &[
+        b"aaaaaaaaaaaa\xf0",
+        b"aaaaaaaaaaaa\xe3\x81",
+        b"aaaaaaaaaaaa\xc3",
+        b"xxxxxxxxxxxx\xf0",
+        b"xxxxxxxxxxxx\xe3\x81",
+        b"xxxxxxxxxxxx\xc3",
+        b"\xf0",
+    ];
+    for pat in patterns {
+        for opt in [
+            ONIG_OPTION_CAPTURE_GROUP,
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_FIND_LONGEST,
+        ] {
+            let re = compile(pat, opt).unwrap();
+            for &sub in subjects {
+                let mut light = Scratch::new();
+                assert_eq!(search(&primer, &mut light, &long_miss, 0), Ok(None));
+                let mut full = Scratch::new();
+                full.force_full();
+                full.set_retry_limit_in_match(100_000);
+                let got = search(&re, &mut light, sub, 0);
+                let want = search(&re, &mut full, sub, 0);
+                assert_eq!(
+                    got,
+                    want,
+                    "stale Known::bits mismatch for {pat} opt={opt:x} on {:?}",
+                    sub.escape_ascii().to_string()
+                );
+                agree(&re, pat, sub, 10_000, 0);
+            }
+        }
+    }
+}
+
+/// Fused backref loops (`Push` and `PushIfPeekNext` with `*c != pat` and `*c == pat`), single-byte
+/// `Backref1` fast path, and backrefs capturing truncated UTF-8 at EOF.
+#[test]
+fn backref_push_if_peek_next_and_truncated_utf8() {
+    let patterns = [
+        r"(a+)\1+b",
+        r"(a+)\1+a",
+        r"(a+)\1*b",
+        r"(a+)\1*a",
+        r"(a)\1+b",
+        r"(a)\1+a",
+        r"(ab|a)+\1+a",
+        r"(ab|a)+\1+b",
+        r"([ab]+)\1+a",
+        r"([ab]+)\1+b",
+        r"([ab]+)\1+c",
+        r"(a+)(b+)\2+a",
+        r"(a+)(b+)\2+b",
+        r"(a+)(b+)(c+)\3+c",
+        r"(a+)(b+)(c+)\3+d",
+        r"([^a])\1+b",
+        r"([^a])\1+a",
+        r"([^a])\1*\x00",
+        r"([^a]+)\1+b",
+        r"(\W)\1+b",
+        r"(\W)\1*\x00",
+    ];
+    let a20 = "a".repeat(20);
+    let a20b = format!("{a20}b");
+    let a20a = format!("{a20}a");
+    let ab_long = "ababababababababab".to_string();
+    let subjects: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        b"a".to_vec(),
+        b"aa".to_vec(),
+        b"aaa".to_vec(),
+        b"aaab".to_vec(),
+        b"aaaaab".to_vec(),
+        a20.into_bytes(),
+        a20b.into_bytes(),
+        a20a.into_bytes(),
+        b"ababa".to_vec(),
+        b"ababab".to_vec(),
+        b"abababc".to_vec(),
+        ab_long.into_bytes(),
+        b"aaabbbbbbba".to_vec(),
+        b"aaabbbbbbb".to_vec(),
+        b"aabbbccccccd".to_vec(),
+        b"aabbbccccccc".to_vec(),
+        // Truncated UTF-8 at EOF
+        b"\xf0".to_vec(),
+        b"b\xf0".to_vec(),
+        b"\x00\x00\x00\x00\xf0".to_vec(),
+        b"x\xe3\x81".to_vec(),
+        b"\xc3\xc3b".to_vec(),
+        b"\xc3\xc3\xc3".to_vec(),
+        b"\xf0\x00\x00\x00\xf0".to_vec(),
+    ];
+    for pat in patterns {
+        let re = compile(pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for sub in &subjects {
+            for &(retries, stack) in &[
+                (10_000, 0),
+                (0, 0),
+                (1, 0),
+                (2, 0),
+                (5, 0),
+                (20, 0),
+                (10_000, 160),
+            ] {
+                agree(&re, pat, sub, retries, stack);
+            }
+        }
+    }
+
+    // `unmem-backref-20` exact match/mismatch sweep across lengths.
+    let re = compile(r"(a+)\1+b", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    for n in 0..=22 {
+        let miss = vec![b'a'; n];
+        let mut hit = miss.clone();
+        hit.push(b'b');
+        agree(&re, r"(a+)\1+b", &miss, 100_000, 0);
+        agree(&re, r"(a+)\1+b", &hit, 100_000, 0);
+    }
+}
+
+/// `ONIG_OPTION_FIND_LONGEST` in `one_pass` (`Mode::ALL` with `num_mem > 0` via `Work::best_mem`
+/// and `Mode::KNOWN`), covering captures, leftmost-first tie-breaking, nested groups, lazy loops,
+/// fixed-group (`per_attempt`) and mutated-group backrefs, lookbehinds, recursion, and ASCII.
+#[test]
+fn find_longest_captures_and_known() {
+    let patterns = [
+        r"(a|aa)+b",
+        r"(aa|a)+b",
+        r"(a|ab)+",
+        r"(ab|a)+",
+        r"((a|aa)+)b",
+        r"(a|aa)+(b)",
+        r"(?:(a)a|(aa))(?:b|bb)+c",
+        r"(b)|(a|aa)+",
+        r"(a|aa)+|(b)",
+        r"(a|aa)+?",
+        r"(a|aa)+?b",
+        r"(a+?)(a+)",
+        r"((a)|(aa))+b",
+        r"((a|b)(a|ab))+",
+        r"((a+)(a+))+b",
+        r"([ab])(?:a|aa|\1)+c",
+        r"(.)(?:a|aa|\1)+b",
+        r"(a+)\1+b",
+        r"(a|aa)+\1",
+        r"(?<=a)(b|bb)+c",
+        r"(a|aa)+(?<=a)(b|bb)+c",
+        r"(?<n>\((?:[^()]|\g<n>)*\))",
+    ];
+    let a18 = "a".repeat(18);
+    let a18b = format!("{a18}b");
+    let ba16 = format!("b{}", "a".repeat(16));
+    let ba16c = format!("b{}c", "a".repeat(16));
+    let aba16c = format!("ab{}c", "a".repeat(16));
+    let aab14c = format!("aa{}c", "b".repeat(14));
+    let subjects: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        b"a".to_vec(),
+        b"aa".to_vec(),
+        b"aaa".to_vec(),
+        b"aaaa".to_vec(),
+        b"aaab".to_vec(),
+        b"abab".to_vec(),
+        b"ababa".to_vec(),
+        b"xaaabxaaaab".to_vec(),
+        a18.into_bytes(),
+        a18b.into_bytes(),
+        ba16.into_bytes(),
+        ba16c.into_bytes(),
+        aba16c.into_bytes(),
+        aab14c.into_bytes(),
+        b"a((b)(c))(((d)))".to_vec(),
+        b"a\xc3\xa9aaab".to_vec(),
+        b"abbbbbbbbbbbbc".to_vec(),
+    ];
+    let opts = ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_FIND_LONGEST;
+    for pat in patterns {
+        let re = compile(pat, opts).unwrap();
+        for sub in &subjects {
+            for &(retries, stack) in &[(10_000, 0), (50, 0), (10_000, 200)] {
+                agree(&re, pat, sub, retries, stack);
+            }
+        }
+    }
+
+    // `unmem-longest-18` (and longer) must finish linearly in `Mode::KNOWN` without hitting C's
+    // retry limit.
+    let re = compile(r"(a|aa)+b", opts).unwrap();
+    let long_miss = [b'a'; 40];
+    let mut long_hit = vec![b'a'; 40];
+    long_hit.push(b'b');
+    let mut scratch = Scratch::new();
+    scratch.set_retry_limit_in_match(500);
+    assert_eq!(search(&re, &mut scratch, &long_miss, 0), Ok(None));
+    assert_eq!(
+        search(&re, &mut scratch, &long_hit, 0),
+        Ok(Some(vec![Some((0, 41)), Some((39, 40))]))
+    );
+
+    // Explicit `Encoding::Ascii` check for `FIND_LONGEST` + `Mode::KNOWN` with captures.
+    use oniguruma_rs::compile::onig_new;
+    use oniguruma_rs::enc::Encoding;
+    use oniguruma_rs::exec::{onig_search_with_param, MatchParam, Region};
+    use oniguruma_rs::syntax::ONIG_SYNTAX_PERL_NG;
+    let re_ascii = onig_new(b"(a|aa)+b", opts, Encoding::Ascii, &ONIG_SYNTAX_PERL_NG, 0).unwrap();
+    let mut light_mp = MatchParam::new();
+    let mut full_mp = MatchParam::new();
+    full_mp.force_full();
+    let mut r1 = Region::new();
+    let mut r2 = Region::new();
+    let warm = [b'z'; 300];
+    let _ = onig_search_with_param(
+        &re_ascii,
+        &warm,
+        0,
+        warm.len(),
+        Some(&mut r1),
+        0,
+        &mut light_mp,
+    );
+    for sub in [
+        &b"aaaaaaaaaa"[..],
+        &b"xaaaaaaaaaab"[..],
+        &b"aaabaaaaaab"[..],
+    ] {
+        let a = onig_search_with_param(
+            &re_ascii,
+            sub,
+            0,
+            sub.len(),
+            Some(&mut r1),
+            0,
+            &mut light_mp,
+        );
+        let b =
+            onig_search_with_param(&re_ascii, sub, 0, sub.len(), Some(&mut r2), 0, &mut full_mp);
+        assert_eq!(a, b);
+        assert_eq!(
+            (r1.beg.clone(), r1.end.clone()),
+            (r2.beg.clone(), r2.end.clone())
+        );
+    }
+}

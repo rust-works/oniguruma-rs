@@ -947,7 +947,6 @@ impl Program {
             | ONIG_OPTION_NOT_BEGIN_POSITION;
 
         if self.options & OTHER_OPTIONS != 0
-            || self.options & ONIG_OPTION_FIND_LONGEST != 0 && self.num_mem != 0
             || self.extra.has_callouts()
             || self.repeat_range.len() > MOST_REPEATS
         {
@@ -1118,7 +1117,9 @@ impl Program {
     }
 
     fn compute_known_from(&self) -> Option<(usize, bool)> {
-        if self.options & ONIG_OPTION_FIND_LONGEST != 0 {
+        if self.options & (ONIG_OPTION_FIND_NOT_EMPTY | ONIG_OPTION_MATCH_WHOLE_STRING) != 0
+            || self.extra.has_callouts()
+        {
             return None;
         }
         let ops = self.code();
@@ -1202,6 +1203,7 @@ impl Program {
                 | Op::Mark { .. }
                 | Op::CutToMark { .. }
                 | Op::PopToMark { .. }
+                | Op::StepBackStart { .. }
                 | Op::EmptyCheckStart { .. }
                 | Op::EmptyCheckEnd { .. }
                 | Op::SaveVal { .. } => false,
