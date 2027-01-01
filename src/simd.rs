@@ -43,10 +43,45 @@ fn find_bytewise(set: &BitSet, hay: &[u8]) -> Option<usize> {
     hay.iter().position(|&c| bitset_at(set, u32::from(c)))
 }
 
+/// If `words` (the ASCII half of a `BitSet`) has at most two bits set, returns them.
+#[inline]
+pub(crate) fn up_to_two_ascii(words: &[u32; 4]) -> Option<(Option<u8>, Option<u8>)> {
+    let count = words[0].count_ones()
+        + words[1].count_ones()
+        + words[2].count_ones()
+        + words[3].count_ones();
+    if count > 2 {
+        return None;
+    }
+    if count == 0 {
+        return Some((None, None));
+    }
+    let mut c1 = None;
+    let mut c2 = None;
+    for (w, &bits) in words.iter().enumerate() {
+        let mut bits = bits;
+        while bits != 0 {
+            let b = (w as u8) * 32 + bits.trailing_zeros() as u8;
+            if c1.is_none() {
+                c1 = Some(b);
+            } else {
+                c2 = Some(b);
+            }
+            bits &= bits - 1;
+        }
+    }
+    Some((c1, c2))
+}
+
 /// The offset of the first byte of `hay` that is in `a` and that a byte in `b` comes after, or
 /// that is in `a` and not ASCII. The last byte only counts as one that comes after.
 #[inline(never)]
 pub(crate) fn find_pair(a: &BitSet, b: &BitSet, hay: &[u8]) -> Option<usize> {
+    if *b == [!0; 8] {
+        return hay
+            .get(..hay.len().checked_sub(1)?)
+            .and_then(|h| find(a, h));
+    }
     #[cfg(all(
         target_arch = "aarch64",
         target_endian = "little",
@@ -119,6 +154,11 @@ fn rfind_bytewise(set: &BitSet, hay: &[u8]) -> Option<usize> {
 /// `find_pair` for the last such byte.
 #[inline(never)]
 pub(crate) fn rfind_pair(a: &BitSet, b: &BitSet, hay: &[u8]) -> Option<usize> {
+    if *b == [!0; 8] {
+        return hay
+            .get(..hay.len().checked_sub(1)?)
+            .and_then(|h| rfind(a, h));
+    }
     #[cfg(all(
         target_arch = "aarch64",
         target_endian = "little",
@@ -179,6 +219,74 @@ pub(crate) fn find_byte(c: u8, hay: &[u8]) -> Option<usize> {
         return unsafe { sse2::find_byte(c, hay) };
     }
     hay.iter().position(|&d| d == c)
+}
+
+/// The offset of the first byte in `hay` that is not `c`.
+#[inline(never)]
+pub(crate) fn find_not_byte(c: u8, hay: &[u8]) -> Option<usize> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(miri)
+    ))]
+    if hay.len() >= neon::BLOCK {
+        #[allow(unsafe_code)]
+        // SAFETY: the target has NEON.
+        return unsafe { neon::find_not_byte(c, hay) };
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+    if hay.len() >= sse2::BLOCK {
+        if hay.len() >= avx2::BLOCK && x86::level() >= x86::AVX2 {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has AVX2 and the system saves its registers.
+            return unsafe { avx2::find_not_byte(c, hay) };
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: the target has SSE2.
+        return unsafe { sse2::find_not_byte(c, hay) };
+    }
+    hay.iter().position(|&d| d != c)
+}
+
+/// The offset of the first byte in `hay` that is non-ASCII (`>= 0x80`) or equals `c1` or `c2`.
+#[inline(never)]
+pub(crate) fn find_non_ascii_or_bytes(c1: Option<u8>, c2: Option<u8>, hay: &[u8]) -> Option<usize> {
+    let c1 = c1.filter(|&b| b < 0x80);
+    let c2 = c2.filter(|&b| b < 0x80);
+    let (c1, c2) = match (c1, c2) {
+        (None, Some(b)) => (Some(b), None),
+        (Some(a), Some(b)) if a == b => (Some(a), None),
+        other => other,
+    };
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(miri)
+    ))]
+    if hay.len() >= neon::BLOCK {
+        #[allow(unsafe_code)]
+        // SAFETY: the target has NEON.
+        return unsafe { neon::find_non_ascii_or_bytes(c1, c2, hay) };
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+    if hay.len() >= sse2::BLOCK {
+        if hay.len() >= avx2::BLOCK && x86::level() >= x86::AVX2 {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has AVX2 and the system saves its registers.
+            return unsafe { avx2::find_non_ascii_or_bytes(c1, c2, hay) };
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: the target has SSE2.
+        return unsafe { sse2::find_non_ascii_or_bytes(c1, c2, hay) };
+    }
+    find_non_ascii_or_bytes_bytewise(c1, c2, hay)
+}
+
+fn find_non_ascii_or_bytes_bytewise(c1: Option<u8>, c2: Option<u8>, hay: &[u8]) -> Option<usize> {
+    hay.iter()
+        .position(|&b| b >= 0x80 || Some(b) == c1 || Some(b) == c2)
 }
 
 /// The offset of the last `c` in `hay`.
@@ -281,12 +389,12 @@ pub(crate) fn scan_utf8_any(hay: &[u8], stop: Option<u8>) -> (usize, usize) {
     (0, 0)
 }
 
-/// Scans a prefix of `hay` that is structurally clean UTF-8 (and contains no `\n` when `!ml`),
-/// simultaneously counting occurrences of `c` and finding the last one. `c` must not be a UTF-8
-/// continuation byte (`c & 0xc0 != 0x80`), so every match in clean UTF-8 is a character start.
-/// Returns `(bytes_consumed, count, last)` strictly for `hay[..bytes_consumed]`.
+/// Scans a prefix of `hay` that is structurally clean UTF-8 and contains no byte `== stop` (when
+/// `Some`), simultaneously counting occurrences of `c` and finding the last one. `c` must not be a
+/// UTF-8 continuation byte (`c & 0xc0 != 0x80`), so every match in clean UTF-8 is a character
+/// start. Returns `(bytes_consumed, count, last)` strictly for `hay[..bytes_consumed]`.
 #[inline(never)]
-pub(crate) fn scan_utf8_peek(hay: &[u8], c: u8, ml: bool) -> (usize, usize, Option<usize>) {
+pub(crate) fn scan_utf8_peek(hay: &[u8], c: u8, stop: Option<u8>) -> (usize, usize, Option<usize>) {
     debug_assert!(c & 0xc0 != 0x80);
     #[cfg(all(
         target_arch = "aarch64",
@@ -297,21 +405,122 @@ pub(crate) fn scan_utf8_peek(hay: &[u8], c: u8, ml: bool) -> (usize, usize, Opti
     if hay.len() >= neon::BLOCK {
         #[allow(unsafe_code)]
         // SAFETY: the target has NEON.
-        return unsafe { neon::scan_utf8_peek(hay, c, ml) };
+        return unsafe { neon::scan_utf8_peek(hay, c, stop) };
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
     if hay.len() >= sse2::BLOCK {
         if hay.len() >= avx2::BLOCK && x86::level() >= x86::AVX2 {
             #[allow(unsafe_code)]
             // SAFETY: the processor has AVX2 and the system saves its registers.
-            return unsafe { avx2::scan_utf8_peek(hay, c, ml) };
+            return unsafe { avx2::scan_utf8_peek(hay, c, stop) };
         }
         #[allow(unsafe_code)]
         // SAFETY: the target has SSE2.
-        return unsafe { sse2::scan_utf8_peek(hay, c, ml) };
+        return unsafe { sse2::scan_utf8_peek(hay, c, stop) };
     }
-    let _ = (hay, c, ml);
+    let _ = (hay, c, stop);
     (0, 0, None)
+}
+
+/// Scans a prefix of `hay` that is structurally clean UTF-8 with no character start in `stop`,
+/// returning `(bytes_consumed, char_count)` ending on a character boundary.
+#[inline(never)]
+pub(crate) fn scan_utf8_set(hay: &[u8], stop: &BitSet) -> (usize, usize) {
+    // Only non-continuation bytes below 0xf5 can start a structurally clean UTF-8 character.
+    let active = [
+        stop[0],
+        stop[1],
+        stop[2],
+        stop[3],
+        0,
+        0,
+        stop[6],
+        stop[7] & 0x001f_ffff,
+    ];
+    let count: u32 = active.iter().map(|w| w.count_ones()).sum();
+    if count == 0 {
+        return scan_utf8_any(hay, None);
+    }
+    if count <= 2 {
+        let mut c1 = 0u8;
+        let mut c2 = None;
+        let mut got1 = false;
+        for (w, &bits) in active.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let b = (w as u8) * 32 + bits.trailing_zeros() as u8;
+                if !got1 {
+                    c1 = b;
+                    got1 = true;
+                } else {
+                    c2 = Some(b);
+                }
+                bits &= bits - 1;
+            }
+        }
+        return match c2 {
+            None => scan_utf8_any(hay, Some(c1)),
+            Some(c2) => scan_utf8_any2(hay, c1, c2),
+        };
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(miri)
+    ))]
+    if hay.len() >= neon::BLOCK {
+        #[allow(unsafe_code)]
+        // SAFETY: the target has NEON.
+        return unsafe { neon::scan_utf8_set(hay, stop) };
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+    if hay.len() >= ssse3::BLOCK {
+        let level = x86::level();
+        if level >= x86::AVX2 && hay.len() >= avx2::BLOCK {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has AVX2 and the system saves its registers.
+            return unsafe { avx2::scan_utf8_set(hay, stop) };
+        }
+        if level >= x86::SSSE3 {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has SSSE3.
+            return unsafe { ssse3::scan_utf8_set(hay, stop) };
+        }
+    }
+    let _ = (hay, stop);
+    (0, 0)
+}
+
+/// Scans a prefix of `hay` that is structurally clean UTF-8 containing neither `c1` nor `c2`
+/// (both non-continuation bytes), returning `(bytes_consumed, char_count)`.
+#[inline(never)]
+fn scan_utf8_any2(hay: &[u8], c1: u8, c2: u8) -> (usize, usize) {
+    debug_assert!(c1 & 0xc0 != 0x80 && c2 & 0xc0 != 0x80);
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(miri)
+    ))]
+    if hay.len() >= neon::BLOCK {
+        #[allow(unsafe_code)]
+        // SAFETY: the target has NEON.
+        return unsafe { neon::scan_utf8_any2(hay, c1, c2) };
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+    if hay.len() >= sse2::BLOCK {
+        if hay.len() >= avx2::BLOCK && x86::level() >= x86::AVX2 {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has AVX2 and the system saves its registers.
+            return unsafe { avx2::scan_utf8_any2(hay, c1, c2) };
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: the target has SSE2.
+        return unsafe { sse2::scan_utf8_any2(hay, c1, c2) };
+    }
+    let _ = (hay, c1, c2);
+    (0, 0)
 }
 
 /// Backs `off` (0 or a validated block boundary `>= 16`) up to the start of any incomplete
@@ -558,26 +767,8 @@ fn rfind_two_by_words(
     ),
     all(target_arch = "x86_64", target_feature = "sse2", not(miri))
 ))]
-macro_rules! finders {
+macro_rules! finders_rest {
     ($feature:literal) => {
-        /// `hay` is not shorter than a block.
-        #[target_feature(enable = $feature)]
-        pub(super) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
-            let set = Set::new(set);
-            let members = |b: &[u8; BLOCK]| mask(set.members(load(b)));
-
-            let (blocks, _) = hay.as_chunks::<BLOCK>();
-            for (i, b) in blocks.iter().enumerate() {
-                let m = members(b);
-                if m != 0 {
-                    return Some(i * BLOCK + m.trailing_zeros() as usize / PER_BYTE);
-                }
-            }
-            // the last block again with the rest: what was looked at has no member
-            let m = members(hay.last_chunk()?);
-            (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
-        }
-
         /// `hay` is longer than a block.
         #[target_feature(enable = $feature)]
         pub(super) fn find_pair(a: &BitSet, b: &BitSet, hay: &[u8]) -> Option<usize> {
@@ -640,6 +831,33 @@ macro_rules! finders {
         }
     };
 }
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+macro_rules! finders {
+    ($feature:literal) => {
+        /// `hay` is not shorter than a block.
+        #[target_feature(enable = $feature)]
+        pub(super) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
+            let set = Set::new(set);
+            let members = |b: &[u8; BLOCK]| mask(set.members(load(b)));
+
+            let (blocks, _) = hay.as_chunks::<BLOCK>();
+            for (i, b) in blocks.iter().enumerate() {
+                let m = members(b);
+                if m != 0 {
+                    return Some(i * BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                }
+            }
+            // the last block again with the rest: what was looked at has no member
+            let m = members(hay.last_chunk()?);
+            (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
+        }
+
+        super::finders_rest!($feature);
+    };
+}
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+use finders;
 #[cfg(any(
     all(
         target_arch = "aarch64",
@@ -649,7 +867,7 @@ macro_rules! finders {
     ),
     all(target_arch = "x86_64", target_feature = "sse2", not(miri))
 ))]
-use finders;
+use finders_rest;
 
 #[cfg(all(
     target_arch = "aarch64",
@@ -711,7 +929,41 @@ mod neon {
         ))))
     }
 
-    super::finders!("neon");
+    super::finders_rest!("neon");
+
+    /// `hay` is not shorter than a block.
+    #[target_feature(enable = "neon")]
+    pub(super) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
+        let set = Set::new(set);
+        let (all_blocks, _) = hay.as_chunks::<BLOCK>();
+        let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
+        let mut off = 0;
+        for [b0, b1, b2, b3] in quads {
+            let e0 = set.members(load(b0));
+            let e1 = set.members(load(b1));
+            let e2 = set.members(load(b2));
+            let e3 = set.members(load(b3));
+            let any = vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3));
+            if vmaxvq_u8(any) != 0 {
+                for (k, e) in [e0, e1, e2, e3].into_iter().enumerate() {
+                    let m = mask(e);
+                    if m != 0 {
+                        return Some(off + k * BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                    }
+                }
+            }
+            off += 4 * BLOCK;
+        }
+        for b in tail_blocks {
+            let m = mask(set.members(load(b)));
+            if m != 0 {
+                return Some(off + m.trailing_zeros() as usize / PER_BYTE);
+            }
+            off += BLOCK;
+        }
+        let m = mask(set.members(load(hay.last_chunk()?)));
+        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
+    }
 
     /// As `find_two_by_words`; the slices are not shorter than a block.
     #[target_feature(enable = "neon")]
@@ -723,13 +975,6 @@ mod neon {
         is_at: impl Fn(usize) -> bool,
     ) -> Option<usize> {
         let (a, b) = (vdupq_n_u8(a), vdupq_n_u8(b));
-        // four bits for each place of the block, set where both bytes are
-        let both = |x: &[u8; BLOCK], y: &[u8; BLOCK]| {
-            let m = vandq_u8(vceqq_u8(load(x), a), vceqq_u8(load(y), b));
-            vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
-                m,
-            ))))
-        };
         let look = |p: usize, mut m: u64| {
             while m != 0 {
                 let bit = m.trailing_zeros() / 4;
@@ -740,20 +985,46 @@ mod neon {
             }
             None
         };
-        let (blocks_a, _) = at_a.as_chunks::<BLOCK>();
-        let (blocks_b, _) = at_b.as_chunks::<BLOCK>();
-        for (i, (x, y)) in blocks_a.iter().zip(blocks_b).enumerate() {
-            let m = both(x, y);
+        let (all_a, _) = at_a.as_chunks::<BLOCK>();
+        let (all_b, _) = at_b.as_chunks::<BLOCK>();
+        let (quads_a, tail_a) = all_a.as_chunks::<4>();
+        let (quads_b, tail_b) = all_b.as_chunks::<4>();
+        let mut off = 0;
+        for ([x0, x1, x2, x3], [y0, y1, y2, y3]) in quads_a.iter().zip(quads_b) {
+            let e0 = vandq_u8(vceqq_u8(load(x0), a), vceqq_u8(load(y0), b));
+            let e1 = vandq_u8(vceqq_u8(load(x1), a), vceqq_u8(load(y1), b));
+            let e2 = vandq_u8(vceqq_u8(load(x2), a), vceqq_u8(load(y2), b));
+            let e3 = vandq_u8(vceqq_u8(load(x3), a), vceqq_u8(load(y3), b));
+            let any = vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3));
+            if vmaxvq_u8(any) != 0 {
+                for (k, e) in [e0, e1, e2, e3].into_iter().enumerate() {
+                    let m = mask(e);
+                    if m != 0 {
+                        let found = look(off + k * BLOCK, m);
+                        if found.is_some() {
+                            return found;
+                        }
+                    }
+                }
+            }
+            off += 4 * BLOCK;
+        }
+        for (x, y) in tail_a.iter().zip(tail_b) {
+            let m = mask(vandq_u8(vceqq_u8(load(x), a), vceqq_u8(load(y), b)));
             if m != 0 {
-                let found = look(i * BLOCK, m);
+                let found = look(off, m);
                 if found.is_some() {
                     return found;
                 }
             }
+            off += BLOCK;
         }
         look(
             at_a.len() - BLOCK,
-            both(at_a.last_chunk()?, at_b.last_chunk()?),
+            mask(vandq_u8(
+                vceqq_u8(load(at_a.last_chunk()?), a),
+                vceqq_u8(load(at_b.last_chunk()?), b),
+            )),
         )
     }
 
@@ -812,16 +1083,122 @@ mod neon {
     #[target_feature(enable = "neon")]
     pub(super) fn find_byte(c: u8, hay: &[u8]) -> Option<usize> {
         let target = vdupq_n_u8(c);
-        let found = |b: &[u8; BLOCK]| mask(vceqq_u8(load(b), target));
-        let (blocks, _) = hay.as_chunks::<BLOCK>();
-        for (i, b) in blocks.iter().enumerate() {
-            let m = found(b);
+        let (all_blocks, _) = hay.as_chunks::<BLOCK>();
+        let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
+        let mut off = 0;
+        for [b0, b1, b2, b3] in quads {
+            let e0 = vceqq_u8(load(b0), target);
+            let e1 = vceqq_u8(load(b1), target);
+            let e2 = vceqq_u8(load(b2), target);
+            let e3 = vceqq_u8(load(b3), target);
+            let any = vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3));
+            if vmaxvq_u8(any) != 0 {
+                for (k, e) in [e0, e1, e2, e3].into_iter().enumerate() {
+                    let m = mask(e);
+                    if m != 0 {
+                        return Some(off + k * BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                    }
+                }
+            }
+            off += 4 * BLOCK;
+        }
+        for b in tail_blocks {
+            let m = mask(vceqq_u8(load(b), target));
             if m != 0 {
-                return Some(i * BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                return Some(off + m.trailing_zeros() as usize / PER_BYTE);
+            }
+            off += BLOCK;
+        }
+        let m = mask(vceqq_u8(load(hay.last_chunk()?), target));
+        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) fn find_not_byte(c: u8, hay: &[u8]) -> Option<usize> {
+        let target = vdupq_n_u8(c);
+        let (all_blocks, _) = hay.as_chunks::<BLOCK>();
+        let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
+        let mut off = 0;
+        for [b0, b1, b2, b3] in quads {
+            let e0 = vceqq_u8(load(b0), target);
+            let e1 = vceqq_u8(load(b1), target);
+            let e2 = vceqq_u8(load(b2), target);
+            let e3 = vceqq_u8(load(b3), target);
+            let all = vandq_u8(vandq_u8(e0, e1), vandq_u8(e2, e3));
+            if vminvq_u8(all) != 0xff {
+                for (k, e) in [e0, e1, e2, e3].into_iter().enumerate() {
+                    let m = mask(vmvnq_u8(e));
+                    if m != 0 {
+                        return Some(off + k * BLOCK + m.trailing_zeros() as usize / PER_BYTE);
+                    }
+                }
+            }
+            off += 4 * BLOCK;
+        }
+        for b in tail_blocks {
+            let m = mask(vmvnq_u8(vceqq_u8(load(b), target)));
+            if m != 0 {
+                return Some(off + m.trailing_zeros() as usize / PER_BYTE);
+            }
+            off += BLOCK;
+        }
+        let m = mask(vmvnq_u8(vceqq_u8(load(hay.last_chunk()?), target)));
+        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) fn find_non_ascii_or_bytes(
+        c1: Option<u8>,
+        c2: Option<u8>,
+        hay: &[u8],
+    ) -> Option<usize> {
+        let hi = vdupq_n_u8(0x80);
+        macro_rules! scan {
+            ($tag:expr) => {{
+                let tag = $tag;
+                let (all_blocks, _) = hay.as_chunks::<BLOCK>();
+                let (quads, tail_blocks) = all_blocks.as_chunks::<4>();
+                let mut off = 0;
+                for [b0, b1, b2, b3] in quads {
+                    let t0 = tag(load(b0));
+                    let t1 = tag(load(b1));
+                    let t2 = tag(load(b2));
+                    let t3 = tag(load(b3));
+                    let any = vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3));
+                    if vmaxvq_u8(any) >= 0x80 {
+                        for (k, t) in [t0, t1, t2, t3].into_iter().enumerate() {
+                            let m = mask(vcgeq_u8(t, hi));
+                            if m != 0 {
+                                return Some(
+                                    off + k * BLOCK + m.trailing_zeros() as usize / PER_BYTE,
+                                );
+                            }
+                        }
+                    }
+                    off += 4 * BLOCK;
+                }
+                for b in tail_blocks {
+                    let m = mask(vcgeq_u8(tag(load(b)), hi));
+                    if m != 0 {
+                        return Some(off + m.trailing_zeros() as usize / PER_BYTE);
+                    }
+                    off += BLOCK;
+                }
+                let m = mask(vcgeq_u8(tag(load(hay.last_chunk()?)), hi));
+                (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
+            }};
+        }
+        match (c1, c2) {
+            (None, _) => scan!(|v| v),
+            (Some(a), None) => {
+                let va = vdupq_n_u8(a);
+                scan!(|v| vorrq_u8(v, vceqq_u8(v, va)))
+            }
+            (Some(a), Some(b)) => {
+                let (va, vb) = (vdupq_n_u8(a), vdupq_n_u8(b));
+                scan!(|v| vorrq_u8(vorrq_u8(v, vceqq_u8(v, va)), vceqq_u8(v, vb)))
             }
         }
-        let m = found(hay.last_chunk()?);
-        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize / PER_BYTE)
     }
 
     #[target_feature(enable = "neon")]
@@ -914,13 +1291,104 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) fn scan_utf8_peek(hay: &[u8], c: u8, ml: bool) -> (usize, usize, Option<usize>) {
+    pub(super) fn scan_utf8_any2(hay: &[u8], c1: u8, c2: u8) -> (usize, usize) {
         let c_c0 = vdupq_n_u8(0xc0);
         let c_e0 = vdupq_n_u8(0xe0);
         let c_f0 = vdupq_n_u8(0xf0);
         let c_f5 = vdupq_n_u8(0xf5);
         let c_m64 = vdupq_n_s8(-64);
-        let stop_v = vdupq_n_u8(if ml { 0xff } else { b'\n' });
+        let s1 = vdupq_n_u8(c1);
+        let s2 = vdupq_n_u8(c2);
+
+        let mut prev = vdupq_n_u8(0);
+        let mut off = 0usize;
+        let mut total = 0usize;
+        let (blocks, _) = hay.as_chunks::<BLOCK>();
+
+        'outer: for group in blocks.chunks(255) {
+            let mut acc = vdupq_n_u8(0);
+            for b in group {
+                let v = load(b);
+                let is_cont = vcltq_s8(vreinterpretq_s8_u8(v), c_m64);
+                let v1 = vextq_u8::<15>(prev, v);
+                let v2 = vextq_u8::<14>(prev, v);
+                let v3 = vextq_u8::<13>(prev, v);
+                let exp = vorrq_u8(
+                    vorrq_u8(vcgeq_u8(v1, c_c0), vcgeq_u8(v2, c_e0)),
+                    vcgeq_u8(v3, c_f0),
+                );
+                let stop = vorrq_u8(vceqq_u8(v, s1), vceqq_u8(v, s2));
+                let bad = vorrq_u8(vcgeq_u8(v, c_f5), stop);
+                let err = vorrq_u8(bad, veorq_u8(is_cont, exp));
+                if vmaxvq_u8(err) != 0 {
+                    total += usize::from(vaddlvq_u8(acc));
+                    break 'outer;
+                }
+                acc = vsubq_u8(acc, vmvnq_u8(is_cont));
+                prev = v;
+                off += BLOCK;
+            }
+            total += usize::from(vaddlvq_u8(acc));
+        }
+        let start = super::utf8_rollback(hay, off);
+        (start, total - usize::from(start < off))
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) fn scan_utf8_set(hay: &[u8], stop: &BitSet) -> (usize, usize) {
+        let c_c0 = vdupq_n_u8(0xc0);
+        let c_e0 = vdupq_n_u8(0xe0);
+        let c_f0 = vdupq_n_u8(0xf0);
+        let c_f5 = vdupq_n_u8(0xf5);
+        let c_m64 = vdupq_n_s8(-64);
+        let set = Set::new(stop);
+
+        let mut prev = vdupq_n_u8(0);
+        let mut off = 0usize;
+        let mut total = 0usize;
+        let (blocks, _) = hay.as_chunks::<BLOCK>();
+
+        'outer: for group in blocks.chunks(255) {
+            let mut acc = vdupq_n_u8(0);
+            for b in group {
+                let v = load(b);
+                let is_cont = vcltq_s8(vreinterpretq_s8_u8(v), c_m64);
+                let v1 = vextq_u8::<15>(prev, v);
+                let v2 = vextq_u8::<14>(prev, v);
+                let v3 = vextq_u8::<13>(prev, v);
+                let exp = vorrq_u8(
+                    vorrq_u8(vcgeq_u8(v1, c_c0), vcgeq_u8(v2, c_e0)),
+                    vcgeq_u8(v3, c_f0),
+                );
+                let in_stop = vbicq_u8(set.members(v), is_cont);
+                let bad = vorrq_u8(vcgeq_u8(v, c_f5), in_stop);
+                let err = vorrq_u8(bad, veorq_u8(is_cont, exp));
+                if vmaxvq_u8(err) != 0 {
+                    total += usize::from(vaddlvq_u8(acc));
+                    break 'outer;
+                }
+                acc = vsubq_u8(acc, vmvnq_u8(is_cont));
+                prev = v;
+                off += BLOCK;
+            }
+            total += usize::from(vaddlvq_u8(acc));
+        }
+        let start = super::utf8_rollback(hay, off);
+        (start, total - usize::from(start < off))
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) fn scan_utf8_peek(
+        hay: &[u8],
+        c: u8,
+        stop: Option<u8>,
+    ) -> (usize, usize, Option<usize>) {
+        let c_c0 = vdupq_n_u8(0xc0);
+        let c_e0 = vdupq_n_u8(0xe0);
+        let c_f0 = vdupq_n_u8(0xf0);
+        let c_f5 = vdupq_n_u8(0xf5);
+        let c_m64 = vdupq_n_s8(-64);
+        let stop_v = vdupq_n_u8(stop.unwrap_or(0xff));
         let target = vdupq_n_u8(c);
 
         let mut prev = vdupq_n_u8(0);
@@ -1165,6 +1633,65 @@ mod sse2 {
     }
 
     #[target_feature(enable = "sse2")]
+    pub(super) fn find_not_byte(c: u8, hay: &[u8]) -> Option<usize> {
+        let target = _mm_set1_epi8(c as i8);
+        let found = |b: &[u8; BLOCK]| {
+            u32::from(!(_mm_movemask_epi8(_mm_cmpeq_epi8(load(b), target)) as u16))
+        };
+        let (blocks, _) = hay.as_chunks::<BLOCK>();
+        for (i, b) in blocks.iter().enumerate() {
+            let m = found(b);
+            if m != 0 {
+                return Some(i * BLOCK + m.trailing_zeros() as usize);
+            }
+        }
+        let m = found(hay.last_chunk()?);
+        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize)
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub(super) fn find_non_ascii_or_bytes(
+        c1: Option<u8>,
+        c2: Option<u8>,
+        hay: &[u8],
+    ) -> Option<usize> {
+        macro_rules! scan {
+            ($found:expr) => {{
+                let found = $found;
+                let (blocks, _) = hay.as_chunks::<BLOCK>();
+                for (i, b) in blocks.iter().enumerate() {
+                    let m = found(b);
+                    if m != 0 {
+                        return Some(i * BLOCK + m.trailing_zeros() as usize);
+                    }
+                }
+                let m = found(hay.last_chunk()?);
+                (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize)
+            }};
+        }
+        match (c1, c2) {
+            (None, _) => scan!(|b: &[u8; BLOCK]| _mm_movemask_epi8(load(b)) as u32),
+            (Some(a), None) => {
+                let va = _mm_set1_epi8(a as i8);
+                scan!(|b: &[u8; BLOCK]| {
+                    let v = load(b);
+                    _mm_movemask_epi8(_mm_or_si128(v, _mm_cmpeq_epi8(v, va))) as u32
+                })
+            }
+            (Some(a), Some(c)) => {
+                let (va, vc) = (_mm_set1_epi8(a as i8), _mm_set1_epi8(c as i8));
+                scan!(|b: &[u8; BLOCK]| {
+                    let v = load(b);
+                    _mm_movemask_epi8(_mm_or_si128(
+                        _mm_or_si128(v, _mm_cmpeq_epi8(v, va)),
+                        _mm_cmpeq_epi8(v, vc),
+                    )) as u32
+                })
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
     pub(super) fn rfind_byte(c: u8, hay: &[u8]) -> Option<usize> {
         let target = _mm_set1_epi8(c as i8);
         let found = |b: &[u8; BLOCK]| _mm_movemask_epi8(_mm_cmpeq_epi8(load(b), target)) as u32;
@@ -1247,14 +1774,60 @@ mod sse2 {
     }
 
     #[target_feature(enable = "sse2")]
-    pub(super) fn scan_utf8_peek(hay: &[u8], c: u8, ml: bool) -> (usize, usize, Option<usize>) {
+    pub(super) fn scan_utf8_any2(hay: &[u8], c1: u8, c2: u8) -> (usize, usize) {
         let bias = _mm_set1_epi8(-128);
         let c63 = _mm_set1_epi8(63);
         let c95 = _mm_set1_epi8(95);
         let c111 = _mm_set1_epi8(111);
         let c116 = _mm_set1_epi8(116);
         let cm64 = _mm_set1_epi8(-64);
-        let stop_v = _mm_set1_epi8(if ml { -1 } else { b'\n' as i8 });
+        let s1 = _mm_set1_epi8(c1 as i8);
+        let s2 = _mm_set1_epi8(c2 as i8);
+
+        let mut prev_vb = bias;
+        let mut off = 0usize;
+        let mut total = 0usize;
+        let (blocks, _) = hay.as_chunks::<BLOCK>();
+
+        for b in blocks {
+            let v = load(b);
+            let vb = _mm_xor_si128(v, bias);
+            let is_cont = _mm_cmpgt_epi8(cm64, v);
+            let vb1 = _mm_or_si128(_mm_slli_si128::<1>(vb), _mm_srli_si128::<15>(prev_vb));
+            let vb2 = _mm_or_si128(_mm_slli_si128::<2>(vb), _mm_srli_si128::<14>(prev_vb));
+            let vb3 = _mm_or_si128(_mm_slli_si128::<3>(vb), _mm_srli_si128::<13>(prev_vb));
+            let exp = _mm_or_si128(
+                _mm_or_si128(_mm_cmpgt_epi8(vb1, c63), _mm_cmpgt_epi8(vb2, c95)),
+                _mm_cmpgt_epi8(vb3, c111),
+            );
+            let stop = _mm_or_si128(_mm_cmpeq_epi8(v, s1), _mm_cmpeq_epi8(v, s2));
+            let bad = _mm_or_si128(_mm_cmpgt_epi8(vb, c116), stop);
+            let err = _mm_or_si128(bad, _mm_xor_si128(is_cont, exp));
+            if _mm_movemask_epi8(err) != 0 {
+                break;
+            }
+            let non_cont = (!_mm_movemask_epi8(is_cont) as u16).count_ones() as usize;
+            total += non_cont;
+            prev_vb = vb;
+            off += BLOCK;
+        }
+        let start = super::utf8_rollback(hay, off);
+        (start, total - usize::from(start < off))
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub(super) fn scan_utf8_peek(
+        hay: &[u8],
+        c: u8,
+        stop: Option<u8>,
+    ) -> (usize, usize, Option<usize>) {
+        let bias = _mm_set1_epi8(-128);
+        let c63 = _mm_set1_epi8(63);
+        let c95 = _mm_set1_epi8(95);
+        let c111 = _mm_set1_epi8(111);
+        let c116 = _mm_set1_epi8(116);
+        let cm64 = _mm_set1_epi8(-64);
+        let stop_v = _mm_set1_epi8(stop.unwrap_or(0xff) as i8);
         let target = _mm_set1_epi8(c as i8);
 
         let mut prev_vb = bias;
@@ -1371,6 +1944,47 @@ mod ssse3 {
     }
 
     super::finders!("ssse3");
+
+    #[target_feature(enable = "ssse3")]
+    pub(super) fn scan_utf8_set(hay: &[u8], stop: &BitSet) -> (usize, usize) {
+        let bias = _mm_set1_epi8(-128);
+        let c63 = _mm_set1_epi8(63);
+        let c95 = _mm_set1_epi8(95);
+        let c111 = _mm_set1_epi8(111);
+        let c116 = _mm_set1_epi8(116);
+        let cm64 = _mm_set1_epi8(-64);
+        let set = Set::new(stop);
+
+        let mut prev_vb = bias;
+        let mut off = 0usize;
+        let mut total = 0usize;
+        let (blocks, _) = hay.as_chunks::<BLOCK>();
+
+        for b in blocks {
+            let v = load(b);
+            let vb = _mm_xor_si128(v, bias);
+            let is_cont = _mm_cmpgt_epi8(cm64, v);
+            let vb1 = _mm_alignr_epi8::<15>(vb, prev_vb);
+            let vb2 = _mm_alignr_epi8::<14>(vb, prev_vb);
+            let vb3 = _mm_alignr_epi8::<13>(vb, prev_vb);
+            let exp = _mm_or_si128(
+                _mm_or_si128(_mm_cmpgt_epi8(vb1, c63), _mm_cmpgt_epi8(vb2, c95)),
+                _mm_cmpgt_epi8(vb3, c111),
+            );
+            let in_stop = _mm_andnot_si128(is_cont, set.members(v));
+            let bad = _mm_or_si128(_mm_cmpgt_epi8(vb, c116), in_stop);
+            let err = _mm_or_si128(bad, _mm_xor_si128(is_cont, exp));
+            if _mm_movemask_epi8(err) != 0 {
+                break;
+            }
+            let non_cont = (!_mm_movemask_epi8(is_cont) as u16).count_ones() as usize;
+            total += non_cont;
+            prev_vb = vb;
+            off += BLOCK;
+        }
+        let start = super::utf8_rollback(hay, off);
+        (start, total - usize::from(start < off))
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
@@ -1464,6 +2078,64 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
+    pub(super) fn find_not_byte(c: u8, hay: &[u8]) -> Option<usize> {
+        let target = _mm256_set1_epi8(c as i8);
+        let found =
+            |b: &[u8; BLOCK]| !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(load(b), target)) as u32);
+        let (blocks, _) = hay.as_chunks::<BLOCK>();
+        for (i, b) in blocks.iter().enumerate() {
+            let m = found(b);
+            if m != 0 {
+                return Some(i * BLOCK + m.trailing_zeros() as usize);
+            }
+        }
+        let m = found(hay.last_chunk()?);
+        (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn find_non_ascii_or_bytes(
+        c1: Option<u8>,
+        c2: Option<u8>,
+        hay: &[u8],
+    ) -> Option<usize> {
+        macro_rules! scan {
+            ($found:expr) => {{
+                let found = $found;
+                let (blocks, _) = hay.as_chunks::<BLOCK>();
+                for (i, b) in blocks.iter().enumerate() {
+                    let m = found(b);
+                    if m != 0 {
+                        return Some(i * BLOCK + m.trailing_zeros() as usize);
+                    }
+                }
+                let m = found(hay.last_chunk()?);
+                (m != 0).then(|| hay.len() - BLOCK + m.trailing_zeros() as usize)
+            }};
+        }
+        match (c1, c2) {
+            (None, _) => scan!(|b: &[u8; BLOCK]| _mm256_movemask_epi8(load(b)) as u32),
+            (Some(a), None) => {
+                let va = _mm256_set1_epi8(a as i8);
+                scan!(|b: &[u8; BLOCK]| {
+                    let v = load(b);
+                    _mm256_movemask_epi8(_mm256_or_si256(v, _mm256_cmpeq_epi8(v, va))) as u32
+                })
+            }
+            (Some(a), Some(c)) => {
+                let (va, vc) = (_mm256_set1_epi8(a as i8), _mm256_set1_epi8(c as i8));
+                scan!(|b: &[u8; BLOCK]| {
+                    let v = load(b);
+                    _mm256_movemask_epi8(_mm256_or_si256(
+                        _mm256_or_si256(v, _mm256_cmpeq_epi8(v, va)),
+                        _mm256_cmpeq_epi8(v, vc),
+                    )) as u32
+                })
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
     pub(super) fn rfind_byte(c: u8, hay: &[u8]) -> Option<usize> {
         let target = _mm256_set1_epi8(c as i8);
         let found =
@@ -1548,14 +2220,103 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) fn scan_utf8_peek(hay: &[u8], c: u8, ml: bool) -> (usize, usize, Option<usize>) {
+    pub(super) fn scan_utf8_any2(hay: &[u8], c1: u8, c2: u8) -> (usize, usize) {
         let bias = _mm256_set1_epi8(-128);
         let c63 = _mm256_set1_epi8(63);
         let c95 = _mm256_set1_epi8(95);
         let c111 = _mm256_set1_epi8(111);
         let c116 = _mm256_set1_epi8(116);
         let cm64 = _mm256_set1_epi8(-64);
-        let stop_v = _mm256_set1_epi8(if ml { -1 } else { b'\n' as i8 });
+        let s1 = _mm256_set1_epi8(c1 as i8);
+        let s2 = _mm256_set1_epi8(c2 as i8);
+
+        let mut prev_vb = bias;
+        let mut off = 0usize;
+        let mut total = 0usize;
+        let (blocks, _) = hay.as_chunks::<BLOCK>();
+
+        for b in blocks {
+            let v = load(b);
+            let vb = _mm256_xor_si256(v, bias);
+            let is_cont = _mm256_cmpgt_epi8(cm64, v);
+            let bridge = _mm256_permute2x128_si256::<0x21>(prev_vb, vb);
+            let vb1 = _mm256_alignr_epi8::<15>(vb, bridge);
+            let vb2 = _mm256_alignr_epi8::<14>(vb, bridge);
+            let vb3 = _mm256_alignr_epi8::<13>(vb, bridge);
+            let exp = _mm256_or_si256(
+                _mm256_or_si256(_mm256_cmpgt_epi8(vb1, c63), _mm256_cmpgt_epi8(vb2, c95)),
+                _mm256_cmpgt_epi8(vb3, c111),
+            );
+            let stop = _mm256_or_si256(_mm256_cmpeq_epi8(v, s1), _mm256_cmpeq_epi8(v, s2));
+            let bad = _mm256_or_si256(_mm256_cmpgt_epi8(vb, c116), stop);
+            let err = _mm256_or_si256(bad, _mm256_xor_si256(is_cont, exp));
+            if _mm256_movemask_epi8(err) != 0 {
+                break;
+            }
+            let non_cont = (!_mm256_movemask_epi8(is_cont) as u32).count_ones() as usize;
+            total += non_cont;
+            prev_vb = vb;
+            off += BLOCK;
+        }
+        let start = super::utf8_rollback(hay, off);
+        (start, total - usize::from(start < off))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn scan_utf8_set(hay: &[u8], stop: &BitSet) -> (usize, usize) {
+        let bias = _mm256_set1_epi8(-128);
+        let c63 = _mm256_set1_epi8(63);
+        let c95 = _mm256_set1_epi8(95);
+        let c111 = _mm256_set1_epi8(111);
+        let c116 = _mm256_set1_epi8(116);
+        let cm64 = _mm256_set1_epi8(-64);
+        let set = Set::new(stop);
+
+        let mut prev_vb = bias;
+        let mut off = 0usize;
+        let mut total = 0usize;
+        let (blocks, _) = hay.as_chunks::<BLOCK>();
+
+        for b in blocks {
+            let v = load(b);
+            let vb = _mm256_xor_si256(v, bias);
+            let is_cont = _mm256_cmpgt_epi8(cm64, v);
+            let bridge = _mm256_permute2x128_si256::<0x21>(prev_vb, vb);
+            let vb1 = _mm256_alignr_epi8::<15>(vb, bridge);
+            let vb2 = _mm256_alignr_epi8::<14>(vb, bridge);
+            let vb3 = _mm256_alignr_epi8::<13>(vb, bridge);
+            let exp = _mm256_or_si256(
+                _mm256_or_si256(_mm256_cmpgt_epi8(vb1, c63), _mm256_cmpgt_epi8(vb2, c95)),
+                _mm256_cmpgt_epi8(vb3, c111),
+            );
+            let in_stop = _mm256_andnot_si256(is_cont, set.members(v));
+            let bad = _mm256_or_si256(_mm256_cmpgt_epi8(vb, c116), in_stop);
+            let err = _mm256_or_si256(bad, _mm256_xor_si256(is_cont, exp));
+            if _mm256_movemask_epi8(err) != 0 {
+                break;
+            }
+            let non_cont = (!_mm256_movemask_epi8(is_cont) as u32).count_ones() as usize;
+            total += non_cont;
+            prev_vb = vb;
+            off += BLOCK;
+        }
+        let start = super::utf8_rollback(hay, off);
+        (start, total - usize::from(start < off))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn scan_utf8_peek(
+        hay: &[u8],
+        c: u8,
+        stop: Option<u8>,
+    ) -> (usize, usize, Option<usize>) {
+        let bias = _mm256_set1_epi8(-128);
+        let c63 = _mm256_set1_epi8(63);
+        let c95 = _mm256_set1_epi8(95);
+        let c111 = _mm256_set1_epi8(111);
+        let c116 = _mm256_set1_epi8(116);
+        let cm64 = _mm256_set1_epi8(-64);
+        let stop_v = _mm256_set1_epi8(stop.unwrap_or(0xff) as i8);
         let target = _mm256_set1_epi8(c as i8);
 
         let mut prev_vb = bias;
@@ -1805,7 +2566,7 @@ mod tests {
             assert_eq!(n, chars);
 
             if c & 0xc0 != 0x80 {
-                let (p_done, p_count, p_last) = scan_utf8_peek(hay, c, ml);
+                let (p_done, p_count, p_last) = scan_utf8_peek(hay, c, stop);
                 assert_eq!(p_done, done);
                 let (want_count, want_last) = count_and_last_byte_bytewise(c, &hay[..p_done]);
                 assert_eq!((p_count, p_last), (want_count, want_last));
@@ -1821,7 +2582,8 @@ mod tests {
                     );
                     #[allow(unsafe_code)]
                     // SAFETY: the target has SSE2.
-                    let (sp_done, sp_count, sp_last) = unsafe { sse2::scan_utf8_peek(hay, c, ml) };
+                    let (sp_done, sp_count, sp_last) =
+                        unsafe { sse2::scan_utf8_peek(hay, c, stop) };
                     assert_eq!(sp_done, s_done);
                     let (w_count, w_last) = count_and_last_byte_bytewise(c, &hay[..sp_done]);
                     assert_eq!((sp_count, sp_last), (w_count, w_last));
@@ -1924,5 +2686,228 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn find_not_byte_agrees_with_bytewise() {
+        let lens = if cfg!(miri) { 40 } else { 140 };
+        let starts = if cfg!(miri) { 1 } else { 17 };
+        let mut buf = Vec::new();
+        for c in [0u8, b'a', 0x7f, 0x80, 0xff] {
+            for len in 0..lens {
+                for start in 0..starts {
+                    buf.clear();
+                    buf.resize(start + len + 40, c ^ 0x55);
+                    buf[start..start + len].fill(c);
+                    let hay = &buf[start..start + len];
+                    assert_eq!(find_not_byte(c, hay), None, "{c:#x} {len} {start}");
+                    for at in [0, len / 2, len.saturating_sub(1)] {
+                        if at < len {
+                            buf[start..start + len].fill(c);
+                            buf[start + at] = c ^ 0x55;
+                            let hay = &buf[start..start + len];
+                            assert_eq!(
+                                find_not_byte(c, hay),
+                                Some(at),
+                                "{c:#x} {len} {start} {at}"
+                            );
+                            assert_eq!(find_byte(c ^ 0x55, hay), Some(at));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_non_ascii_or_bytes_agrees_with_bytewise() {
+        let lens = if cfg!(miri) { 40 } else { 140 };
+        let starts = if cfg!(miri) { 1 } else { 17 };
+        let mut buf = Vec::new();
+        let pairs = [
+            (None, None),
+            (Some(b'\n'), None),
+            (None, Some(b'z')),
+            (Some(b'('), Some(b')')),
+            (Some(b'a'), Some(b'a')),
+            (Some(0x80), Some(b'z')),
+            (Some(0xff), Some(0xfe)),
+        ];
+        for (c1, c2) in pairs {
+            for len in 0..lens {
+                for start in 0..starts {
+                    buf.clear();
+                    buf.resize(start + len + 40, 0xc3);
+                    buf[start..start + len].fill(b'x');
+                    let hay = &buf[start..start + len];
+                    let want = find_non_ascii_or_bytes_bytewise(c1, c2, hay);
+                    assert_eq!(find_non_ascii_or_bytes(c1, c2, hay), want);
+                    for &needle in &[0x80u8, 0xe6, b'\n', b'z', b'(', b')', b'a'] {
+                        for at in [0, 15, 16, 31, 32, 63, 64, len.saturating_sub(1)] {
+                            if at < len {
+                                buf[start..start + len].fill(b'x');
+                                buf[start + at] = needle;
+                                let hay = &buf[start..start + len];
+                                let want = find_non_ascii_or_bytes_bytewise(c1, c2, hay);
+                                assert_eq!(
+                                    find_non_ascii_or_bytes(c1, c2, hay),
+                                    want,
+                                    "{c1:?} {c2:?} {needle:#x} {len} {start} {at}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_pair_all_b_fast_path_agrees() {
+        let mut set = BitSet::default();
+        bitset_set_bit(&mut set, u32::from(b'a'));
+        bitset_set_bit(&mut set, 0xe6);
+        let all = [!0; 8];
+        for len in 0..if cfg!(miri) { 40 } else { 140 } {
+            let mut hay = alloc::vec![b'x'; len];
+            assert_eq!(
+                find_pair(&set, &all, &hay),
+                find_pair_bytewise(&set, &all, &hay)
+            );
+            assert_eq!(
+                rfind_pair(&set, &all, &hay),
+                rfind_pair_bytewise(&set, &all, &hay)
+            );
+            if len > 0 {
+                // Match only at the very last byte must still return None!
+                hay[len - 1] = b'a';
+                assert_eq!(find_pair(&set, &all, &hay), None, "last byte len={len}");
+                assert_eq!(rfind_pair(&set, &all, &hay), None, "last byte len={len}");
+                hay[len - 1] = 0xe6;
+                assert_eq!(
+                    find_pair(&set, &all, &hay),
+                    None,
+                    "last non-ascii len={len}"
+                );
+                assert_eq!(
+                    rfind_pair(&set, &all, &hay),
+                    None,
+                    "last non-ascii len={len}"
+                );
+            }
+            if len >= 2 {
+                hay.fill(b'x');
+                hay[len - 2] = b'a';
+                assert_eq!(find_pair(&set, &all, &hay), Some(len - 2));
+                assert_eq!(rfind_pair(&set, &all, &hay), Some(len - 2));
+            }
+        }
+    }
+
+    #[test]
+    fn scan_utf8_set_and_peek_stop_agree_with_scalar() {
+        fn check_set(hay: &[u8], stop: &BitSet) {
+            let (done, n) = scan_utf8_set(hay, stop);
+            assert!(done <= hay.len());
+            let mut p = 0;
+            let mut chars = 0;
+            while p < done {
+                let b = hay[p];
+                assert!(
+                    !bitset_at(stop, u32::from(b)),
+                    "stop byte {b:#x} at char start {p}"
+                );
+                if b < 0x80 {
+                    p += 1;
+                } else {
+                    let len = match hay[p..done] {
+                        [0xc0..=0xdf, 0x80..=0xbf, ..] => 2,
+                        [0xe0..=0xef, 0x80..=0xbf, 0x80..=0xbf, ..] => 3,
+                        [0xf0..=0xf4, 0x80..=0xbf, 0x80..=0xbf, 0x80..=0xbf, ..] => 4,
+                        _ => panic!("non-clean utf8 at {p}: {:?}", &hay[p..done]),
+                    };
+                    p += len;
+                }
+                chars += 1;
+            }
+            assert_eq!(p, done);
+            assert_eq!(n, chars);
+        }
+
+        // 0, 1, 2, 3, and many stop bytes, plus continuation bytes in `stop`.
+        let mut s0 = BitSet::default();
+        let mut s1 = BitSet::default();
+        bitset_set_bit(&mut s1, u32::from(b'z'));
+        let mut s2 = s1;
+        bitset_set_bit(&mut s2, 0xe6);
+        let mut s3 = s2;
+        bitset_set_bit(&mut s3, u32::from(b'\n'));
+        let mut s_cont = s3;
+        // Setting continuation bytes must not break char-start semantics.
+        for b in 0x80..=0xbf {
+            bitset_set_bit(&mut s_cont, b);
+        }
+        // Only continuation bytes set -> behaves as 0 active stops.
+        let mut s_only_cont = BitSet::default();
+        for b in 0x80..=0xbf {
+            bitset_set_bit(&mut s_only_cont, b);
+        }
+        let sets = [s0, s1, s2, s3, s_cont, s_only_cont];
+
+        let base = "あé😀abc123あé😀".repeat(6);
+        for len in 0..=if cfg!(miri) { 40 } else { base.len() } {
+            let slice = &base.as_bytes()[..len];
+            for set in &sets {
+                check_set(slice, set);
+            }
+            let (pd, pc, pl) = scan_utf8_peek(slice, 0xe3, Some(b'z'));
+            assert!(pd <= slice.len());
+            assert_eq!((pc, pl), count_and_last_byte_bytewise(0xe3, &slice[..pd]));
+        }
+
+        // Insert stop bytes and malformed bytes at various offsets around 16/32/64 boundaries.
+        for at in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+            for &bad in &[b'z', b'\n', 0xe6, 0x80, 0xf5, 0xff] {
+                let mut buf = "あéx".repeat(30).into_bytes();
+                if at < buf.len() {
+                    buf[at] = bad;
+                    for set in &sets {
+                        check_set(&buf, set);
+                    }
+                    let (pd, pc, pl) = scan_utf8_peek(&buf, 0xe3, Some(b'z'));
+                    assert!(!buf[..pd].contains(&b'z'));
+                    assert_eq!((pc, pl), count_and_last_byte_bytewise(0xe3, &buf[..pd]));
+                }
+            }
+        }
+
+        // Long input (> 255 * 16 bytes) for NEON 255-block flush.
+        if !cfg!(miri) {
+            let long = "あé😀abc".repeat(600).into_bytes();
+            for set in &sets {
+                check_set(&long, set);
+            }
+            let (done, chars) = scan_utf8_set(&long, &s3);
+            assert!(done >= long.len() - 32);
+            assert_eq!(
+                chars,
+                core::str::from_utf8(&long[..done]).unwrap().chars().count()
+            );
+        }
+
+        // `up_to_two_ascii`
+        assert_eq!(up_to_two_ascii(&[0; 4]), Some((None, None)));
+        s0[0] = 1 << b'\n';
+        assert_eq!(
+            up_to_two_ascii(&[s0[0], 0, 0, 0]),
+            Some((Some(b'\n'), None))
+        );
+        s0[3] = 1 << (b'z' - 96);
+        assert_eq!(
+            up_to_two_ascii(&[s0[0], 0, 0, s0[3]]),
+            Some((Some(b'\n'), Some(b'z')))
+        );
+        s0[1] = 1;
+        assert_eq!(up_to_two_ascii(&[s0[0], s0[1], 0, s0[3]]), None);
     }
 }

@@ -15,9 +15,10 @@ use core::cell::Cell;
 
 use super::vm::{
     ascii_of, ascii_pair, ascii_word, byte, can_go_on, char_before, chars, few_enough,
-    goes_on_here, last_char, last_place_apart, lazy_run, same_bytes, second, skip_ascii, skip_byte,
-    step, step_byte, step_cclass, step_cclass_not, step_mb, step_mix, step_other, step_word,
-    string_cmp_ic, Ascii, ASCII_ALL, ASCII_NOT_NEWLINE, MAX_NEST_LEVEL,
+    find_lazy_ascii_stop, goes_on_here, last_char, last_place_apart, lazy_run, only_byte,
+    same_bytes, second, skip_ascii, skip_byte, step, step_byte, step_cclass, step_cclass_not,
+    step_mb, step_mix, step_other, step_word, string_cmp_ic, Ascii, ASCII_ALL, ASCII_NOT_NEWLINE,
+    MAX_NEST_LEVEL,
 };
 use super::{fill, lengthen, stack::INVALID, Region};
 use crate::compile::{
@@ -330,14 +331,60 @@ fn rounds(ops: &[Op], i: usize, c: u8, rest: &[u8]) -> usize {
     if after(i + 2, *next) != i {
         return 0;
     }
+    const NEAR: usize = 8;
+    let near = rest.len().min(NEAR);
     let mut n = 0;
-    while let Some(&b) = rest.get(n) {
+    while n < near {
+        let b = byte(rest, n);
         if b >= 0x80 || b == c || b == *d || bitset_at(bs, u32::from(b)) == is_not {
-            break;
+            return n;
         }
         n += 1;
     }
+    if n < rest.len() {
+        let tail = &rest[n..];
+        if tail.len() >= 16 {
+            n += rounds_far(bs, is_not, c, *d, tail);
+        } else {
+            while let Some(&b) = rest.get(n) {
+                if b >= 0x80 || b == c || b == *d || bitset_at(bs, u32::from(b)) == is_not {
+                    break;
+                }
+                n += 1;
+            }
+        }
+    }
     n
+}
+
+#[cold]
+#[inline(never)]
+fn rounds_far(bs: &BitSet, is_not: bool, c: u8, d: u8, rest: &[u8]) -> usize {
+    let mut ascii_stop: Ascii = if is_not {
+        [bs[0], bs[1], bs[2], bs[3]]
+    } else {
+        [!bs[0], !bs[1], !bs[2], !bs[3]]
+    };
+    if c < 0x80 {
+        ascii_stop[usize::from(c >> 5)] |= 1 << (c & 0x1f);
+    }
+    if d < 0x80 {
+        ascii_stop[usize::from(d >> 5)] |= 1 << (d & 0x1f);
+    }
+    if let Some((c1, c2)) = crate::simd::up_to_two_ascii(&ascii_stop) {
+        return crate::simd::find_non_ascii_or_bytes(c1, c2, rest).unwrap_or(rest.len());
+    }
+    let stop: BitSet = [
+        ascii_stop[0],
+        ascii_stop[1],
+        ascii_stop[2],
+        ascii_stop[3],
+        !0,
+        !0,
+        !0,
+        !0,
+    ];
+    crate::simd::find(&stop, rest).unwrap_or(rest.len())
 }
 
 /// How many of those there is room for, or as many as C's stack has: that is 160 at first, and what a
@@ -1443,6 +1490,85 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 i += 1;
                             }
                         }
+                        Op::PushIfPeekNextLoop {
+                            addr,
+                            c,
+                            disjoint: true,
+                        } if MODE >= Mode::ALL => {
+                            let (e, _, _) = body_run(ops.get(i + 1), enc, str, s);
+                            if e < end && byte(str, e) == *c {
+                                raise_height!(1);
+                                height -= 1;
+                                failed_for_all!(1);
+                                pushed += 1;
+                                s = e;
+                                i = i.wrapping_add_signed(*addr as isize);
+                            } else {
+                                break 'fail;
+                            }
+                        }
+                        Op::PushIfPeekNextLoop {
+                            addr,
+                            c,
+                            disjoint: false,
+                        } if MODE >= Mode::ALL => {
+                            let exit = i.wrapping_add_signed(*addr as isize);
+                            if let Some(peek) = ops
+                                .get(i + 1)
+                                .and_then(|body| peek_body_run(body, enc, str, s, end, *c))
+                            {
+                                if peek.times == 0 {
+                                    break 'fail;
+                                }
+                                if peek.times == 1 {
+                                    raise_height!(1);
+                                    height -= 1;
+                                    failed_for_all!(1);
+                                    pushed += 1;
+                                    s = peek.last;
+                                    i = exit;
+                                    continue;
+                                }
+                                if peek.can_back {
+                                    if peek.times >= 1 << (u32::BITS - KIND_BITS) {
+                                        return LEFT;
+                                    }
+                                    let Some(prev_off) = last_byte(*c, &str[s..peek.last]) else {
+                                        return LEFT;
+                                    };
+                                    let left = peek.times - 1;
+                                    let kind = PEEK | (left as u32 - 1) << KIND_BITS;
+                                    raise_height!(peek.times);
+                                    height -= peek.times as u32;
+                                    back!(kind, exit, s, s + prev_off, left);
+                                    failed_for_all!(1);
+                                    pushed += peek.times;
+                                    s = peek.last;
+                                    i = exit;
+                                    continue;
+                                }
+                            }
+                            loop {
+                                if s < end && byte(str, s) == *c {
+                                    pushed += 1;
+                                    other_way!(exit);
+                                }
+                                match ops.get(i + 1).and_then(|body| step_one(body, enc, str, s)) {
+                                    Some(next) => s = next,
+                                    None => break 'fail,
+                                }
+                            }
+                        }
+                        Op::PushIfPeekNextLoop { addr, c, .. } => {
+                            let (e, _, _) = body_run(ops.get(i + 1), enc, str, s);
+                            if e < end && byte(str, e) == *c {
+                                others += 1;
+                                s = e;
+                                i = i.wrapping_add_signed(*addr as isize);
+                            } else {
+                                break 'fail;
+                            }
+                        }
                         Op::Push { addr } if MODE != Mode::NONE => {
                             pushed += 1;
                             other_way!(i.wrapping_add_signed(*addr as isize));
@@ -1534,11 +1660,37 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             } else if let (0, Some(body)) =
                                 (lazy.after.steps(), ops.get(by_character))
                             {
+                                let Some(next) = step_one(body, enc, str, s) else {
+                                    break 'fail;
+                                };
+                                s = next;
+                                if MODE == Mode::KNOWN && s >= mark {
+                                    before = usize::MAX;
+                                    continue;
+                                }
+                                if s >= end || byte(str, s) < 0x80 {
+                                    continue;
+                                }
+                                let c = byte(str, s);
+                                if bitset_at(&first.set, u32::from(c))
+                                    && (first.then == 0 || can_go_on_from(reg, first, str, s))
+                                {
+                                    continue;
+                                }
+                                others += fails;
+                                if MODE == Mode::KNOWN {
+                                    least += least_fails;
+                                }
+                                lazy_groups(lazy, mem, &counts, s);
+                                if !bitset_at(&lazy.takes, u32::from(c)) {
+                                    break 'fail;
+                                }
+                                lazy_limit!();
                                 let (e, passed, can) = if MODE == Mode::KNOWN {
-                                    lazy_run::<true>(reg, body, first, str, s, end, mark)
+                                    lazy_run::<true>(reg, body, lazy, str, s, end, mark)
                                 } else {
                                     let most = few_enough(limit, others);
-                                    lazy_run::<false>(reg, body, first, str, s, end, most)
+                                    lazy_run::<false>(reg, body, lazy, str, s, end, most)
                                 };
                                 others += passed as u64 * fails;
                                 if MODE == Mode::KNOWN {
@@ -1547,7 +1699,14 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                         before = usize::MAX;
                                     }
                                 } else if MODE == Mode::ALL {
-                                    let bytes = passed.saturating_mul(CHARACTER_PASSED);
+                                    let bytes = if matches!(
+                                        body,
+                                        Op::AnyChar | Op::AnyCharMl | Op::CClassNot { .. }
+                                    ) {
+                                        e.saturating_sub(s)
+                                    } else {
+                                        passed.saturating_mul(CHARACTER_PASSED)
+                                    };
                                     light.passed = light.passed.saturating_add(bytes);
                                 }
                                 lazy_limit!();
@@ -2186,7 +2345,7 @@ fn skip_to(stop: &BitSet, str: &[u8], mut s: usize) -> usize {
         s += 1;
     }
     match str.get(s..) {
-        Some(rest) if !rest.is_empty() => s + crate::simd::find(stop, rest).unwrap_or(rest.len()),
+        Some(rest) if !rest.is_empty() => s + find_lazy_ascii_stop(stop, rest),
         _ => s,
     }
 }
@@ -2383,27 +2542,24 @@ fn last_byte(c: u8, str: &[u8]) -> Option<usize> {
     }
 }
 
-/// Outcome of a single-pass `AnyChar(Ml)StarPeekNext` scan from `s`.
-struct PeekRun {
-    /// Position where the loop stopped (`<= str.len()`).
-    e: usize,
+/// Outcome of a single-pass `AnyChar(Ml)StarPeekNext` or `PushIfPeekNextLoop` scan from `s`.
+pub(super) struct PeekRun {
+    /// Position where the loop stopped (`<= right_range`).
+    pub(super) e: usize,
     /// Number of visited character starts whose first byte is `c` (including `e` if `e < end`).
-    times: usize,
+    pub(super) times: usize,
     /// Position of the last such character start (valid when `times > 0`).
-    last: usize,
+    pub(super) last: usize,
     /// Whether every byte equal to `c` in `str[s..last]` is a visited character start, so `PEEK`
-    /// can safely step back with `last_byte`.
-    can_back: bool,
+    /// or `find_byte` can safely reconstruct all pushed positions.
+    pub(super) can_back: bool,
 }
 
 #[inline(never)]
 fn peek_run(enc: Encoding, ml: bool, str: &[u8], s: usize, c: u8) -> PeekRun {
     if enc == Encoding::Utf8 {
-        if ml {
-            peek_run_utf8::<true>(str, s, c)
-        } else {
-            peek_run_utf8::<false>(str, s, c)
-        }
+        let stop = if ml { None } else { Some(b'\n') };
+        peek_run_utf8_stop(str, s, c, stop, true, 0, 0)
     } else if ml {
         peek_run_ascii::<true>(str, s, c)
     } else {
@@ -2411,26 +2567,99 @@ fn peek_run(enc: Encoding, ml: bool, str: &[u8], s: usize, c: u8) -> PeekRun {
     }
 }
 
+/// Single-pass SIMD scan for `PushIfPeekNextLoop { disjoint: false }` when `right_range <= str.len()`.
+/// Returns `None` for bodies that require the scalar fallback.
+#[inline(never)]
+pub(super) fn peek_body_run(
+    body: &Op,
+    enc: Encoding,
+    str: &[u8],
+    s: usize,
+    right_range: usize,
+    c: u8,
+) -> Option<PeekRun> {
+    let hay = &str[..right_range];
+    let e = match body {
+        Op::Str1 { c: d, .. } => {
+            let e = skip_byte(*d, hay, s, right_range);
+            let looked_at = hay.get(s..right_range.min(e + 1)).unwrap_or_default();
+            let (times, last) = crate::simd::count_and_last_byte(c, looked_at);
+            return Some(PeekRun {
+                e,
+                times,
+                last: last.map_or(0, |off| s + off),
+                can_back: true,
+            });
+        }
+        _ => {
+            let (set, invert) = ascii_of(body)?;
+            skip_ascii(set, invert, hay, s, right_range)
+        }
+    };
+    if e >= right_range || byte(hay, e) < 0x80 {
+        let looked_at = hay.get(s..right_range.min(e + 1)).unwrap_or_default();
+        let (times, last) = crate::simd::count_and_last_byte(c, looked_at);
+        return Some(PeekRun {
+            e,
+            times,
+            last: last.map_or(0, |off| s + off),
+            can_back: true,
+        });
+    }
+    if enc != Encoding::Utf8 || c & 0xc0 == 0x80 {
+        return None;
+    }
+    let (stop, is_any) = match body {
+        Op::AnyChar => (Some(b'\n'), true),
+        Op::AnyCharMl => (None, true),
+        Op::CClassNot { bs, .. } if *bs == [0; BITSET_REAL_SIZE] => (None, false),
+        Op::CClassNot { bs, .. } => (Some(only_byte(bs).filter(|&b| b < 0x80)?), false),
+        _ => return None,
+    };
+    let (t0, l0) = if c < 0x80 && e > s {
+        crate::simd::count_and_last_byte(c, &hay[s..e])
+    } else {
+        (0, None)
+    };
+    Some(peek_run_utf8_stop(
+        hay,
+        e,
+        c,
+        stop,
+        is_any,
+        t0,
+        l0.map_or(0, |off| s + off),
+    ))
+}
+
 #[inline(always)]
-fn peek_run_utf8<const ML: bool>(str: &[u8], s: usize, c: u8) -> PeekRun {
+fn peek_run_utf8_stop(
+    str: &[u8],
+    s: usize,
+    c: u8,
+    stop: Option<u8>,
+    is_any: bool,
+    prior_times: usize,
+    prior_last: usize,
+) -> PeekRun {
     let end = str.len();
     let rest = str.get(s..).unwrap_or_default();
     let mut off = 0;
     let mut times = 0;
-    let mut last = 0;
+    let mut last = prior_last;
     let mut all_one_byte = true;
     let mut is_clean = true;
 
     if rest.len() >= 16 {
         if c & 0xc0 != 0x80 {
-            let (done, count, found) = crate::simd::scan_utf8_peek(rest, c, ML);
+            let (done, count, found) = crate::simd::scan_utf8_peek(rest, c, stop);
             off = done;
             times = count;
             if let Some(pos) = found {
                 last = s + pos;
             }
         } else {
-            let (done, _) = crate::simd::scan_utf8_any(rest, if ML { None } else { Some(b'\n') });
+            let (done, _) = crate::simd::scan_utf8_any(rest, stop);
             off = done;
         }
         if off > 0 {
@@ -2446,7 +2675,7 @@ fn peek_run_utf8<const ML: bool>(str: &[u8], s: usize, c: u8) -> PeekRun {
             last = p;
         }
         if b < 0x80 {
-            if !ML && b == b'\n' {
+            if Some(b) == stop {
                 break;
             }
             p += 1;
@@ -2457,7 +2686,7 @@ fn peek_run_utf8<const ML: bool>(str: &[u8], s: usize, c: u8) -> PeekRun {
                 [0xf0..=0xf4, 0x80..=0xbf, 0x80..=0xbf, 0x80..=0xbf, ..] => 4,
                 _ => {
                     let len = crate::enc::utf8::mbc_enc_len(b);
-                    if p + len > end {
+                    if is_any && p + len > end {
                         break;
                     }
                     is_clean = false;
@@ -2472,10 +2701,11 @@ fn peek_run_utf8<const ML: bool>(str: &[u8], s: usize, c: u8) -> PeekRun {
             p += len;
         }
     }
-    let can_back = times <= 1 || all_one_byte || (is_clean && c & 0xc0 != 0x80);
+    let total = prior_times + times;
+    let can_back = total <= 1 || times == 0 || all_one_byte || (is_clean && c & 0xc0 != 0x80);
     PeekRun {
         e: p,
-        times,
+        times: total,
         last,
         can_back,
     }

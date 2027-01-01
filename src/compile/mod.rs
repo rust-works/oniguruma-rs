@@ -582,6 +582,16 @@ mod tests {
                     next: Next::default(),
                 },
                 Op::PushIfPeekNext { addr, c: 0 },
+                Op::PushIfPeekNextLoop {
+                    addr,
+                    c: 0,
+                    disjoint: false,
+                },
+                Op::PushIfPeekNextLoop {
+                    addr,
+                    c: 0,
+                    disjoint: true,
+                },
                 Op::Repeat { id: 0, addr },
                 Op::RepeatNg { id: 0, addr },
                 Op::StepBackStart {

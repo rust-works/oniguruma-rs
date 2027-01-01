@@ -160,7 +160,9 @@ fn op(out: &mut String, op: &Op) {
         | Op::PushOrJumpMem { addr, c, .. } => {
             p!("push-or-jump {addr} {c}");
         }
-        Op::PushIfPeekNext { addr, c } => p!("push-if-peek {addr} {c}"),
+        Op::PushIfPeekNext { addr, c } | Op::PushIfPeekNextLoop { addr, c, .. } => {
+            p!("push-if-peek {addr} {c}");
+        }
         Op::Repeat { id, addr } | Op::RepeatOne { id, addr, .. } => p!("repeat {id} {addr}"),
         Op::RepeatNg { id, addr } => p!("repeat-ng {id} {addr}"),
         Op::RepeatInc { id } => p!("repeat-inc {id}"),
