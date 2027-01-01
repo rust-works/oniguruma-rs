@@ -16,6 +16,9 @@ pub(super) const STK_ALT_RUN: u32 = 0x0800 | STK_ALT;
 /// bytes, of which `b` is the last. `zid` is what `Now::extra` would be with only that one gone
 /// and this entry too.
 pub(super) const STK_ALT_RUN_CHARS: u32 = 0x1000 | STK_ALT_RUN;
+/// Not one of C's: `a` dead `ALT`s that each fail in 1 backtrack with no side effects. `c` is
+/// `Now::extra` before this entry.
+pub(super) const STK_ALT_DEAD: u32 = 0x2000 | STK_ALT_RUN;
 pub(super) const STK_MEM_START: u32 = 0x0010;
 pub(super) const STK_MEM_END: u32 = 0x8030;
 pub(super) const STK_REPEAT_INC: u32 = 0x0040;
@@ -39,17 +42,19 @@ pub(super) const INVALID: usize = usize::MAX;
 
 /// `StackType`. What `a`, `b` and `c` hold depends on `kind`:
 ///
-/// | kind              | a                  | b          | c        |
-/// |-------------------|--------------------|------------|----------|
-/// | ALT, SUPER_ALT    | byte code position | string     | extra    |
-/// | ALT_RUN           | byte code position | string     | string   |
-/// | MEM_START, END    | string             | prev start | prev end |
-/// | REPEAT_INC        | count              |            |          |
-/// | EMPTY_CHECK_START | string             |            |          |
-/// | CALL_FRAME        | return position    |            |          |
-/// | SAVE_VAL          | save type          | value      |          |
-/// | MARK              | extra              | string     |          |
-/// | CALLOUT           | callout number     |            |          |
+/// | kind              | a                  | b               | c        |
+/// |-------------------|--------------------|-----------------|----------|
+/// | ALT, SUPER_ALT    | byte code position | string          | extra    |
+/// | ALT_RUN           | byte code position | string          | string   |
+/// | ALT_DEAD          | dead ALT count     |                 | extra    |
+/// | MEM_START, END    | string             | prev start      | prev end |
+/// | REPEAT_INC        | count              |                 |          |
+/// | EMPTY_CHECK_START | string             |                 |          |
+/// | CALL_FRAME        | return position    | prev call frame |          |
+/// | RETURN            | call frame index   |                 |          |
+/// | SAVE_VAL          | save type          | value           |          |
+/// | MARK              | extra              | string          |          |
+/// | CALLOUT           | callout number     |                 |          |
 ///
 /// `zid` is a group, repeat, check, mark or save id, or the characters a look-behind still has
 /// to step back.
@@ -109,15 +114,16 @@ const ALLOCA_PTR_NUM_LIMIT: usize = 50;
 /// has room of this size, 1024 bytes, at hand more often than for all that C has on its stack.
 const FIRST_FILL: usize = 32;
 
-/// How many are filled at a time after that.
-const FILL_STEP: usize = 1024;
+/// How many are filled at a time after that, at least and at most.
+const MIN_FILL_STEP: usize = 1024;
+const MAX_FILL_STEP: usize = 16384;
 
 /// Up to where a buffer is filled next of which `n` entries are filled.
 fn next_fill(n: usize) -> usize {
     if n < FIRST_FILL {
         FIRST_FILL
     } else {
-        n.saturating_add(FILL_STEP)
+        n.saturating_add(n.clamp(MIN_FILL_STEP, MAX_FILL_STEP))
     }
 }
 

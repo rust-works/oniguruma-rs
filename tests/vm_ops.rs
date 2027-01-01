@@ -79,13 +79,6 @@ const PATTERNS: &[&str] = &[
     "(?:[ab]??(c)){3,5}?d",
     "(xa??){3}\\z",
     "(?m)(.*?)\\1y",
-    "[a-z]+@",
-    "[^,]+,",
-    "[^z]+漢字",
-    "[a-z]+a",
-    "[^z]+?漢字",
-    ".*?漢字",
-    "(?m).*?漢字",
 ];
 
 const SUBJECTS: &[&str] = &[
@@ -101,8 +94,6 @@ const SUBJECTS: &[&str] = &[
     "aAabBé",
     "あいうabc\n",
     "cabbbdaabcd",
-    "abc@def,漢字xyz漢字",
-    "éaaaaaaaaaaaaaaaaaaaaaaaaaa漢字",
 ];
 
 #[test]
@@ -217,4 +208,84 @@ fn steps_over_operations() {
             assert_eq!(scratch.span(0), Some((0, end)), "{p}");
         }
     }
+}
+
+/// Exercises `STK_ALT_DEAD` (`PushIfPeekNext` + `PushSet`), O(1) `Return` / `call_frame` unwind
+/// across `'fail` and `PopToMark`, and `AnyChar(Ml)StarPeekNext` in `vm::run`.
+#[test]
+fn recursion_dead_runs_and_peek_in_vm() {
+    let mut scratch = Scratch::new();
+    // Force `vm::run` (disables `one_pass`).
+    scratch.set_retry_limit_in_search(100_000);
+
+    let rec_patterns = [
+        br"\((?:[^()]|\g<0>)*\)" as &[u8],
+        br"(?<n>\((?:[^()]|\g<n>)*\))",
+        br"(?!\((?:[^()]|\g<0>)*\)z)\((?:[^()]|\g<0>)*\)",
+        br"(?>\((?:[^()]|\g<0>)*\))!",
+    ];
+    let rec_subjects = [
+        b"(abcdefghijklmnop(qrstuvwxyz)0123456789)!" as &[u8],
+        b"(abcdefghijklmnop(qrstuvwxyz)0123456789z",
+        b"(aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)!",
+        b"(((abc)(def)(ghi)))!",
+    ];
+    let mut matched = 0;
+    for pat in rec_patterns {
+        let re = Regex::new(pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for &sub in &rec_subjects {
+            matched += usize::from(re.search_in(&mut scratch, sub, 0) == Ok(true));
+        }
+    }
+    assert!(matched > 6, "{matched}");
+
+    // `AnyCharStarPeekNext` and `AnyCharMlStarPeekNext` on >= 16-byte inputs (0, 1, many hits).
+    for pat in [b".*b" as &[u8], b"(?m).*b", b".*\n", b"(?m).*z"] {
+        let re = Regex::new(pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for sub in [
+            b"aaaaaaaaaaaaaaaaaaaa" as &[u8],
+            b"aaaaaaaaaaaaaaaaaaab",
+            b"aaaaabaaaaabaaaaab\naa",
+            b"aaaa\xe3\x81\x82aaaaabaaaa\xff\x80b",
+        ] {
+            let _ = re.search_in(&mut scratch, sub, 0).unwrap();
+        }
+    }
+}
+
+/// Exercises `Op::PushIfPeekNextLoop` (both disjoint and non-disjoint) and mixed-UTF-8 lazy loops
+/// directly in `vm::run` without inflating the Cartesian product in `every_operation_runs`.
+#[test]
+fn push_if_peek_next_and_mixed_lazy() {
+    let mut scratch = Scratch::new();
+    let patterns = [
+        "[a-z]+@",
+        "[^,]+,",
+        "[^z]+漢字",
+        "[a-z]+a",
+        "[^z]+?漢字",
+        ".*?漢字",
+        "(?m).*?漢字",
+    ];
+    let subjects = [
+        "abc@def,漢字xyz漢字",
+        "éaaaaaaaaaaaaaaaaaaaaaaaaaa漢字",
+        "aaa漢字bbb漢字",
+    ];
+    let mut matched = 0;
+    for p in patterns {
+        for options in [
+            ONIG_OPTION_CAPTURE_GROUP,
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_FIND_LONGEST,
+        ] {
+            let re = Regex::new(p.as_bytes(), options).unwrap();
+            for s in subjects {
+                for retries in [0, 100_000] {
+                    scratch.set_retry_limit_in_search(retries);
+                    matched += usize::from(re.search_in(&mut scratch, s.as_bytes(), 0) == Ok(true));
+                }
+            }
+        }
+    }
+    assert!(matched > 10, "{matched}");
 }

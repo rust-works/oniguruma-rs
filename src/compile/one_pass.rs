@@ -514,7 +514,7 @@ impl Program {
                         && self.dist_max != INFINITE_LEN
                         && matches!(self.optimize, OptimizeType::StrFast | OptimizeType::Map);
                     let is_one_char =
-                        is_simple && matches!(&self.ops[..], [op, Op::End] if takes_one(op));
+                        is_simple && matches!(self.code(), [op, Op::End] if takes_one(op));
                     let all_groups_set = one.mode() == Mode::NONE && self.all_groups_set();
                     one.0
                         | if is_simple { Found::SIMPLE } else { 0 }
@@ -809,7 +809,7 @@ impl Program {
         let mut has_table = false;
         let mut has_loop_by_character = false;
         let mut look = Look::new();
-        for (i, op) in self.ops.iter().enumerate().rev() {
+        for (i, op) in self.code().iter().enumerate().rev() {
             // it leaves no choice, and there is nothing to note for it
             if is_test(op) && !matches!(op, Op::BackrefCheck { .. }) {
                 debug_assert!(Self::is_op_counted(op));
@@ -875,10 +875,11 @@ impl Program {
         };
         let mut started = 0u64;
         let mut ended = 0u64;
-        let len = self.ops.len();
+        let ops = self.code();
+        let len = ops.len();
         let mut i = 0;
         for _ in 0..len {
-            let Some(op) = self.ops.get(i) else {
+            let Some(op) = ops.get(i) else {
                 return false;
             };
             match *op {
@@ -959,7 +960,7 @@ impl Program {
         let mut room = 1;
         let mut lack = self.lacks_else;
         let mut nested = false;
-        for (i, op) in self.ops.iter().enumerate() {
+        for (i, op) in self.code().iter().enumerate() {
             match op {
                 Op::PushLoop { follow, .. }
                 | Op::PushOrJumpLoop { follow, .. }
@@ -1051,13 +1052,14 @@ impl Program {
     /// more entries for one of these than there are operations, and makes no more backtracks in an
     /// attempt than `MOST_TRIED`.
     fn most_bytes(&self) -> Option<u8> {
-        let len = self.ops.len();
+        let ops = self.code();
+        let len = ops.len();
         // for each operation the length from there on, and how many ways there are
         let mut from = [(0usize, 0u64); MOST_TRIED_OPS];
         if len > MOST_TRIED_OPS {
             return None;
         }
-        for (i, op) in self.ops.iter().enumerate().rev() {
+        for (i, op) in ops.iter().enumerate().rev() {
             let on = |to: Option<usize>| to.filter(|&to| to > i && to < len).map(|to| from[to]);
             let next = |n: usize, next: Next| {
                 let (most, ways) = on(next.target(i, len))?;
@@ -1122,7 +1124,7 @@ impl Program {
         }
         let mut from = 0;
         let mut is_straight = true;
-        for (i, op) in self.ops.iter().enumerate() {
+        for (i, op) in self.code().iter().enumerate() {
             match op {
                 Op::MemStart { .. } if is_straight => from = i + 1,
                 Op::MemStart { .. }
