@@ -889,3 +889,300 @@ fn non_ascii_last_char() {
         }
     }
 }
+
+/// Low `retry_limit_in_match` values (0..=50) across `Mode::NONE`, `Mode::SOME`, and `Mode::ALL`
+/// patterns, including `PushLoop`, `AnyChar(Ml)Star`, `RepeatOne`, `PushSet`/`PushMem` with
+/// multi-branch `first`, `PushIfPeekNext` + `PushSet`, and `PushLazy`.
+#[test]
+fn low_retry_limits_match_c_exactly() {
+    let cases: &[(&str, &[u8])] = &[
+        (r"[a-z]+", b"123abc"),
+        (r"(?<= )\w+(?= )", b"foo bar baz "),
+        (r"(a)?(?(1)b|c)", b"xxab ac c"),
+        (r"a*b", b"aaaaaac"),
+        (r"a*b", b"aaaaaab"),
+        (r".*x", b"abcdef\nghi"),
+        (r"(?m).*x", b"abcdef\nghi"),
+        (r"a{1,5}b", b"aaaaaaac"),
+        (r"a{1,5}b", b"aaaaaab"),
+        (r"(?:(?:a|b)c|d)e", b"xxde aae bbe"),
+        (r"(?:(?:a|b)c|de)*x", b"acdeacx"),
+        (r"a*?b", b"aaaaaaaaac"),
+        (r"\((?:[^()]|\g<0>)*\)", b"((a)(b)(c))x"),
+        (r"(?<n>\((?:[^()]|\g<n>)*\))", b"((a)(b)(c))x"),
+        (r"(?:a|aa){1,4}x", b"aaaaaaaaaa"),
+        (r"(?:a|aa){1,4}x", b"aaaaaaaaax"),
+    ];
+    for &(pattern, subject) in cases {
+        let re = compile(pattern, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for retries in 0..=50 {
+            agree(&re, pattern, subject, retries, 0);
+        }
+    }
+}
+
+/// Non-memoizable repeated alternation `(?:a|aa){1,4}x` stays fast and exact over long inputs, and
+/// deeper backtracking still respects `retry_limit_in_match`.
+#[test]
+fn unmemoizable_repeat_backtracking() {
+    let re = compile(r"(?:a|aa){1,4}x", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let long_miss = "a".repeat(400);
+    let long_hit = format!("{}x", "a".repeat(400));
+    for subject in [long_miss.as_bytes(), long_hit.as_bytes()] {
+        for retries in [0, 1, 10, 30, 100, 10_000] {
+            agree(&re, r"(?:a|aa){1,4}x", subject, retries, 0);
+        }
+    }
+    let deep = compile(r"(?:a|aa){1,16}x", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let subject = "a".repeat(40);
+    for retries in [10, 50, 200, 1000] {
+        agree(&deep, r"(?:a|aa){1,16}x", subject.as_bytes(), retries, 0);
+    }
+}
+
+/// Exact `kept` stack boundaries (160, 320, 640) and recursion collapse (`Call`/`Return` and
+/// `MemEndRec` + `Return` `RESTORE` coalescing), with and without `match_stack_limit` and prior
+/// kept stacks.
+#[test]
+fn recursion_and_exact_kept_stack_boundaries() {
+    use oniguruma_rs::compile::onig_new;
+    use oniguruma_rs::enc::Encoding;
+    use oniguruma_rs::exec::{onig_search_with_param, MatchParam, Region};
+    use oniguruma_rs::syntax::ONIG_SYNTAX_PERL_NG;
+    use oniguruma_rs::types::ONIG_OPTION_NONE;
+
+    let check_kept = |pattern: &str, subject: &[u8], stack_limit: u32, pre_kept: Option<&str>| {
+        let re = onig_new(
+            pattern.as_bytes(),
+            ONIG_OPTION_CAPTURE_GROUP,
+            Encoding::Utf8,
+            &ONIG_SYNTAX_PERL_NG,
+            0,
+        )
+        .unwrap();
+        // Warm up one_pass.
+        let mut warm = MatchParam::new();
+        let long = [b'z'; 300];
+        let _ =
+            onig_search_with_param(&re, &long, 0, long.len(), None, ONIG_OPTION_NONE, &mut warm);
+
+        let mut light_mp = MatchParam::new();
+        let mut full_mp = MatchParam::new();
+        light_mp.match_stack_limit = stack_limit;
+        full_mp.match_stack_limit = stack_limit;
+        full_mp.retry_limit_in_search = u64::MAX;
+
+        if let Some(pre_pat) = pre_kept {
+            let pre = onig_new(
+                pre_pat.as_bytes(),
+                ONIG_OPTION_CAPTURE_GROUP,
+                Encoding::Utf8,
+                &ONIG_SYNTAX_PERL_NG,
+                0,
+            )
+            .unwrap();
+            let _ = onig_search_with_param(&pre, b"a", 0, 1, None, ONIG_OPTION_NONE, &mut light_mp);
+            let _ = onig_search_with_param(&pre, b"a", 0, 1, None, ONIG_OPTION_NONE, &mut full_mp);
+        }
+
+        let mut r1 = Region::new();
+        let mut r2 = Region::new();
+        let a = onig_search_with_param(
+            &re,
+            subject,
+            0,
+            subject.len(),
+            Some(&mut r1),
+            ONIG_OPTION_NONE,
+            &mut light_mp,
+        );
+        let b = onig_search_with_param(
+            &re,
+            subject,
+            0,
+            subject.len(),
+            Some(&mut r2),
+            ONIG_OPTION_NONE,
+            &mut full_mp,
+        );
+        assert_eq!(
+            a,
+            b,
+            "result mismatch for {pattern} len={} limit={stack_limit} pre={pre_kept:?}",
+            subject.len()
+        );
+        assert_eq!(
+            (r1.beg, r1.end),
+            (r2.beg, r2.end),
+            "region mismatch for {pattern} len={} limit={stack_limit} pre={pre_kept:?}",
+            subject.len()
+        );
+        assert_eq!(
+            light_mp.kept(),
+            full_mp.kept(),
+            "kept mismatch for {pattern} len={} limit={stack_limit} pre={pre_kept:?}",
+            subject.len()
+        );
+    };
+
+    // Sweep around C stack doubling boundaries 160, 320, 640 with flat and nested recursion.
+    for pat in [
+        r"\((?:[^()]|\g<0>)*\)",
+        r"(?<n>\((?:[^()]|\g<n>)*\))",
+        r"(?<n>\((?:[^()]|\g<n>)*\))x",
+    ] {
+        // Flat siblings: `((a)(a)...(a))`
+        for siblings in [
+            20, 38, 39, 40, 41, 42, 78, 79, 80, 81, 82, 158, 159, 160, 161, 162, 220,
+        ] {
+            let mut s = format!("({})", "(a)".repeat(siblings));
+            if pat.ends_with('x') {
+                s.push('x');
+            }
+            for limit in [0, 160, 200, 320, 400, 640] {
+                check_kept(pat, s.as_bytes(), limit, None);
+            }
+            check_kept(pat, s.as_bytes(), 0, Some("a"));
+            check_kept(pat, s.as_bytes(), 0, Some("(a)(b)"));
+        }
+        // Deeply nested: `(((...)))`
+        for depth in [30, 50, 52, 53, 54, 55, 80, 105, 106, 107, 108, 160] {
+            let mut s = format!("{}{}", "(".repeat(depth), ")".repeat(depth));
+            if pat.ends_with('x') {
+                s.push('x');
+            }
+            for limit in [0, 200, 400] {
+                check_kept(pat, s.as_bytes(), limit, None);
+            }
+        }
+    }
+
+    // Greedy loop sweeping 160 / 320 / 640 boundaries.
+    for n in [
+        155, 158, 159, 160, 161, 162, 317, 318, 319, 320, 321, 322, 638, 640, 642,
+    ] {
+        let s = format!("{}b", "a".repeat(n));
+        for limit in [0, 160, 200, 320, 400, 640] {
+            check_kept("a*b", s.as_bytes(), limit, None);
+        }
+    }
+
+    // Backref + backtracking out of recursive calls with `RESTORE` coalescing.
+    for (pat, subject) in [
+        (r"(?<n>\((?:[^()]|\g<n>)*\))\1", &b"((a)(b))((a)(b))"[..]),
+        (r"(?<n>\((?:[^()]|\g<n>)*\))x", b"((a)(b)(c))y((d))x"),
+        (r"(?:(?<n>\((?:[^()]|\g<n>)*\))|a)+x", b"((a)(b))((c))x"),
+        (r"(?<n>\((?:[^()]|\g<n>)*\))a|\g<n>b", b"((x)(y))b"),
+    ] {
+        let re = compile(pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        agree(&re, pat, subject, 10_000, 0);
+        check_kept(pat, subject, 0, None);
+    }
+}
+
+/// Straight-line `go_straight` with `MemStart`/`MemEnd` and `ALL_GROUPS_SET` (skipping redundant
+/// `mem` fill across repeated searches on the same `Scratch`).
+#[test]
+fn straight_line_all_groups_set_captures() {
+    let pat = "([a-z])([0-9])".repeat(10);
+    let re = compile(&pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let subjects: &[&[u8]] = &[
+        b"a0b1c2d3e4f5g6h7i8j9",
+        b"xxa0b1c2d3e4f5g6h7i8j9yy",
+        b"a0b1c2d3e4f5g6h7i8jX",
+        b"z9y8x7w6v5u4t3s2r1q0",
+        b"a0b1c2d3e4f5g6h7i8",
+        b"a0b1c2d3e4f5g6h7i8j\xc3\xa9a0b1c2d3e4f5g6h7i8j9",
+    ];
+    let mut light = Scratch::new();
+    let mut full = Scratch::new();
+    full.set_retry_limit_in_search(u64::MAX);
+    for _ in 0..3 {
+        for &subject in subjects {
+            assert_eq!(
+                search(&re, &mut light, subject, 0),
+                search(&re, &mut full, subject, 0),
+                "mismatch on {:?}",
+                subject.escape_ascii().to_string()
+            );
+        }
+    }
+}
+
+/// Fused 1-byte positive lookahead and 1-byte ASCII positive lookbehind in `Mode::NONE`, including
+/// malformed UTF-8 sequences like `[b' ', 0x80]`.
+#[test]
+fn fused_one_byte_lookarounds_and_malformed_utf8() {
+    let patterns = [
+        r"(?<= )\w+(?= )",
+        r"(?<= )(\w+)(?= )",
+        r"(?<=a)\w*",
+        r"(?<=a)b",
+        r"(?<=a)[\x80]",
+        r"(?=a)a",
+        r"(?<=a)(?<=a)(?<=a)(?<=a)(?<=a)b",
+        r"a?(?= )b|a(?=x)",
+        r"a*(?<= )b",
+    ];
+    let subjects: &[&[u8]] = &[
+        b"",
+        b" ",
+        b" a ",
+        b"foo bar baz ",
+        b" \x80abc ",
+        b" \x80\x80abc ",
+        b"a\x80",
+        b"a\x80b",
+        b"a\xe3\x81",
+        b"\x80a",
+        b"ab",
+        b"aaaab",
+        " 日本語 word 漢字 ".as_bytes(),
+        b" \xc3\xa9word ",
+    ];
+    for pattern in patterns {
+        let re = compile(pattern, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for &subject in subjects {
+            for (retries, stack) in [(10_000, 0), (0, 0), (1, 0), (5, 0), (40, 0), (10_000, 2)] {
+                agree(&re, pattern, subject, retries, stack);
+            }
+        }
+    }
+}
+
+/// Search prefilters (`next_start`, `next_start_of_line`, `can_jump`, `char_head_from`) on
+/// non-ASCII UTF-8 and malformed UTF-8 texts.
+#[test]
+fn search_prefilters_utf8_and_malformed() {
+    let patterns = [
+        r"[0-9]{4}",
+        r"[a-z]+[0-9]+",
+        r"^foo",
+        r"^[a-z]+\d",
+        r"ababaaab|b?abab|a?b",
+        r"(?:ax)?b",
+        r"a[xy]b|zb",
+        r"[ab].{1,3}z",
+    ];
+    let long_utf8 = format!(
+        "{}\nfoo\n{}abc123\n{}2027\n{}axb\n{}aéz",
+        "漢字かなカナ😀".repeat(40),
+        "日本語テスト".repeat(40),
+        "éàüöç".repeat(40),
+        "あいう".repeat(20),
+        "😀".repeat(20),
+    );
+    let malformed: Vec<Vec<u8>> = vec![
+        b"\xc3axb".to_vec(),
+        b"\xc3\x80\x80foo\n\xc3foo\n\xf0\x9f\nfoo".to_vec(),
+        b"a\x80\x80x\xc3ab\xe3\x81abz".to_vec(),
+        [&"漢字".repeat(30).into_bytes()[..], b"\xc3a0b\nfoo"].concat(),
+    ];
+    for pattern in patterns {
+        let re = compile(pattern, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        agree(&re, pattern, long_utf8.as_bytes(), 10_000, 0);
+        for subject in &malformed {
+            agree(&re, pattern, subject, 10_000, 0);
+        }
+    }
+}

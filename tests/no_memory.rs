@@ -356,9 +356,10 @@ fn the_interface_for_rust_tells_that_there_is_no_memory() {
 #[test]
 fn the_stack_that_is_left_is_not_the_one_that_was_refused() {
     let short = &compile(br"(?:a|b)*c\z", ONIG_OPTION_NONE);
-    // more than fit in the stack that needs no allocation in C
+    // more than fit in the stack that needs no allocation in C; `FIND_NOT_EMPTY` keeps this on
+    // `match_at` so `Stack::without_memory` is exercised when the heap stack grows past 160
     let groups = [&b"(a)?".repeat(30)[..], br"\30?(?:a|b)*c"].concat();
-    let long = &compile(&groups, ONIG_OPTION_NONE);
+    let long = &compile(&groups, ONIG_OPTION_FIND_NOT_EMPTY);
     let one = &compile(b"c", ONIG_OPTION_NONE);
     let text = |n: usize| [&b"a".repeat(n)[..], b"c"].concat();
     let run = |reg: &Regex, mp: &mut MatchParam, str: &[u8]| {
@@ -459,5 +460,37 @@ fn callouts_count_from_the_start_in_each_search() {
     for _ in 0..3 {
         let r = onig_search_with_param(reg, b"aaab", 0, 4, None, ONIG_OPTION_NONE, &mut mp);
         assert_eq!(r, Ok(Some(0)));
+    }
+}
+
+/// Deep recursion in `Mode::ALL` growing `work.back` past `MIN_BACK` (160) never aborts on OOM
+/// and leaves the exact C `kept` stack capacity.
+#[test]
+fn one_pass_grow_back_handles_oom_and_kept_cap() {
+    let nested_deep = format!("{}{}", "(".repeat(180), ")".repeat(180));
+    let flat_deep = format!("({})", "(a)".repeat(180));
+    for pat in [
+        br"\((?:[^()]|\g<0>)*\)" as &[u8],
+        br"(?<n>\((?:[^()]|\g<n>)*\))",
+    ] {
+        let reg = compile(pat, ONIG_OPTION_NONE);
+        for text in [&nested_deep, &flat_deep] {
+            let search = Search {
+                reg: &reg,
+                str: text.as_bytes(),
+                start: 0,
+                range: text.len(),
+                option: ONIG_OPTION_NONE,
+            };
+            let (errors, answers) = try_all(
+                pat,
+                ONIG_OPTION_NONE,
+                &search,
+                [0, DEFAULT_RETRY_LIMIT_IN_MATCH, 0],
+                None,
+                2,
+            );
+            assert!(errors > 0 && answers > 0, "{errors} {answers}");
+        }
     }
 }
