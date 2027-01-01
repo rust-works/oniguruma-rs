@@ -1,5 +1,7 @@
 //! The port beside reference/src: the same error and message, groups and names from the
 //! compiler, and the same result and spans from each search, with one match parameter for all.
+//! The limits are as in docs/adrs/adr-0006.md: where C stops at one, the port can go on, and then has to
+//! find what C does with higher ones.
 #![no_main]
 
 use std::ffi::{c_int, c_uint, c_ulong, c_void};
@@ -105,6 +107,55 @@ fn padded(s: &[u8]) -> Vec<u8> {
     v
 }
 
+/// `ONIGERR_MATCH_STACK_LIMIT_OVER`
+const STACK_OVER: c_int = -15;
+
+/// That, or `ONIGERR_RETRY_LIMIT_IN_MATCH_OVER` or `ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER`.
+fn is_limit(r: c_int) -> bool {
+    matches!(r, STACK_OVER | -17 | -18)
+}
+
+/// What a search of C with a match parameter of its own gives, and the starts and ends of its groups.
+///
+/// # Safety
+/// `reg` is a pattern, and the others are places in one text with zeros after it.
+unsafe fn search_alone(
+    reg: *mut c::Opaque,
+    [str, end, start, range]: [*const u8; 4],
+    option: c_uint,
+    stack: c_uint,
+    [in_match, in_search]: [u64; 2],
+) -> (c_int, [Vec<isize>; 2]) {
+    let param = c::onig_new_match_param();
+    let region = c::onig_region_new();
+    c::onig_set_match_stack_limit_size_of_match_param(param, stack);
+    c::onig_set_retry_limit_in_match_of_match_param(param, in_match);
+    c::onig_set_retry_limit_in_search_of_match_param(param, in_search);
+    let r = c::onig_search_with_param(reg, str, end, start, range, region, option, param);
+    let spans = if r >= -1 {
+        spans(region)
+    } else {
+        [Vec::new(), Vec::new()]
+    };
+    c::onig_region_free(region, 1);
+    c::onig_free_match_param(param);
+    (r, spans)
+}
+
+/// # Safety
+/// `region` is one that C has filled.
+unsafe fn spans(region: *const c::Region) -> [Vec<isize>; 2] {
+    [(*region).beg, (*region).end].map(|p| {
+        if p.is_null() {
+            return Vec::new();
+        }
+        slice::from_raw_parts(p, (*region).num_regs as usize)
+            .iter()
+            .map(|&x| x as isize)
+            .collect()
+    })
+}
+
 /// `ONIG_OPTION_POSIX_REGION`: the C would take the region for another struct.
 const POSIX_REGION: u32 = 1 << 11;
 
@@ -206,28 +257,39 @@ fuzz_target!(|data: &[u8]| {
                 Ok(None) => -1,
                 Err(e) => e,
             };
-            let theirs = unsafe {
+            let places = unsafe {
                 let p = str.as_ptr();
-                c::onig_search_with_param(
-                    c_reg,
-                    p,
-                    p.add(len),
-                    p.add(s.start),
-                    p.add(s.range),
-                    if s.region { c_region } else { null_mut() },
-                    option,
-                    c_param,
-                )
+                [p, p.add(len), p.add(s.start), p.add(s.range)]
             };
+            let [p, end, start, range] = places;
+            let to = if s.region { c_region } else { null_mut() };
+            let mut theirs = unsafe {
+                c::onig_search_with_param(c_reg, p, end, start, range, to, option, c_param)
+            };
+            let mut want = None;
+            if is_limit(theirs) {
+                if is_limit(ours) {
+                    continue;
+                }
+                let most = [
+                    case.retry_limit_in_match.max(100_000),
+                    case.retry_limit_in_search.max(500_000),
+                ];
+                let (r, spans) = unsafe { search_alone(c_reg, places, option, 0, most) };
+                if is_limit(r) {
+                    continue;
+                }
+                theirs = r;
+                want = Some(spans);
+            } else if ours == STACK_OVER {
+                // C got by with the stack that an earlier search had made larger
+                let limits = [case.retry_limit_in_match, case.retry_limit_in_search];
+                let stack = case.match_stack_limit;
+                theirs = unsafe { search_alone(c_reg, places, option, stack, limits) }.0;
+            }
             assert_eq!(ours, theirs, "search: port, C\n{s:?}\n{case:?}");
             if s.region && ours >= -1 {
-                let spans = |p: *mut c_int| unsafe {
-                    slice::from_raw_parts(p, (*c_region).num_regs as usize)
-                        .iter()
-                        .map(|&x| x as isize)
-                        .collect::<Vec<_>>()
-                };
-                let (beg, end) = unsafe { (spans((*c_region).beg), spans((*c_region).end)) };
+                let [beg, end] = want.unwrap_or_else(|| unsafe { spans(c_region) });
                 assert_eq!(region.beg, beg, "starts: port, C\n{s:?}\n{case:?}");
                 assert_eq!(region.end, end, "ends: port, C\n{s:?}\n{case:?}");
             }

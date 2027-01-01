@@ -3741,6 +3741,10 @@ pub(super) fn chars(
         Op::NoWord => scan(str, s, right_range, ascii, |_, code| {
             !enc.is_code_word(code)
         }),
+        // one that is longer than it has to be can stand for an ASCII character
+        Op::NoWordAscii => scan(str, s, right_range, ascii, |_, code| {
+            u8::try_from(code).map_or(true, |c| !ascii_word(c))
+        }),
         _ => (s, 0),
     }
 }
