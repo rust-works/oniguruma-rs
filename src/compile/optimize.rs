@@ -4,6 +4,7 @@
 //! The choices made here change which start positions are tried, so they are C's, oddities
 //! included.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::passes::*;
@@ -1325,13 +1326,547 @@ impl Compiler<'_, '_> {
                 self.re.sub_anchor |= opt.anc.right & ANCR_END_LINE;
             }
         }
+        if self.re.optimize == OptimizeType::Map
+            && self.re.dist_min == 0
+            && self.re.dist_max == 0
+            && !self.tuner.reg.extra.has_callouts()
+            && (self.tuner.reg.options & ONIG_OPTION_IGNORECASE == 0
+                || self.re.map_set[4..8] == [0; 4])
+        {
+            self.re.teddy = extract_teddy(
+                &self.tuner.env.tree,
+                root,
+                self.tuner.reg.enc,
+                self.tuner.reg.options & ONIG_OPTION_IGNORECASE != 0,
+            );
+        }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TeddyByte {
+    Single(u8),
+    Set(BitSet),
+}
+
+#[derive(Clone, Copy)]
+struct TeddyPrefix {
+    len: u8,
+    stopped: bool,
+    bytes: [TeddyByte; 3],
+}
+
+impl TeddyPrefix {
+    const fn empty() -> Self {
+        Self {
+            len: 0,
+            stopped: false,
+            bytes: [TeddyByte::Single(0); 3],
+        }
+    }
+
+    #[inline]
+    const fn is_done(&self) -> bool {
+        self.len >= 3 || self.stopped
+    }
+
+    #[inline]
+    fn push(&mut self, tb: TeddyByte) {
+        if self.is_done() {
+            return;
+        }
+        self.bytes[usize::from(self.len)] = tb;
+        self.len += 1;
+    }
+}
+
+fn bitset_to_teddy_byte(bs: BitSet) -> TeddyByte {
+    let mut single = None;
+    for (w, &bits) in bs.iter().enumerate() {
+        if bits == 0 {
+            continue;
+        }
+        if bits.count_ones() > 1 || single.is_some() {
+            return TeddyByte::Set(bs);
+        }
+        single = Some((w as u8) * 32 + bits.trailing_zeros() as u8);
+    }
+    match single {
+        Some(b) => TeddyByte::Single(b),
+        None => TeddyByte::Set(bs),
+    }
+}
+
+const TEDDY_MAX_BRANCHES: usize = 32;
+const TEDDY_MAX_DEPTH: usize = 64;
+const TEDDY_INLINE_BRANCHES: usize = 4;
+
+/// Inline-first branch buffer (4 inline slots, spilling to `Vec` only above 4 branches) so
+/// rejected patterns and small alternations incur zero heap allocations during prefix collection.
+struct TeddyBranches {
+    inline: [TeddyPrefix; TEDDY_INLINE_BRANCHES],
+    overflow: Vec<TeddyPrefix>,
+    len: usize,
+}
+
+impl TeddyBranches {
+    fn new() -> Self {
+        Self {
+            inline: [TeddyPrefix::empty(); TEDDY_INLINE_BRANCHES],
+            overflow: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> &TeddyPrefix {
+        if idx < TEDDY_INLINE_BRANCHES {
+            &self.inline[idx]
+        } else {
+            &self.overflow[idx - TEDDY_INLINE_BRANCHES]
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, idx: usize) -> &mut TeddyPrefix {
+        if idx < TEDDY_INLINE_BRANCHES {
+            &mut self.inline[idx]
+        } else {
+            &mut self.overflow[idx - TEDDY_INLINE_BRANCHES]
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, b: TeddyPrefix) -> bool {
+        if self.len >= TEDDY_MAX_BRANCHES {
+            return false;
+        }
+        if self.len < TEDDY_INLINE_BRANCHES {
+            self.inline[self.len] = b;
+        } else {
+            if self.overflow.try_reserve(1).is_err() {
+                return false;
+            }
+            self.overflow.push(b);
+        }
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<TeddyPrefix> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        if self.len < TEDDY_INLINE_BRANCHES {
+            Some(self.inline[self.len])
+        } else {
+            self.overflow.pop()
+        }
+    }
+
+    #[inline]
+    fn truncate(&mut self, new_len: usize) {
+        if new_len < self.len {
+            self.len = new_len;
+            self.overflow
+                .truncate(new_len.saturating_sub(TEDDY_INLINE_BRANCHES));
+        }
+    }
+
+    #[inline]
+    fn all_done(&self, start: usize) -> bool {
+        (start..self.len).all(|i| self.get(i).is_done())
+    }
+
+    /// Marks all unfinished branches in `start..` as stopped, returning `false` immediately if any
+    /// unfinished branch has fewer than 2 prefix bytes (which guarantees `min_len < 2`).
+    #[inline]
+    fn stop_from(&mut self, start: usize) -> bool {
+        for i in start..self.len {
+            let b = self.get_mut(i);
+            if !b.is_done() {
+                if b.len < 2 {
+                    return false;
+                }
+                b.stopped = true;
+            }
+        }
+        true
+    }
+}
+
+/// Fast zero-allocation check that the pattern has a top-level `Alt` (unwrapping transparent
+/// `Bag`s, mandatory `Quant`s, and leading zero-width `Anchor`s in a `List`). Single-branch
+/// `OptimizeType::Map` patterns like `(?i)NEEDLE` or `[a-zA-Z]{3}` bail out here immediately.
+fn has_top_level_alt(tree: &Tree, mut node: NodeId) -> bool {
+    for _ in 0..TEDDY_MAX_DEPTH {
+        match &tree[node].kind {
+            NodeKind::Alt(_) => return true,
+            NodeKind::Bag(bag) => match bag.bag {
+                BagType::Memory { .. } | BagType::StopBacktrack | BagType::Option { .. } => {
+                    match bag.body {
+                        Some(body) => node = body,
+                        None => return false,
+                    }
+                }
+                BagType::IfElse { .. } => return false,
+            },
+            NodeKind::Quant(q) if q.lower >= 1 => match q.body {
+                Some(body) => node = body,
+                None => return false,
+            },
+            NodeKind::List(_) => {
+                let mut next = Some(node);
+                while let Some(n) = next {
+                    let c = tree[n].cons();
+                    if !matches!(tree[c.car].kind, NodeKind::Anchor(_)) {
+                        node = c.car;
+                        break;
+                    }
+                    next = c.cdr;
+                }
+                if next.is_none() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn collect_teddy_prefixes(
+    tree: &Tree,
+    node: NodeId,
+    enc: Encoding,
+    ignorecase: bool,
+    branches: &mut TeddyBranches,
+    start: usize,
+    depth: usize,
+) -> bool {
+    if branches.all_done(start) {
+        return true;
+    }
+    if depth >= TEDDY_MAX_DEPTH {
+        return false;
+    }
+    match &tree[node].kind {
+        NodeKind::String(s) => {
+            if super::tune::is_real_ignorecase(&tree[node]) {
+                return false;
+            }
+            // Reject multi-byte UTF-8 case-fold expansions (e.g., `st` -> `ſt`/`ﬅ`/`ﬆ`,
+            // `ff` -> `ﬀ`, `ss` -> `ß`/`ẞ`) immediately so `(?i)` Unicode patterns bail out
+            // without exploding branch counts or allocating a Teddy table.
+            if ignorecase && enc == Encoding::Utf8 && s.s.iter().any(|&b| b >= 0x80) {
+                return false;
+            }
+            for i in start..branches.len() {
+                let b = branches.get_mut(i);
+                for &byte in s.s.iter() {
+                    if b.is_done() {
+                        break;
+                    }
+                    b.push(TeddyByte::Single(byte));
+                }
+            }
+            true
+        }
+        NodeKind::CClass(cc) => {
+            if cc.is_not() {
+                return branches.stop_from(start);
+            }
+            // Reject multi-byte / mixed classes (`CClassMb`/`CClassMix`) immediately: they would
+            // require wildcard bytes or overlong UTF-8 lead-byte expansion where `First` / `Map`
+            // is faster and avoids compile-time overhead on `(?i)` Unicode patterns.
+            if cc.mbuf.is_some() {
+                return false;
+            }
+            let mut sb_bs = cc.bs;
+            if enc == Encoding::Utf8 {
+                // `step_cclass` only consults `bs` when `mbc_enc_len_byte(c) == 1`
+                // (never for UTF-8 multi-byte lead bytes `0xc0..=0xf4`).
+                sb_bs[6] = 0;
+                sb_bs[7] &= !0x001f_ffff;
+            }
+            if sb_bs == [0; 8] {
+                return false;
+            }
+            let tb = bitset_to_teddy_byte(sb_bs);
+            for i in start..branches.len() {
+                branches.get_mut(i).push(tb);
+            }
+            true
+        }
+        NodeKind::List(_) => {
+            let mut next = Some(node);
+            while let Some(n) = next {
+                if branches.all_done(start) {
+                    return true;
+                }
+                let c = tree[n].cons();
+                if !collect_teddy_prefixes(tree, c.car, enc, ignorecase, branches, start, depth + 1)
+                {
+                    return false;
+                }
+                next = c.cdr;
+            }
+            true
+        }
+        NodeKind::Alt(_) => {
+            if branches.len() == start + 1 {
+                let base = branches.pop().unwrap();
+                let mut next = Some(node);
+                while let Some(n) = next {
+                    let arm_start = branches.len();
+                    if !branches.push(base) {
+                        return false;
+                    }
+                    let c = tree[n].cons();
+                    if !collect_teddy_prefixes(
+                        tree,
+                        c.car,
+                        enc,
+                        ignorecase,
+                        branches,
+                        arm_start,
+                        depth + 1,
+                    ) {
+                        return false;
+                    }
+                    next = c.cdr;
+                }
+                return true;
+            }
+            let mut done_end = start;
+            let mut active = Vec::new();
+            for i in start..branches.len() {
+                let b = *branches.get(i);
+                if b.is_done() {
+                    *branches.get_mut(done_end) = b;
+                    done_end += 1;
+                } else {
+                    if active.try_reserve(1).is_err() {
+                        return false;
+                    }
+                    active.push(b);
+                }
+            }
+            branches.truncate(done_end);
+            if active.is_empty() {
+                return true;
+            }
+            let mut next = Some(node);
+            while let Some(n) = next {
+                if branches.len() + active.len() > TEDDY_MAX_BRANCHES {
+                    return false;
+                }
+                let arm_start = branches.len();
+                for &b in &active {
+                    if !branches.push(b) {
+                        return false;
+                    }
+                }
+                let c = tree[n].cons();
+                if !collect_teddy_prefixes(
+                    tree,
+                    c.car,
+                    enc,
+                    ignorecase,
+                    branches,
+                    arm_start,
+                    depth + 1,
+                ) {
+                    return false;
+                }
+                next = c.cdr;
+            }
+            true
+        }
+        NodeKind::Bag(bag) => match bag.bag {
+            BagType::Memory { .. } | BagType::StopBacktrack => match bag.body {
+                Some(body) => {
+                    collect_teddy_prefixes(tree, body, enc, ignorecase, branches, start, depth + 1)
+                }
+                None => true,
+            },
+            BagType::Option { options } => match bag.body {
+                Some(body) => collect_teddy_prefixes(
+                    tree,
+                    body,
+                    enc,
+                    options & ONIG_OPTION_IGNORECASE != 0,
+                    branches,
+                    start,
+                    depth + 1,
+                ),
+                None => true,
+            },
+            BagType::IfElse { .. } => branches.stop_from(start),
+        },
+        NodeKind::Quant(q) => {
+            if q.upper == 0 {
+                return true;
+            }
+            if q.lower == 0 {
+                return branches.stop_from(start);
+            }
+            let Some(body) = q.body else {
+                return false;
+            };
+            let reps = (q.lower as usize).min(3);
+            for _ in 0..reps {
+                if branches.all_done(start) {
+                    break;
+                }
+                if !collect_teddy_prefixes(tree, body, enc, ignorecase, branches, start, depth + 1)
+                {
+                    return false;
+                }
+            }
+            if q.lower > 3 || q.upper != q.lower {
+                return branches.stop_from(start);
+            }
+            true
+        }
+        NodeKind::Anchor(_) => true,
+        NodeKind::Ctype(_) | NodeKind::BackRef(_) | NodeKind::Call(_) | NodeKind::Gimmick(_) => {
+            branches.stop_from(start)
+        }
+    }
+}
+
+fn is_teddy_selective(teddy: &crate::simd::Teddy) -> bool {
+    let k = teddy.len();
+    let mut all_fp = 0u64;
+    let mut ascii_fp = 0u64;
+    let mut has_filtering_after_0 = false;
+
+    for bucket in 0..8u8 {
+        let bit = 1u8 << bucket;
+        let mut p_all = [0u64; 3];
+        let mut p_ascii = [0u64; 3];
+        for j in 0..k {
+            let lo = teddy.lo[j].iter().filter(|&&m| m & bit != 0).count() as u64;
+            let hi_all = teddy.hi[j].iter().filter(|&&m| m & bit != 0).count() as u64;
+            let hi_ascii = teddy.hi[j][..8].iter().filter(|&&m| m & bit != 0).count() as u64;
+            p_all[j] = lo * hi_all;
+            p_ascii[j] = lo * hi_ascii;
+        }
+        if p_all[0] == 0 {
+            continue;
+        }
+        if p_all[0] == 256 {
+            return false;
+        }
+        if (1..k).any(|j| p_all[j] < 256) {
+            has_filtering_after_0 = true;
+        }
+        if k == 2 {
+            all_fp += p_all[0] * p_all[1];
+            ascii_fp += p_ascii[0] * p_ascii[1];
+        } else {
+            all_fp += p_all[0] * p_all[1] * p_all[2];
+            ascii_fp += p_ascii[0] * p_ascii[1] * p_ascii[2];
+        }
+    }
+    if !has_filtering_after_0 {
+        return false;
+    }
+    if k == 2 {
+        all_fp <= 8_192 && ascii_fp <= 1_024
+    } else {
+        all_fp <= 2_097_152 && ascii_fp <= 131_072
+    }
+}
+
+/// Extracts a 2- or 3-byte Slim Teddy prefilter from the post-`tune_tree` AST when the pattern
+/// has `OptimizeType::Map` at offset 0 and no callouts.
+#[inline(never)]
+fn extract_teddy(
+    tree: &Tree,
+    root: NodeId,
+    enc: Encoding,
+    ignorecase: bool,
+) -> Option<Box<crate::simd::Teddy>> {
+    if !has_top_level_alt(tree, root) {
+        return None;
+    }
+    let mut branches = TeddyBranches::new();
+    branches.push(TeddyPrefix::empty());
+    if !collect_teddy_prefixes(tree, root, enc, ignorecase, &mut branches, 0, 0) {
+        return None;
+    }
+    let min_len = (0..branches.len())
+        .map(|i| usize::from(branches.get(i).len))
+        .min()?;
+    let k = min_len.min(3);
+    if k < 2 {
+        return None;
+    }
+
+    // Deduplicate prefixes over their first `k` positions in place.
+    let mut unique_len = 0usize;
+    for i in 0..branches.len() {
+        let cur = *branches.get(i);
+        if !(0..unique_len).any(|u| branches.get(u).bytes[..k] == cur.bytes[..k]) {
+            *branches.get_mut(unique_len) = cur;
+            unique_len += 1;
+        }
+    }
+    branches.truncate(unique_len);
+
+    let ok_count = if k == 3 {
+        (2..=32).contains(&branches.len())
+    } else {
+        (2..=16).contains(&branches.len())
+    };
+    if !ok_count {
+        return None;
+    }
+
+    let mut teddy = crate::simd::Teddy::new(k as u8);
+    for i in 0..branches.len() {
+        let b = *branches.get(i);
+        let bucket = (i % 8) as u8;
+        for (pos, &cls) in b.bytes[..k].iter().enumerate() {
+            match cls {
+                TeddyByte::Single(byte) => teddy.add_byte(pos, byte, bucket),
+                TeddyByte::Set(bs) => {
+                    for (w, &bits) in bs.iter().enumerate() {
+                        let mut bits = bits;
+                        while bits != 0 {
+                            let byte = (w as u8) * 32 + bits.trailing_zeros() as u8;
+                            teddy.add_byte(pos, byte, bucket);
+                            bits &= bits - 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !is_teddy_selective(&teddy) {
+        return None;
+    }
+    Some(Box::new(teddy))
 }
 
 #[cfg(test)]
 mod tests {
     use super::rarest_two;
+    use crate::compile::{onig_new, OptimizeType};
+    use crate::enc::Encoding;
+    use crate::syntax::ONIG_SYNTAX_PERL_NG;
+    use crate::types::{ONIG_OPTION_IGNORECASE, ONIG_OPTION_IGNORECASE_IS_ASCII, ONIG_OPTION_NONE};
 
     #[test]
     fn rarest_two_takes_different_bytes_if_there_are_any() {
@@ -1354,5 +1889,152 @@ mod tests {
                 (s[want.0], s[want.1])
             );
         }
+    }
+
+    #[test]
+    fn extract_teddy_selects_and_rejects_expected_patterns() {
+        let compile = |pat: &str, opt| {
+            onig_new(pat.as_bytes(), opt, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG, 0).unwrap()
+        };
+
+        // Enabled cases:
+        for (pat, opt, want_k) in [
+            ("foo|bar|baz", ONIG_OPTION_NONE, 3),
+            ("foo|bar|needle|configuration", ONIG_OPTION_NONE, 3),
+            ("ab|cde", ONIG_OPTION_NONE, 2),
+            ("QUUX|CORGE|GRAULT|GARPLY", ONIG_OPTION_IGNORECASE, 3),
+            ("foo|bar|baz", ONIG_OPTION_IGNORECASE, 3),
+            (
+                "strasse|kilo",
+                ONIG_OPTION_IGNORECASE | ONIG_OPTION_IGNORECASE_IS_ASCII,
+                3,
+            ),
+            ("(?:foo|bar){2,4}", ONIG_OPTION_NONE, 3),
+            ("(?:ab|cd)+x", ONIG_OPTION_NONE, 2),
+            ("(?<=x)(?:foo|bar)", ONIG_OPTION_NONE, 3),
+            ("(?m)^foo|^bar", ONIG_OPTION_NONE, 3),
+            ("(foo|bar)", ONIG_OPTION_NONE, 3),
+            ("(?>foo|bar)", ONIG_OPTION_NONE, 3),
+            ("(?i:foo|bar)", ONIG_OPTION_NONE, 3),
+            (r"\b(?:foo|bar)", ONIG_OPTION_NONE, 3),
+            ("f[ab]o|b[cd]r", ONIG_OPTION_NONE, 3),
+            ("f[aA]o|b[bB]r", ONIG_OPTION_NONE, 3),
+            ("fo[^a]|ba[^b]", ONIG_OPTION_NONE, 2),
+            ("(?:a|b)(?:c|d)(?:e|f)", ONIG_OPTION_NONE, 3),
+            ("(?:abc|d)(?:ef|gh)", ONIG_OPTION_NONE, 3),
+            ("(?:a|b|c|d|e)(?:fg|hi|jk|lm|no|pq)", ONIG_OPTION_NONE, 3),
+            ("q0x|q1y|q2z|q3w|(?:z|x)(?:de|fg)", ONIG_OPTION_NONE, 3),
+            ("(?:foo)|(?:bar)", ONIG_OPTION_NONE, 3),
+            ("(?>foo)|(?>bar)", ONIG_OPTION_NONE, 3),
+            ("(?i:foo)|bar", ONIG_OPTION_NONE, 3),
+            ("x{0}foo|bar", ONIG_OPTION_NONE, 3),
+            ("fo(?:x)?|ba(?:y)?", ONIG_OPTION_NONE, 2),
+            ("f{2}o|b{4}|c{2,3}d", ONIG_OPTION_NONE, 2),
+            (r"fo\w|ba\W", ONIG_OPTION_NONE, 2),
+            (r"(fo)\1|(ba)\2", ONIG_OPTION_NONE, 2),
+            (r"(?<n>fo)\g<n>|bar", ONIG_OPTION_NONE, 2),
+            ("foo|foobar|bar", ONIG_OPTION_NONE, 3),
+            ("(fo)(?(1)a|b)|(ba)(?(2)c|d)", ONIG_OPTION_NONE, 2),
+        ] {
+            let reg = compile(pat, opt);
+            assert_eq!(reg.optimize, OptimizeType::Map, "{pat}");
+            let teddy = reg
+                .teddy
+                .as_deref()
+                .unwrap_or_else(|| panic!("expected teddy for {pat}"));
+            assert_eq!(teddy.len(), want_k, "{pat}");
+        }
+
+        // Disabled cases:
+        let many_33 = (0..33)
+            .map(|i| alloc::format!("k{i:02}"))
+            .collect::<alloc::vec::Vec<_>>()
+            .join("|");
+        let many_17_k2 = (0..17)
+            .map(|i| alloc::format!("{}{}", (b'a' + (i / 10) as u8) as char, i % 10))
+            .collect::<alloc::vec::Vec<_>>()
+            .join("|");
+        let deep_alt = alloc::format!("{}foo|bar{}", "(".repeat(70), ")".repeat(70));
+        for (pat, opt) in [
+            ("NEEDLE", ONIG_OPTION_IGNORECASE),
+            ("zürich|CONFIGURATION", ONIG_OPTION_IGNORECASE),
+            ("configuration|straße|office", ONIG_OPTION_IGNORECASE),
+            ("(?i:configuration|straße|office)", ONIG_OPTION_NONE),
+            ("(?i:straße)", ONIG_OPTION_NONE),
+            ("office|quux", ONIG_OPTION_IGNORECASE),
+            ("ask|desk|pass|paß", ONIG_OPTION_IGNORECASE),
+            ("foo|FOO", ONIG_OPTION_IGNORECASE),
+            ("(?:a|b)+x", ONIG_OPTION_NONE),
+            ("(*COUNT)foo|bar", ONIG_OPTION_NONE),
+            ("foo(*ERROR{-7})|bar", ONIG_OPTION_NONE),
+            ("a|foo", ONIG_OPTION_NONE),
+            ("[a-zA-Z]{3}", ONIG_OPTION_NONE),
+            ("foo", ONIG_OPTION_NONE), // StrFast, not Map
+            ("(?:(a)|b)(?(1)foo|bar)", ONIG_OPTION_NONE),
+            ("[^a]foo|bar", ONIG_OPTION_NONE),
+            ("[a-zあ]oo|bar", ONIG_OPTION_NONE),
+            ("x?foo|bar", ONIG_OPTION_NONE),
+            ("(?:a|b|c|d|e|f)(?:g|h|i|j|k|l)x", ONIG_OPTION_NONE),
+            ("[a-z][a-z]|[0-9][0-9]", ONIG_OPTION_NONE),
+            (
+                "[a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9]|[a-zA-Z0-9_][a-zA-Z0-9_][a-zA-Z0-9_]",
+                ONIG_OPTION_NONE,
+            ),
+            (many_33.as_str(), ONIG_OPTION_NONE),
+            (many_17_k2.as_str(), ONIG_OPTION_NONE),
+            (deep_alt.as_str(), ONIG_OPTION_NONE),
+        ] {
+            let reg = compile(pat, opt);
+            assert!(reg.teddy.is_none(), "expected no teddy for {pat}");
+        }
+
+        // ASCII encoding Teddy extraction and selectivity rejections (`p_all[0] == 256`, etc.).
+        let reg_ascii = onig_new(
+            b"foo|bar|baz",
+            ONIG_OPTION_IGNORECASE,
+            Encoding::Ascii,
+            &ONIG_SYNTAX_PERL_NG,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            reg_ascii.teddy.as_deref().map(crate::simd::Teddy::len),
+            Some(3)
+        );
+        for pat in [
+            &b"[\\x00-\\xff]oo|bar"[..],
+            b"a[\\x00-\\xff]|b[\\x00-\\xff]",
+            b"[\\x00-\\x7f][\\x00-\\x7f]|[\\x80-\\xff][\\x80-\\xff]",
+        ] {
+            let reg = onig_new(
+                pat,
+                ONIG_OPTION_NONE,
+                Encoding::Ascii,
+                &ONIG_SYNTAX_PERL_NG,
+                0,
+            )
+            .unwrap();
+            assert!(reg.teddy.is_none(), "expected no ascii teddy for {pat:?}");
+        }
+
+        // Verify candidate matching on enabled ASCII case-insensitive and multi-literal patterns.
+        let reg_ci = compile("QUUX|CORGE|GRAULT|GARPLY", ONIG_OPTION_IGNORECASE);
+        let t_ci = reg_ci.teddy.as_deref().unwrap();
+        assert!(t_ci.matches_at(b"quux"));
+        assert!(t_ci.matches_at(b"QuUx"));
+        assert!(t_ci.matches_at(b"cOrGe"));
+        assert!(t_ci.matches_at(b"GRAULT"));
+        assert!(t_ci.matches_at(b"garply"));
+        assert!(!t_ci.matches_at(b"qux"));
+        assert!(!t_ci.matches_at(b"cox"));
+
+        let reg_lit = compile("foo|bar|needle|configuration", ONIG_OPTION_NONE);
+        let t_lit = reg_lit.teddy.as_deref().unwrap();
+        assert!(t_lit.matches_at(b"foo"));
+        assert!(t_lit.matches_at(b"bar"));
+        assert!(t_lit.matches_at(b"needle"));
+        assert!(t_lit.matches_at(b"configuration"));
+        assert!(!t_lit.matches_at(b"FOO"));
+        assert!(!t_lit.matches_at(b"for"));
     }
 }

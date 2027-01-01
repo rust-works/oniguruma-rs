@@ -2264,3 +2264,288 @@ fn known_mode_repeat_one_unbounded_no_aliasing() {
         assert_eq!(got, want);
     }
 }
+
+/// Slim Teddy multi-literal & `(?i)` prefilter parity with full matcher across valid, malformed,
+/// overlong UTF-8, callouts, `range < str.len()`, `FIND_LONGEST`, and backward search.
+#[test]
+fn teddy_prefilter_agrees_with_full_matcher() {
+    use oniguruma_rs::compile::onig_new;
+    use oniguruma_rs::enc::Encoding;
+    use oniguruma_rs::exec::{onig_search_with_param, MatchParam, Region};
+    use oniguruma_rs::syntax::ONIG_SYNTAX_PERL_NG;
+    use oniguruma_rs::types::ONIG_OPTION_NONE;
+
+    let pad = ".".repeat(80);
+    let cases: &[(&str, u32, Vec<u8>)] = &[
+        // Multi-literal alternations (k = 3 and k = 2)
+        (
+            "foo|bar|baz|qux",
+            ONIG_OPTION_CAPTURE_GROUP,
+            format!("{pad}bar").into_bytes(),
+        ),
+        (
+            "foo|bar|needle|configuration",
+            ONIG_OPTION_CAPTURE_GROUP,
+            format!("{pad}configuration").into_bytes(),
+        ),
+        (
+            "fo|ba|qu",
+            ONIG_OPTION_CAPTURE_GROUP,
+            format!("{pad}qu").into_bytes(),
+        ),
+        (
+            "aa0|bb1|cc2|dd3|ee4|ff5|gg6|hh7|ii8|jj9|kk0|ll1|mm2|nn3|oo4|pp5|qq6|rr7",
+            ONIG_OPTION_CAPTURE_GROUP,
+            format!("{pad}rr7").into_bytes(),
+        ),
+        // Case-insensitive pure ASCII alternations (Teddy enabled)
+        (
+            "QUUX|CORGE|GRAULT|GARPLY",
+            ONIG_OPTION_IGNORECASE,
+            format!("{pad}gArPlY").into_bytes(),
+        ),
+        (
+            "QUUX|CORGE|GRAULT|GARPLY",
+            ONIG_OPTION_IGNORECASE,
+            [pad.as_bytes(), b"\xe3\x81qUuX_cOrGe"].concat(),
+        ),
+        (
+            "foo|bar|baz",
+            ONIG_OPTION_IGNORECASE,
+            format!("{pad}BaZ").into_bytes(),
+        ),
+        // Case-insensitive single literal (Teddy declined, parity verified)
+        (
+            "NEEDLE",
+            ONIG_OPTION_IGNORECASE,
+            format!("{pad}nEeDlE").into_bytes(),
+        ),
+        // Case-insensitive mixed ASCII + non-ASCII (valid, malformed trail, 3/4-byte overlong)
+        (
+            "zürich|CONFIGURATION",
+            ONIG_OPTION_IGNORECASE,
+            format!("{pad}ZÜRICH").into_bytes(),
+        ),
+        (
+            "zürich|CONFIGURATION",
+            ONIG_OPTION_IGNORECASE,
+            [pad.as_bytes(), b"z\xc3\x3crich"].concat(),
+        ),
+        (
+            "zürich|CONFIGURATION",
+            ONIG_OPTION_IGNORECASE,
+            [pad.as_bytes(), b"z\xe0\x83\xbcrich"].concat(),
+        ),
+        (
+            "zürich|CONFIGURATION",
+            ONIG_OPTION_IGNORECASE,
+            [pad.as_bytes(), b"z\xf0\x80\x83\xbcrich"].concat(),
+        ),
+        (
+            "zürich|CONFIGURATION",
+            ONIG_OPTION_IGNORECASE,
+            format!("{pad}configuration").into_bytes(),
+        ),
+        // Multi-char folds and long-s / Kelvin K
+        (
+            "strasse|straße|kilo",
+            ONIG_OPTION_IGNORECASE,
+            format!("{pad}STRAẞE").into_bytes(),
+        ),
+        (
+            "strasse|straße|kilo",
+            ONIG_OPTION_IGNORECASE,
+            [pad.as_bytes(), b"\xc5?trasse"].concat(),
+        ),
+        (
+            "ask|pass|paß|desk",
+            ONIG_OPTION_IGNORECASE,
+            [pad.as_bytes(), b"a\xc5?k"].concat(),
+        ),
+        (
+            "ask|pass|paß|desk",
+            ONIG_OPTION_IGNORECASE,
+            [pad.as_bytes(), b"a\xe0\x85\xbfk"].concat(),
+        ),
+        (
+            "ask|pass|paß|desk",
+            ONIG_OPTION_IGNORECASE,
+            [pad.as_bytes(), b"as\xe2\x84\xaa"].concat(),
+        ),
+        (
+            "ask|pass|paß|desk",
+            ONIG_OPTION_IGNORECASE,
+            format!("{pad}PAẞ").into_bytes(),
+        ),
+        // Callout disables Teddy
+        (
+            "(*COUNT)foo|bar",
+            ONIG_OPTION_NONE,
+            format!("{pad}bar").into_bytes(),
+        ),
+        (
+            "foo(*ERROR{-7})|bar",
+            ONIG_OPTION_NONE,
+            format!("{pad}bar").into_bytes(),
+        ),
+        (
+            "(*FAIL)foo|bar",
+            ONIG_OPTION_NONE,
+            format!("{pad}bar").into_bytes(),
+        ),
+        // Malformed UTF-8 hiding `foo` inside an incomplete 3-byte sequence (both near and >64B)
+        ("foo|bar", ONIG_OPTION_NONE, b"\xe3\x81foo".to_vec()),
+        (
+            "foo|bar",
+            ONIG_OPTION_NONE,
+            [pad.as_bytes(), b"\xe3\x81foo"].concat(),
+        ),
+        (
+            "foo|bar",
+            ONIG_OPTION_NONE,
+            [pad.as_bytes(), b"\xe3\x81foo_bar"].concat(),
+        ),
+        // FIND_LONGEST
+        (
+            "foo|foobar|baz",
+            ONIG_OPTION_FIND_LONGEST | ONIG_OPTION_CAPTURE_GROUP,
+            format!("{pad}foobar").into_bytes(),
+        ),
+        // Multiline `^` (both short and > SHORT so `is_of_line` in `search_loop` runs)
+        (
+            "^foo|^bar",
+            ONIG_OPTION_MULTILINE,
+            format!("{pad}foo\nbar").into_bytes(),
+        ),
+        (
+            "^foo|^bar",
+            ONIG_OPTION_MULTILINE,
+            format!(
+                "{}xfoo\nybar\n{}xfoo\nbar",
+                "a\n".repeat(140),
+                "b".repeat(80)
+            )
+            .into_bytes(),
+        ),
+        (
+            "^foo|^bar",
+            ONIG_OPTION_MULTILINE,
+            format!("{}xfoo\nybar", "a\n".repeat(140)).into_bytes(),
+        ),
+        // Short subjects hitting `places == 0` and `s >= limit` inside `teddy_search`
+        ("foo|bar|baz", ONIG_OPTION_NONE, b"xxxx".to_vec()),
+        ("foo|bar|baz", ONIG_OPTION_NONE, b"xxxxxx".to_vec()),
+        // Malformed UTF-8 hiding match past `NEAR = 4` bytes inside `teddy_search`
+        ("foo|bar|baz", ONIG_OPTION_NONE, b"xxxx\xe3\x81foo".to_vec()),
+        (
+            "foo|bar|baz",
+            ONIG_OPTION_NONE,
+            b"xxxx\xe3\x81foo_bar".to_vec(),
+        ),
+    ];
+
+    // Also exercise Teddy under `Encoding::Ascii` (including `IGNORECASE`, POSIX classes, and word
+    // boundaries).
+    for (pat, opt) in [
+        ("foo|bar|baz", ONIG_OPTION_NONE),
+        ("foo|bar|baz", ONIG_OPTION_IGNORECASE),
+        (r"\b(?:foo|bar|baz)\b", ONIG_OPTION_IGNORECASE),
+        ("f[[:alpha:]]o|b[[:digit:]]r", ONIG_OPTION_IGNORECASE),
+    ] {
+        let re = onig_new(
+            pat.as_bytes(),
+            opt,
+            Encoding::Ascii,
+            &ONIG_SYNTAX_PERL_NG,
+            0,
+        )
+        .unwrap();
+        let long_sub = format!("{}xFoO BaR", ".".repeat(300));
+        let miss_sub = ".".repeat(300);
+        for sub in [long_sub.as_bytes(), miss_sub.as_bytes(), b"baz"] {
+            let mut mp_l = MatchParam::new();
+            let mut mp_f = MatchParam::new();
+            mp_f.force_full();
+            let mut rl = Region::new();
+            let mut rf = Region::new();
+            assert_eq!(
+                onig_search_with_param(
+                    &re,
+                    sub,
+                    0,
+                    sub.len(),
+                    Some(&mut rl),
+                    ONIG_OPTION_NONE,
+                    &mut mp_l
+                ),
+                onig_search_with_param(
+                    &re,
+                    sub,
+                    0,
+                    sub.len(),
+                    Some(&mut rf),
+                    ONIG_OPTION_NONE,
+                    &mut mp_f
+                ),
+                "ascii {pat}"
+            );
+            assert_eq!((&rl.beg, &rl.end), (&rf.beg, &rf.end));
+        }
+    }
+
+    for (pat, opt, subject) in cases {
+        let re = compile(pat, *opt).unwrap();
+        agree(&re, pat, subject, 100_000, 0);
+        // Also test `range < str.len()` and backward search (`start >= range`) via low-level API.
+        let low = onig_new(
+            pat.as_bytes(),
+            *opt,
+            Encoding::Utf8,
+            &ONIG_SYNTAX_PERL_NG,
+            0,
+        )
+        .unwrap();
+        let len = subject.len();
+        for (start, range) in [
+            (0, len),
+            (0, len.saturating_sub(1)),
+            (0, len.saturating_sub(3)),
+            (0, len.saturating_sub(5)),
+            (len, 0),
+            (len.saturating_sub(1), 0),
+            (len, len / 2),
+        ] {
+            let mut mp_light = MatchParam::new();
+            let mut mp_full = MatchParam::new();
+            mp_full.force_full();
+            let mut reg_light = Region::new();
+            let mut reg_full = Region::new();
+            let got = onig_search_with_param(
+                &low,
+                subject,
+                start,
+                range,
+                Some(&mut reg_light),
+                ONIG_OPTION_NONE,
+                &mut mp_light,
+            );
+            let want = onig_search_with_param(
+                &low,
+                subject,
+                start,
+                range,
+                Some(&mut reg_full),
+                ONIG_OPTION_NONE,
+                &mut mp_full,
+            );
+            assert_eq!(got, want, "{pat} start={start} range={range}");
+            if got.as_ref().is_ok_and(Option::is_some) {
+                assert_eq!(
+                    (&reg_light.beg, &reg_light.end),
+                    (&reg_full.beg, &reg_full.end),
+                    "{pat} spans start={start} range={range}"
+                );
+            }
+        }
+    }
+}

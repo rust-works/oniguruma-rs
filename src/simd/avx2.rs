@@ -647,3 +647,138 @@ pub(super) fn scan_utf8_peek(hay: &[u8], c: u8, stop: Option<u8>) -> (usize, usi
         (start, times, last)
     }
 }
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load_mask(m: &[u8; 16]) -> __m256i {
+    // SAFETY: `m` is 16 readable bytes, and the load needs no alignment.
+    let v = unsafe { _mm_loadu_si128(m.as_ptr().cast()) };
+    _mm256_broadcastsi128_si256(v)
+}
+
+/// Slim Teddy multi-literal search (`k` in `2..=3`); `places = hay.len() - (k - 1) >= BLOCK`.
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+pub(super) fn find_teddy(teddy: &super::Teddy, hay: &[u8]) -> Option<usize> {
+    let k = teddy.len();
+    let places = hay.len().checked_sub(k - 1)?;
+    debug_assert!(k == 2 || k == 3);
+    debug_assert!(places >= BLOCK);
+
+    let nib = _mm256_set1_epi8(0x0f);
+    let zero = _mm256_setzero_si256();
+    let lo0 = load_mask(&teddy.lo[0]);
+    let hi0 = load_mask(&teddy.hi[0]);
+    let lo1 = load_mask(&teddy.lo[1]);
+    let hi1 = load_mask(&teddy.hi[1]);
+    let s0 = &hay[..places];
+    let s1 = &hay[1..1 + places];
+
+    let step = |lo: __m256i, hi: __m256i, b: &[u8; BLOCK]| {
+        let v = load(b);
+        let lo_idx = _mm256_and_si256(v, nib);
+        let hi_idx = _mm256_and_si256(_mm256_srli_epi16::<4>(v), nib);
+        _mm256_and_si256(
+            _mm256_shuffle_epi8(lo, lo_idx),
+            _mm256_shuffle_epi8(hi, hi_idx),
+        )
+    };
+    let first_hit = |cand: __m256i| -> Option<usize> {
+        let m = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(cand, zero)) as u32);
+        (m != 0).then(|| m.trailing_zeros() as usize)
+    };
+
+    if k == 2 {
+        let cand2 = |a: &[u8; BLOCK], b: &[u8; BLOCK]| {
+            _mm256_and_si256(step(lo0, hi0, a), step(lo1, hi1, b))
+        };
+        if let Some(at) = first_hit(cand2(s0.first_chunk()?, s1.first_chunk()?)) {
+            return Some(at);
+        }
+        let (all0, _) = s0[BLOCK..].as_chunks::<BLOCK>();
+        let (all1, _) = s1[BLOCK..].as_chunks::<BLOCK>();
+        let (quads0, tail0) = all0.as_chunks::<4>();
+        let (quads1, tail1) = all1.as_chunks::<4>();
+        let mut off = BLOCK;
+        for ([a0, a1, a2, a3], [b0, b1, b2, b3]) in quads0.iter().zip(quads1) {
+            let c0 = cand2(a0, b0);
+            let c1 = cand2(a1, b1);
+            let c2 = cand2(a2, b2);
+            let c3 = cand2(a3, b3);
+            let any = _mm256_or_si256(_mm256_or_si256(c0, c1), _mm256_or_si256(c2, c3));
+            if _mm256_testz_si256(any, any) == 0 {
+                for (j, c) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    if let Some(at) = first_hit(c) {
+                        return Some(off + j * BLOCK + at);
+                    }
+                }
+            }
+            off += 4 * BLOCK;
+        }
+        for (a, b) in tail0.iter().zip(tail1) {
+            if let Some(at) = first_hit(cand2(a, b)) {
+                return Some(off + at);
+            }
+            off += BLOCK;
+        }
+        if off < places {
+            if let Some(at) = first_hit(cand2(s0.last_chunk()?, s1.last_chunk()?)) {
+                return Some(places - BLOCK + at);
+            }
+        }
+        None
+    } else {
+        let lo2 = load_mask(&teddy.lo[2]);
+        let hi2 = load_mask(&teddy.hi[2]);
+        let s2 = &hay[2..2 + places];
+        let cand3 = |a: &[u8; BLOCK], b: &[u8; BLOCK], c: &[u8; BLOCK]| {
+            _mm256_and_si256(
+                _mm256_and_si256(step(lo0, hi0, a), step(lo1, hi1, b)),
+                step(lo2, hi2, c),
+            )
+        };
+        if let Some(at) = first_hit(cand3(
+            s0.first_chunk()?,
+            s1.first_chunk()?,
+            s2.first_chunk()?,
+        )) {
+            return Some(at);
+        }
+        let (all0, _) = s0[BLOCK..].as_chunks::<BLOCK>();
+        let (all1, _) = s1[BLOCK..].as_chunks::<BLOCK>();
+        let (all2, _) = s2[BLOCK..].as_chunks::<BLOCK>();
+        let (quads0, tail0) = all0.as_chunks::<4>();
+        let (quads1, tail1) = all1.as_chunks::<4>();
+        let (quads2, tail2) = all2.as_chunks::<4>();
+        let mut off = BLOCK;
+        for (([a0, a1, a2, a3], [b0, b1, b2, b3]), [d0, d1, d2, d3]) in
+            quads0.iter().zip(quads1).zip(quads2)
+        {
+            let c0 = cand3(a0, b0, d0);
+            let c1 = cand3(a1, b1, d1);
+            let c2 = cand3(a2, b2, d2);
+            let c3 = cand3(a3, b3, d3);
+            let any = _mm256_or_si256(_mm256_or_si256(c0, c1), _mm256_or_si256(c2, c3));
+            if _mm256_testz_si256(any, any) == 0 {
+                for (j, c) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    if let Some(at) = first_hit(c) {
+                        return Some(off + j * BLOCK + at);
+                    }
+                }
+            }
+            off += 4 * BLOCK;
+        }
+        for ((a, b), d) in tail0.iter().zip(tail1).zip(tail2) {
+            if let Some(at) = first_hit(cand3(a, b, d)) {
+                return Some(off + at);
+            }
+            off += BLOCK;
+        }
+        if off < places {
+            if let Some(at) = first_hit(cand3(s0.last_chunk()?, s1.last_chunk()?, s2.last_chunk()?))
+            {
+                return Some(places - BLOCK + at);
+            }
+        }
+        None
+    }
+}

@@ -8,6 +8,45 @@
 
 use crate::types::{bitset_at, BitSet};
 
+mod teddy;
+pub(crate) use teddy::Teddy;
+
+/// The offset of the first position in `hay` that matches at least one bucket of `teddy`.
+#[inline(never)]
+pub(crate) fn find_teddy(teddy: &Teddy, hay: &[u8]) -> Option<usize> {
+    let k = teddy.len();
+    let places = hay.len().checked_sub(k - 1)?;
+    if places == 0 {
+        return None;
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        not(miri)
+    ))]
+    if places >= neon::BLOCK {
+        #[allow(unsafe_code)]
+        // SAFETY: the target has NEON.
+        return unsafe { neon::find_teddy(teddy, hay) };
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+    if places >= ssse3::BLOCK {
+        let level = x86::level();
+        if level >= x86::AVX2 && places >= avx2::BLOCK {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has AVX2 and the system saves its registers.
+            return unsafe { avx2::find_teddy(teddy, hay) };
+        }
+        if level >= x86::SSSE3 {
+            #[allow(unsafe_code)]
+            // SAFETY: the processor has SSSE3.
+            return unsafe { ssse3::find_teddy(teddy, hay) };
+        }
+    }
+    teddy::find_scalar(teddy, hay)
+}
+
 /// The offset of the first byte of `hay` that is in `set`.
 #[inline(never)]
 pub(crate) fn find(set: &BitSet, hay: &[u8]) -> Option<usize> {
