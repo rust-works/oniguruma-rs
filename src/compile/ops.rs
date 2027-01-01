@@ -123,13 +123,48 @@ impl Default for Follow {
     }
 }
 
+/// Up to 12 alternation branches kept inline inside [`AltTable`], avoiding a second heap
+/// allocation for typical alternations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AltBranches {
+    Inline { len: u8, branches: [Next; 12] },
+    Heap(Box<[Next]>),
+}
+
+impl core::ops::Deref for AltBranches {
+    type Target = [Next];
+
+    #[inline]
+    fn deref(&self) -> &[Next] {
+        match self {
+            Self::Inline { len, branches } => &branches[..usize::from(*len)],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+impl From<Vec<Next>> for AltBranches {
+    fn from(v: Vec<Next>) -> Self {
+        if v.len() <= 12 {
+            let mut branches = [Next(0); 12];
+            branches[..v.len()].copy_from_slice(&v);
+            Self::Inline {
+                len: v.len() as u8,
+                branches,
+            }
+        } else {
+            Self::Heap(v.into_boxed_slice())
+        }
+    }
+}
+
 /// An alternation of which most branches can be ruled out by the next byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AltTable {
     /// The first branch that can match, by the next byte.
     pub(crate) by_byte: [u8; CHAR_MAP_SIZE],
     /// The branches: each but the last one is the `Push` before it.
-    pub(crate) branches: Vec<Next>,
+    pub(crate) branches: AltBranches,
 }
 
 /// A repeat, and how many times it has come at the most.

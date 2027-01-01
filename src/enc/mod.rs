@@ -40,9 +40,9 @@ pub const ENC_FLAG_SKIP_OFFSET_1_OR_0: u32 = 7 << 2;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OnigCaseFoldCodeItem {
     /// Byte length of the original character(s).
-    pub byte_len: usize,
+    pub byte_len: u8,
     /// Number of code points in `code`.
-    pub code_len: usize,
+    pub code_len: u8,
     pub code: [OnigCodePoint; ONIGENC_MAX_COMP_CASE_FOLD_CODE_LEN],
 }
 

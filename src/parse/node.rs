@@ -6,7 +6,7 @@
 //! unlinked node stays in the arena until the tree is dropped.
 
 use alloc::vec::Vec;
-use core::ops::{Deref, Index, IndexMut};
+use core::ops::{Index, IndexMut};
 
 use core::num::NonZeroU32;
 
@@ -78,81 +78,221 @@ pub struct StrNode {
     pub flag: u32,
 }
 
-/// `BBuf` of code ranges: `[n, from1, to1, .., from_n, to_n]`.
-/// Holds a `&'static` table when populated directly from a Unicode property or ctype,
-/// copying into an owned `Vec` only if mutated.
-#[derive(Debug, Clone)]
-pub enum CodeRangeBuf {
+/// Multi-byte code ranges `[n, from1, to1, .., from_n, to_n]` with the class negation flag
+/// packed into the discriminant so [`CClassNode`] fits in 64 bytes and [`Node`] in 72 bytes.
+#[derive(Debug, Clone, Default)]
+pub enum CodeRanges {
+    #[default]
+    None,
+    NoneNot,
     Static(&'static [OnigCodePoint]),
+    StaticNot(&'static [OnigCodePoint]),
     Owned(Vec<OnigCodePoint>),
+    OwnedNot(Vec<OnigCodePoint>),
 }
 
-impl CodeRangeBuf {
-    pub(crate) fn make_mut_vec(&mut self) -> &mut Vec<OnigCodePoint> {
-        if let Self::Static(s) = *self {
-            *self = Self::Owned(s.to_vec());
-        }
-        match self {
-            Self::Owned(v) => v,
-            Self::Static(_) => unreachable!(),
-        }
+impl CodeRanges {
+    #[inline]
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None | Self::NoneNot)
     }
-
-    pub(crate) fn into_vec(self) -> Vec<OnigCodePoint> {
-        match self {
-            Self::Static(s) => s.to_vec(),
-            Self::Owned(v) => v,
-        }
-    }
-}
-
-impl Deref for CodeRangeBuf {
-    type Target = [OnigCodePoint];
 
     #[inline]
-    fn deref(&self) -> &[OnigCodePoint] {
+    pub fn is_some(&self) -> bool {
+        !self.is_none()
+    }
+
+    #[inline]
+    pub fn is_not(&self) -> bool {
+        matches!(self, Self::NoneNot | Self::StaticNot(_) | Self::OwnedNot(_))
+    }
+
+    #[inline]
+    pub fn set_not(&mut self, not: bool) {
+        if self.is_not() == not {
+            return;
+        }
+        *self = match core::mem::take(self) {
+            Self::None => Self::NoneNot,
+            Self::NoneNot => Self::None,
+            Self::Static(s) => Self::StaticNot(s),
+            Self::StaticNot(s) => Self::Static(s),
+            Self::Owned(v) => Self::OwnedNot(v),
+            Self::OwnedNot(v) => Self::Owned(v),
+        };
+    }
+
+    #[inline]
+    pub fn as_deref(&self) -> Option<&[OnigCodePoint]> {
         match self {
-            Self::Static(s) => s,
-            Self::Owned(v) => v,
+            Self::None | Self::NoneNot => None,
+            Self::Static(s) | Self::StaticNot(s) => Some(s),
+            Self::Owned(v) | Self::OwnedNot(v) => Some(v),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_ranges(&mut self) {
+        *self = if self.is_not() {
+            Self::NoneNot
+        } else {
+            Self::None
+        };
+    }
+
+    #[inline]
+    pub(crate) fn set_static(&mut self, s: &'static [OnigCodePoint]) {
+        *self = if self.is_not() {
+            Self::StaticNot(s)
+        } else {
+            Self::Static(s)
+        };
+    }
+
+    #[inline]
+    pub(crate) fn set_owned(&mut self, v: Vec<OnigCodePoint>) {
+        *self = if self.is_not() {
+            Self::OwnedNot(v)
+        } else {
+            Self::Owned(v)
+        };
+    }
+
+    /// Replaces the range data while preserving the `not` bit of `self`.
+    #[inline]
+    pub(crate) fn assign_ranges(&mut self, other: Self) {
+        let not = self.is_not();
+        *self = match other {
+            Self::None | Self::NoneNot => {
+                if not {
+                    Self::NoneNot
+                } else {
+                    Self::None
+                }
+            }
+            Self::Static(s) | Self::StaticNot(s) => {
+                if not {
+                    Self::StaticNot(s)
+                } else {
+                    Self::Static(s)
+                }
+            }
+            Self::Owned(v) | Self::OwnedNot(v) => {
+                if not {
+                    Self::OwnedNot(v)
+                } else {
+                    Self::Owned(v)
+                }
+            }
+        };
+    }
+
+    /// Takes the range data out as a non-negated `CodeRanges`, preserving `self`'s `not` bit.
+    #[inline]
+    pub(crate) fn take_ranges(&mut self) -> Self {
+        let not = self.is_not();
+        let old = core::mem::replace(self, if not { Self::NoneNot } else { Self::None });
+        match old {
+            Self::None | Self::NoneNot => Self::None,
+            Self::Static(s) | Self::StaticNot(s) => Self::Static(s),
+            Self::Owned(v) | Self::OwnedNot(v) => Self::Owned(v),
+        }
+    }
+
+    /// Takes the range data out as a `Vec`, preserving `self`'s `not` bit.
+    #[inline]
+    pub(crate) fn take_vec(&mut self) -> Vec<OnigCodePoint> {
+        match self.take_ranges() {
+            Self::None | Self::NoneNot => Vec::new(),
+            Self::Static(s) | Self::StaticNot(s) => s.to_vec(),
+            Self::Owned(v) | Self::OwnedNot(v) => v,
+        }
+    }
+
+    /// Returns a mutable reference to the underlying `Vec`, allocating or cloning if needed,
+    /// while preserving `self`'s `not` bit.
+    pub(crate) fn get_or_init_vec(&mut self) -> &mut Vec<OnigCodePoint> {
+        match self {
+            Self::Owned(v) | Self::OwnedNot(v) => v,
+            Self::None => {
+                let mut buf = Vec::with_capacity(32);
+                buf.push(0);
+                *self = Self::Owned(buf);
+                match self {
+                    Self::Owned(v) => v,
+                    _ => unreachable!(),
+                }
+            }
+            Self::NoneNot => {
+                let mut buf = Vec::with_capacity(32);
+                buf.push(0);
+                *self = Self::OwnedNot(buf);
+                match self {
+                    Self::OwnedNot(v) => v,
+                    _ => unreachable!(),
+                }
+            }
+            Self::Static(s) => {
+                let v = s.to_vec();
+                *self = Self::Owned(v);
+                match self {
+                    Self::Owned(v) => v,
+                    _ => unreachable!(),
+                }
+            }
+            Self::StaticNot(s) => {
+                let v = s.to_vec();
+                *self = Self::OwnedNot(v);
+                match self {
+                    Self::OwnedNot(v) => v,
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 }
 
-impl PartialEq for CodeRangeBuf {
+impl PartialEq for CodeRanges {
     fn eq(&self, other: &Self) -> bool {
-        **self == **other
+        self.is_not() == other.is_not() && self.as_deref() == other.as_deref()
     }
 }
 
-impl Eq for CodeRangeBuf {}
+impl Eq for CodeRanges {}
 
-/// `CClassNode`. `mbuf` is the `BBuf` as code points: `[n, from1, to1, .., from_n, to_n]`.
+/// `CClassNode`. `mbuf` is the `BBuf` as code points: `[n, from1, to1, .., from_n, to_n]`,
+/// with the negation bit packed into [`CodeRanges`].
 #[derive(Debug, Clone, Default)]
 pub struct CClassNode {
-    pub flags: u32,
     pub bs: BitSet,
-    pub mbuf: Option<CodeRangeBuf>,
+    pub mbuf: CodeRanges,
 }
 
 impl CClassNode {
     /// `IS_NCCLASS_NOT`.
     #[inline]
     pub fn is_not(&self) -> bool {
-        self.flags & FLAG_NCCLASS_NOT != 0
+        self.mbuf.is_not()
     }
 
     /// `NCCLASS_SET_NOT`.
     #[inline]
     pub fn set_not(&mut self) {
-        self.flags |= FLAG_NCCLASS_NOT;
+        self.mbuf.set_not(true);
     }
 
     /// `NCCLASS_CLEAR_NOT`.
     #[inline]
     pub fn clear_not(&mut self) {
-        self.flags &= !FLAG_NCCLASS_NOT;
+        self.mbuf.set_not(false);
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<CClassNode>() == 64);
+    assert!(core::mem::size_of::<Node>() == 72);
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyEmptyType {
@@ -418,6 +558,9 @@ pub struct Tree {
     /// Whether there may be two strings next to each other in a list, or one that is not
     /// well-formed: only then `reduce_string_list` has something to do.
     pub may_reduce: bool,
+    /// Clamped initial capacity hint reserved lazily on the first `Tree::add` so early parse
+    /// errors allocate nothing while valid patterns avoid early reallocations.
+    pub(super) init_cap: u8,
 }
 
 impl Index<NodeId> for Tree {
@@ -436,12 +579,12 @@ impl IndexMut<NodeId> for Tree {
 }
 
 impl Tree {
-    /// Reserves room for a small pattern on first node addition, so early parse errors allocate
-    /// nothing and small valid patterns avoid reallocating.
+    /// Reserves room using `init_cap` on first node addition, so early parse errors allocate
+    /// nothing and valid patterns avoid early reallocations.
     #[cold]
     #[inline(never)]
     fn grow_initial(&mut self) {
-        self.nodes.reserve(14);
+        self.nodes.reserve(usize::from(self.init_cap.max(8)));
     }
 
     /// `node_new`, with the type already set.

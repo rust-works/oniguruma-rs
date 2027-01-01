@@ -288,6 +288,7 @@ impl<'p> ParseEnv<'p> {
             tree: Tree {
                 nodes: Vec::new(),
                 may_reduce: false,
+                init_cap: 0,
             },
         }
     }
@@ -410,6 +411,12 @@ pub fn onig_parse_tree(reg: &mut ParseReg, env: &mut ParseEnv<'_>) -> Result<Nod
     env.case_fold_flag = reg.case_fold_flag;
     env.enc = reg.enc;
     env.syntax = reg.syntax;
+    let base = pattern.len().clamp(8, 64);
+    env.tree.init_cap = if reg.options & ONIG_OPTION_IGNORECASE != 0 {
+        (base * 2) as u8
+    } else {
+        base as u8
+    };
 
     if !env.enc.is_valid_mbc_string(pattern, 0, pattern.len()) {
         return Err(ONIGERR_INVALID_WIDE_CHAR_VALUE);

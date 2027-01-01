@@ -24,7 +24,12 @@ fn codes(enc: Encoding, flag: OnigCaseFoldType, s: &str) -> Vec<(usize, Vec<u32>
     let n = enc.get_case_fold_codes_by_str(flag, s.as_bytes(), 0, s.len(), &mut items);
     items[..n]
         .iter()
-        .map(|i| (i.byte_len, i.code[..i.code_len].to_vec()))
+        .map(|i| {
+            (
+                usize::from(i.byte_len),
+                i.code[..usize::from(i.code_len)].to_vec(),
+            )
+        })
         .collect()
 }
 

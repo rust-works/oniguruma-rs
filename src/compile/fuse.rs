@@ -4,7 +4,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::{AltTable, Follow, Lazy, Next, Op, Program, Repeated};
+use super::{AltBranches, AltTable, Follow, Lazy, Next, Op, Program, Repeated};
 use crate::enc::Encoding;
 use crate::types::*;
 
@@ -308,8 +308,13 @@ impl Program {
 
     /// Finds `Follow::then` for a single loop operation at `i`.
     fn attach_second(&mut self, i: usize, addr: i32, body: i32, seconds_full: &mut bool) {
-        let Some((mut first, set)) = target(i, addr, self.ops.len()).and_then(|at| self.two(at))
-        else {
+        let Some(at) = target(i, addr, self.ops.len()) else {
+            return;
+        };
+        if matches!(self.ops.get(at), None | Some(Op::End)) {
+            return;
+        }
+        let Some((mut first, set)) = self.two(at) else {
             return;
         };
         // Not worth it if all that the loop takes can come second, as in a*aa: it is left to tell
@@ -647,6 +652,13 @@ impl Program {
         has_pop: bool,
         seconds_full: &mut bool,
     ) -> LazyOutcome {
+        // `Pop` takes the last entry off, and that has to be there; lazy loops jump backward
+        // (`addr < 0`) and lazy optionals have `addr == 2` over a `Jump`.
+        if has_pop
+            || (addr >= 0 && !(addr == 2 && matches!(self.ops.get(i + 1), Some(Op::Jump { .. }))))
+        {
+            return LazyOutcome::NotLazy;
+        }
         let len = self.ops.len();
         let Some(at) = target(i, addr, len) else {
             return LazyOutcome::NotLazy;
@@ -654,8 +666,7 @@ impl Program {
         let Some(body) = self.ops.get(at) else {
             return LazyOutcome::NotLazy;
         };
-        // `Pop` takes the last entry off, and that has to be there
-        if has_pop || !takes_one(body) {
+        if !takes_one(body) {
             return LazyOutcome::NotLazy;
         }
         let Some(after) = next_of(body).target(at, len) else {
@@ -705,13 +716,18 @@ impl Program {
             if let Some((mut first2, set)) = self.two(main) {
                 let body_fb = first_bytes(&self.ops[at]);
                 let is_of_use = body_fb.is_none_or(|b| b.iter().zip(set).any(|(b, s)| b & !s != 0));
-                if let Some(then_id) = self.intern_second(set, seconds_full) {
-                    // one is enough where the loop does not take what comes after it
-                    first2.then = if !is_of_use || (0..4).all(|w| takes[w] & first2.set[w] == 0) {
-                        0
-                    } else {
-                        then_id
-                    };
+                // one is enough where the loop does not take what comes after it
+                let need_second = is_of_use && (0..4).any(|w| takes[w] & first2.set[w] != 0);
+                if need_second {
+                    if let Some(then_id) = self.intern_second(set, seconds_full) {
+                        first2.then = then_id;
+                        is_exact = true;
+                        first = first2;
+                        mem_start = 0;
+                        if_below = None;
+                    }
+                } else {
+                    first2.then = 0;
                     is_exact = true;
                     first = first2;
                     mem_start = 0;
@@ -832,11 +848,23 @@ impl Program {
         // the first branch that has a byte gets it, the last one what is left at the end
         let mut by_byte = [u8::MAX; CHAR_MAP_SIZE];
         let mut left = [!0; BITSET_REAL_SIZE];
-        let mut branches = Vec::with_capacity(8);
+        let mut inline = [Next(0); 12];
+        let mut heap: Vec<Next> = Vec::new();
+        let mut count = 0usize;
         let mut last = 0usize;
         let mut at = i;
         loop {
-            branches.push(Next::by(i32::try_from(at.checked_sub(i)?).ok()?)?);
+            let next = Next::by(i32::try_from(at.checked_sub(i)?).ok()?)?;
+            if heap.is_empty() && count < inline.len() {
+                inline[count] = next;
+                count += 1;
+            } else {
+                if heap.is_empty() {
+                    heap.reserve(24);
+                    heap.extend_from_slice(&inline[..count]);
+                }
+                heap.push(next);
+            }
             // the pushes further on are not yet anything else
             let Some(&Op::Push { addr }) = self.ops.get(at) else {
                 break;
@@ -885,6 +913,14 @@ impl Program {
         for j in &mut by_byte {
             *j = (*j).min(last as u8);
         }
+        let branches = if heap.is_empty() {
+            AltBranches::Inline {
+                len: count as u8,
+                branches: inline,
+            }
+        } else {
+            AltBranches::Heap(heap.into_boxed_slice())
+        };
         Some(Box::new(AltTable { by_byte, branches }))
     }
 

@@ -1031,7 +1031,7 @@ impl Tuner<'_, '_> {
         for item in items {
             // make_code_list_to_string
             let snode = self.env.tree.onig_node_new_str(&[]);
-            for &code in &item.code[..item.code_len] {
+            for &code in &item.code[..usize::from(item.code_len)] {
                 let mut buf = [0u8; 8];
                 let len = enc.code_to_mbc(code, &mut buf);
                 if len < 0 {
@@ -1060,7 +1060,9 @@ impl Tuner<'_, '_> {
         s: &[u8],
     ) -> Result<(), i32> {
         let enc = self.reg.enc;
-        let same = |item: &OnigCaseFoldCodeItem| item.byte_len == s.len() && item.code_len == 1;
+        let same = |item: &OnigCaseFoldCodeItem| {
+            usize::from(item.byte_len) == s.len() && item.code_len == 1
+        };
         if !items.iter().any(same) {
             self.unravel_string_add(first, head, tail, sn, s);
         } else {
@@ -1080,6 +1082,24 @@ impl Tuner<'_, '_> {
         Ok(())
     }
 
+    /// Emits a `CClassNode` directly for a non-`may_multi` ASCII letter `b0`, using static
+    /// multi-byte tables for `'s'` (`U+017F`) and `'k'` (`U+212A`) when UTF-8 full folding.
+    #[inline]
+    fn unravel_ascii_alpha_cc(&mut self, b0: u8, utf8_full: bool) -> NodeId {
+        let mut cc = CClassNode::default();
+        bitset_set_bit(&mut cc.bs, u32::from(b0));
+        bitset_set_bit(&mut cc.bs, u32::from(b0 ^ 0x20));
+        if utf8_full {
+            let c0 = b0 | 0x20;
+            if c0 == b's' {
+                cc.mbuf.set_static(&crate::enc::unicode::FOLD_S_MB);
+            } else if c0 == b'k' {
+                cc.mbuf.set_static(&crate::enc::unicode::FOLD_K_MB);
+            }
+        }
+        self.env.tree.add(|| NodeKind::CClass(cc))
+    }
+
     /// `unravel_case_fold_string`: rewrites a `(?i)` string as strings, classes and
     /// alternatives.
     #[inline(never)]
@@ -1088,45 +1108,127 @@ impl Tuner<'_, '_> {
             return Ok(());
         }
         self.env.tree[node].status &= !ND_ST_IGNORECASE;
-        let s = self.env.tree[node].str_().s.clone();
-        if s.is_empty() {
+        if self.env.tree[node].str_().s.is_empty() {
             return Ok(());
         }
+        let s = core::mem::take(&mut self.env.tree[node].str_mut().s);
 
         let in_look_behind = state & IN_LOOK_BEHIND != 0;
         let enc = self.reg.enc;
         let flag = self.reg.case_fold_flag;
         let end = s.len();
+        let multi = enc == Encoding::Utf8
+            && !in_look_behind
+            && flag & INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR != 0;
+        let utf8_full = enc == Encoding::Utf8 && flag & ONIGENC_CASE_FOLD_ASCII_ONLY == 0;
 
-        let mut items: CaseFoldCodeItems = Default::default();
         let mut first = None;
         let mut head = None;
         let mut tail = None;
         let mut sn = None;
         let mut p = 0;
         while p < end {
-            let mut n = enc.get_case_fold_codes_by_str(flag, &s, p, end, &mut items);
-            let one_len = enc.mbc_enc_len(&s, p);
+            let b0 = s[p];
+            if b0 < 0x80 {
+                if !b0.is_ascii_alphabetic() {
+                    let mut q = p + 1;
+                    while q < end && s[q] < 0x80 && !s[q].is_ascii_alphabetic() {
+                        q += 1;
+                    }
+                    if p == 0 && q == end {
+                        self.env.tree[node].str_mut().s = s;
+                        return Ok(());
+                    }
+                    self.unravel_string_add(&mut first, &mut head, &mut tail, &mut sn, &s[p..q]);
+                    p = q;
+                    continue;
+                }
+                let c0 = b0 | 0x20;
+                let may_multi =
+                    multi && p + 1 < end && crate::enc::unicode::ascii_may_multi_fold(c0, s[p + 1]);
+                if !may_multi {
+                    let added = self.unravel_ascii_alpha_cc(b0, utf8_full);
+                    self.unravel_list_push(&mut first, &mut head, &mut tail, added);
+                    sn = None;
+                    p += 1;
+                    continue;
+                }
+            }
+            self.unravel_case_fold_slow(&s, p, state, &mut first, &mut head, &mut tail, &mut sn)?;
+            break;
+        }
+
+        if let Some(h) = head {
+            self.env.tree.swap(node, h);
+        } else if let Some(one) = first {
+            self.env.tree.swap(node, one);
+        }
+        Ok(())
+    }
+
+    /// Cold tail of `unravel_case_fold_string` once a non-ASCII or `may_multi` byte is hit:
+    /// initializes `CaseFoldCodeItems` once for the remainder of `s`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn unravel_case_fold_slow(
+        &mut self,
+        s: &[u8],
+        mut p: usize,
+        state: i32,
+        first: &mut Option<NodeId>,
+        head: &mut Option<NodeId>,
+        tail: &mut Option<NodeId>,
+        sn: &mut Option<NodeId>,
+    ) -> Result<(), i32> {
+        let in_look_behind = state & IN_LOOK_BEHIND != 0;
+        let enc = self.reg.enc;
+        let flag = self.reg.case_fold_flag;
+        let end = s.len();
+        let multi = enc == Encoding::Utf8
+            && !in_look_behind
+            && flag & INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR != 0;
+        let utf8_full = enc == Encoding::Utf8 && flag & ONIGENC_CASE_FOLD_ASCII_ONLY == 0;
+
+        let mut items: CaseFoldCodeItems = Default::default();
+        while p < end {
+            let b0 = s[p];
+            if b0 < 0x80 {
+                if !b0.is_ascii_alphabetic() {
+                    let mut q = p + 1;
+                    while q < end && s[q] < 0x80 && !s[q].is_ascii_alphabetic() {
+                        q += 1;
+                    }
+                    self.unravel_string_add(first, head, tail, sn, &s[p..q]);
+                    p = q;
+                    continue;
+                }
+                let c0 = b0 | 0x20;
+                let may_multi =
+                    multi && p + 1 < end && crate::enc::unicode::ascii_may_multi_fold(c0, s[p + 1]);
+                if !may_multi {
+                    let added = self.unravel_ascii_alpha_cc(b0, utf8_full);
+                    self.unravel_list_push(first, head, tail, added);
+                    *sn = None;
+                    p += 1;
+                    continue;
+                }
+            }
+
+            let mut n = enc.get_case_fold_codes_by_str(flag, s, p, end, &mut items);
+            let one_len = enc.mbc_enc_len(s, p);
             let q;
             if n == 0 {
                 q = (p + one_len).min(end);
-                self.unravel_string_add(&mut first, &mut head, &mut tail, &mut sn, &s[p..q]);
+                self.unravel_string_add(first, head, tail, sn, &s[p..q]);
             } else if in_look_behind {
                 q = (p + one_len).min(end);
-                if items[0].byte_len != one_len {
-                    n = enc.get_case_fold_codes_by_str(flag, &s, p, q, &mut items);
+                if usize::from(items[0].byte_len) != one_len {
+                    n = enc.get_case_fold_codes_by_str(flag, s, p, q, &mut items);
                 }
-                self.unravel_look_behind_add(
-                    &mut first,
-                    &mut head,
-                    &mut tail,
-                    &mut sn,
-                    &items[..n],
-                    &s[p..q],
-                )?;
+                self.unravel_look_behind_add(first, head, tail, sn, &items[..n], &s[p..q])?;
             } else {
-                let min_len = items[..n].iter().map(|i| i.byte_len).min();
-                let max_len = items[..n].iter().map(|i| i.byte_len).max();
+                let min_len = items[..n].iter().map(|i| usize::from(i.byte_len)).min();
+                let max_len = items[..n].iter().map(|i| usize::from(i.byte_len)).max();
                 let (Some(min_len), Some(max_len)) = (min_len, max_len) else {
                     return Err(ONIGERR_PARSER_BUG);
                 };
@@ -1135,16 +1237,10 @@ impl Tuner<'_, '_> {
                 }
                 q = p + max_len;
                 let added = self.unravel_alt_or_cc(&items[..n], &s[p..q])?;
-                self.unravel_list_push(&mut first, &mut head, &mut tail, added);
-                sn = None;
+                self.unravel_list_push(first, head, tail, added);
+                *sn = None;
             }
             p = q;
-        }
-
-        if let Some(h) = head {
-            self.env.tree.swap(node, h);
-        } else if let Some(one) = first {
-            self.env.tree.swap(node, one);
         }
         Ok(())
     }
@@ -1205,6 +1301,71 @@ impl Tuner<'_, '_> {
         r
     }
 
+    /// Short-circuit check equivalent to `node_min_byte_len(node) == 0` when there are no
+    /// subexp calls or backrefs (so `ND_ST_FIXED_MIN` on `Memory` nodes is never observed).
+    /// Returns `None` if an `IfElse` with both `then` and `els` (or a `Call`/`BackRef`) needs
+    /// the exact `node_min_byte_len` calculation.
+    fn node_can_be_empty(&self, node: NodeId) -> Option<bool> {
+        match &self.env.tree[node].kind {
+            NodeKind::String(s) => Some(s.s.is_empty()),
+            NodeKind::Ctype(_) | NodeKind::CClass(_) => Some(false),
+            NodeKind::List(_) => {
+                let mut next = Some(node);
+                while let Some(n) = next {
+                    let c = self.env.tree[n].cons();
+                    if !self.node_can_be_empty(c.car)? {
+                        return Some(false);
+                    }
+                    next = c.cdr;
+                }
+                Some(true)
+            }
+            NodeKind::Alt(_) => {
+                let mut next = Some(node);
+                while let Some(n) = next {
+                    let c = self.env.tree[n].cons();
+                    if self.node_can_be_empty(c.car)? {
+                        return Some(true);
+                    }
+                    next = c.cdr;
+                }
+                Some(false)
+            }
+            NodeKind::Quant(q) => {
+                if q.lower <= 0 {
+                    Some(true)
+                } else {
+                    match q.body {
+                        Some(body) => self.node_can_be_empty(body),
+                        None => Some(true),
+                    }
+                }
+            }
+            NodeKind::Bag(b) => {
+                let Some(body) = b.body else {
+                    return Some(true);
+                };
+                if let BagType::IfElse { then, els } = b.bag {
+                    let Some(els) = els else {
+                        return Some(true);
+                    };
+                    if self.node_can_be_empty(els)? {
+                        return Some(true);
+                    }
+                    if then.is_some() {
+                        // Preserve C's wrapping_add quirk for `(*FAIL)` in `IfElse` condition.
+                        return None;
+                    }
+                    return self.node_can_be_empty(body);
+                }
+                self.node_can_be_empty(body)
+            }
+            NodeKind::Gimmick(g) => Some(g.gimmick != GimmickType::Fail),
+            NodeKind::Anchor(_) => Some(true),
+            NodeKind::Call(_) | NodeKind::BackRef(_) => None,
+        }
+    }
+
     /// `tune_quant`.
     fn tune_quant(&mut self, node: NodeId, mut state: i32) -> Result<(), i32> {
         let q = self.env.tree[node].quant();
@@ -1218,9 +1379,17 @@ impl Tuner<'_, '_> {
             self.env.tree[node].status |= ND_ST_IN_MULTI_ENTRY;
         }
 
-        if (upper == INFINITE_REPEAT || upper >= 1) && self.node_min_byte_len(body) == 0 {
-            let emptiness = self.quantifiers_memory_node_info(body);
-            self.env.tree[node].quant_mut().emptiness = emptiness;
+        if upper == INFINITE_REPEAT || upper >= 1 {
+            let body_empty = if self.env.num_call == 0 && self.env.backref_num == 0 {
+                self.node_can_be_empty(body)
+                    .unwrap_or_else(|| self.node_min_byte_len(body) == 0)
+            } else {
+                self.node_min_byte_len(body) == 0
+            };
+            if body_empty {
+                let emptiness = self.quantifiers_memory_node_info(body);
+                self.env.tree[node].quant_mut().emptiness = emptiness;
+            }
         }
 
         if upper == INFINITE_REPEAT || upper >= 2 {
@@ -1422,22 +1591,32 @@ fn ctype_cclass_exclusive(enc: Encoding, y: &CtypeNode, xc: &CClassNode) -> bool
     if xc.mbuf.is_some() || xc.is_not() {
         return false;
     }
-    let range = if y.ascii_mode { 128 } else { SINGLE_BYTE_SIZE };
-    if !y.not {
-        (0..range).all(|i| !bitset_at(&xc.bs, i) || !enc.is_code_word(i))
+    let hi = if !y.ascii_mode && enc == Encoding::Utf8 {
+        crate::enc::unicode::words_below_256()
     } else {
-        (0..range).all(|i| enc.is_code_word(i) || !bitset_at(&xc.bs, i))
-            && (range..SINGLE_BYTE_SIZE).all(|i| !bitset_at(&xc.bs, i))
-    }
+        [0; 4]
+    };
+    let word: BitSet = [
+        0,
+        0x03ff_0000,
+        0x87ff_fffe,
+        0x07ff_fffe,
+        hi[0],
+        hi[1],
+        hi[2],
+        hi[3],
+    ];
+    let mask = if y.not { !0u32 } else { 0 };
+    (0..BITSET_REAL_SIZE).all(|w| xc.bs[w] & (word[w] ^ mask) == 0)
 }
 
 fn cclass_exclusive(xc: &CClassNode, yc: &CClassNode) -> bool {
-    for i in 0..SINGLE_BYTE_SIZE {
-        if bitset_at(&xc.bs, i) != xc.is_not() && bitset_at(&yc.bs, i) != yc.is_not() {
-            return false;
-        }
+    if !((xc.mbuf.is_none() && !xc.is_not()) || (yc.mbuf.is_none() && !yc.is_not())) {
+        return false;
     }
-    (xc.mbuf.is_none() && !xc.is_not()) || (yc.mbuf.is_none() && !yc.is_not())
+    let xnot = if xc.is_not() { !0u32 } else { 0 };
+    let ynot = if yc.is_not() { !0u32 } else { 0 };
+    (0..BITSET_REAL_SIZE).all(|w| (xc.bs[w] ^ xnot) & (yc.bs[w] ^ ynot) == 0)
 }
 
 /// The string case of `is_exclusive`.

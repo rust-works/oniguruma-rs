@@ -2,19 +2,29 @@
 
 use alloc::vec::Vec;
 
-use super::node::{CClassNode, CodeRangeBuf, FLAG_NCCLASS_NOT};
+use super::node::{CClassNode, CodeRanges};
 use super::{opton_is_ascii_mode_ctype, ParseEnv};
 use crate::enc::{onig_is_in_code_range, Encoding, ASCII_LIMIT};
 use crate::types::*;
 
-/// `BBuf` of code ranges: `[n, from1, to1, ...]`, or null.
-pub(super) type CodeRanges = Option<CodeRangeBuf>;
-
 pub(super) fn bitset_set_range(bs: &mut BitSet, from: i32, to: i32) {
-    let mut i = from;
-    while i <= to && i < SINGLE_BYTE_SIZE as i32 {
-        bitset_set_bit(bs, i as u32);
-        i += 1;
+    if from > to || from >= SINGLE_BYTE_SIZE as i32 || to < 0 {
+        return;
+    }
+    let from = from.max(0) as u32;
+    let to = (to as u32).min(SINGLE_BYTE_SIZE - 1);
+    let w_from = (from >> 5) as usize;
+    let w_to = (to >> 5) as usize;
+    let lo_mask = !0u32 << (from & 31);
+    let hi_mask = !0u32 >> (31 - (to & 31));
+    if w_from == w_to {
+        bs[w_from] |= lo_mask & hi_mask;
+    } else {
+        bs[w_from] |= lo_mask;
+        for w in &mut bs[w_from + 1..w_to] {
+            *w = !0;
+        }
+        bs[w_to] |= hi_mask;
     }
 }
 
@@ -49,14 +59,7 @@ pub(super) fn add_code_range_to_buf(
         core::mem::swap(&mut from, &mut to);
     }
 
-    let bbuf = pbuf
-        .get_or_insert_with(|| {
-            // enough for `\s`, and so for most
-            let mut buf = Vec::with_capacity(32);
-            buf.push(0);
-            CodeRangeBuf::Owned(buf)
-        })
-        .make_mut_vec();
+    let bbuf = pbuf.get_or_init_vec();
     let n = bbuf[0] as usize;
 
     // A range past the last one is appended, which is what the searches below would come to:
@@ -129,7 +132,7 @@ struct AddInOrder<'a> {
 impl<'a> AddInOrder<'a> {
     fn new(pbuf: &'a mut CodeRanges) -> Self {
         AddInOrder {
-            done: pbuf.take().map_or_else(Vec::new, CodeRangeBuf::into_vec),
+            done: pbuf.take_vec(),
             rest: Vec::new(),
             at: 0,
             pbuf,
@@ -206,7 +209,7 @@ impl<'a> AddInOrder<'a> {
         if !self.done.is_empty() {
             self.done.extend_from_slice(&self.rest[self.at..]);
             self.done[0] = (self.done.len() / 2) as OnigCodePoint;
-            *self.pbuf = Some(CodeRangeBuf::Owned(self.done));
+            self.pbuf.set_owned(self.done);
         }
     }
 }
@@ -216,13 +219,50 @@ fn set_all_multi_byte_range(pbuf: &mut CodeRanges) -> Result<(), i32> {
 }
 
 fn not_code_range_buf(bbuf: &CodeRanges, pbuf: &mut CodeRanges) -> Result<(), i32> {
-    *pbuf = None;
-    let Some(data) = bbuf else {
+    pbuf.clear_ranges();
+    let Some(data) = bbuf.as_deref() else {
         return set_all_multi_byte_range(pbuf);
     };
     let n = data[0] as usize;
     if n == 0 {
         return set_all_multi_byte_range(pbuf);
+    }
+
+    // Fast path: when the first range starts above 0, `from - 1` cannot wrap and every output
+    // range is strictly increasing and disjoint, so build the output buffer in one allocation.
+    if data[1] > 0 {
+        let mut buf = Vec::with_capacity(1 + (n + 1) * 2);
+        buf.push(0);
+        let mut out_n = 0usize;
+        let mut pre = MBCODE_START_POS;
+        let mut to = 0;
+        for i in 0..n {
+            let from = data[1 + i * 2];
+            to = data[1 + i * 2 + 1];
+            if pre < from {
+                if out_n >= ONIG_MAX_MULTI_BYTE_RANGES_NUM as usize {
+                    return Err(ONIGERR_TOO_MANY_MULTI_BYTE_RANGES);
+                }
+                buf.extend_from_slice(&[pre, from - 1]);
+                out_n += 1;
+            }
+            if to == ALL {
+                break;
+            }
+            pre = to + 1;
+        }
+        if to < ALL {
+            if out_n >= ONIG_MAX_MULTI_BYTE_RANGES_NUM as usize {
+                return Err(ONIGERR_TOO_MANY_MULTI_BYTE_RANGES);
+            }
+            buf.extend_from_slice(&[to + 1, ALL]);
+            out_n += 1;
+        }
+        if out_n > 0 {
+            buf[0] = out_n as OnigCodePoint;
+            pbuf.set_owned(buf);
+        }
+        return Ok(());
     }
 
     let mut pre = MBCODE_START_POS;
@@ -246,13 +286,13 @@ fn not_code_range_buf(bbuf: &CodeRanges, pbuf: &mut CodeRanges) -> Result<(), i3
 }
 
 fn or_code_range_buf<'a>(
-    mut bbuf1: &'a CodeRanges,
+    mut bbuf1: &'a mut CodeRanges,
     mut not1: bool,
-    mut bbuf2: &'a CodeRanges,
+    mut bbuf2: &'a mut CodeRanges,
     mut not2: bool,
     pbuf: &mut CodeRanges,
 ) -> Result<(), i32> {
-    *pbuf = None;
+    pbuf.clear_ranges();
     if bbuf1.is_none() && bbuf2.is_none() {
         if not1 || not2 {
             return set_all_multi_byte_range(pbuf);
@@ -261,7 +301,7 @@ fn or_code_range_buf<'a>(
     }
 
     if bbuf2.is_none() {
-        core::mem::swap(&mut bbuf1, &mut bbuf2);
+        (bbuf1, bbuf2) = (bbuf2, bbuf1);
         core::mem::swap(&mut not1, &mut not2);
     }
 
@@ -269,7 +309,7 @@ fn or_code_range_buf<'a>(
         if not1 {
             return set_all_multi_byte_range(pbuf);
         } else if !not2 {
-            pbuf.clone_from(bbuf2);
+            pbuf.assign_ranges(bbuf2.take_ranges());
             return Ok(());
         } else {
             return not_code_range_buf(bbuf2, pbuf);
@@ -277,7 +317,7 @@ fn or_code_range_buf<'a>(
     }
 
     if not1 {
-        core::mem::swap(&mut bbuf1, &mut bbuf2);
+        (bbuf1, bbuf2) = (bbuf2, bbuf1);
         core::mem::swap(&mut not1, &mut not2);
     }
 
@@ -288,7 +328,7 @@ fn or_code_range_buf<'a>(
 
     if !not2 && !not1 {
         // 1 OR 2
-        pbuf.clone_from(bbuf2);
+        pbuf.assign_ranges(bbuf2.take_ranges());
     } else if !not1 {
         // 1 OR (not 2)
         not_code_range_buf(bbuf2, pbuf)?;
@@ -306,12 +346,22 @@ fn and_code_range1(
     pbuf: &mut CodeRanges,
     mut from1: OnigCodePoint,
     mut to1: OnigCodePoint,
-    data: &[OnigCodePoint],
+    ranges: &[[OnigCodePoint; 2]],
+    start: &mut usize,
 ) -> Result<(), i32> {
-    for r in data.as_chunks::<2>().0 {
-        let (from2, to2) = (r[0], r[1]);
+    while *start < ranges.len() && ranges[*start][1] < from1 {
+        *start += 1;
+    }
+    let orig_to1 = to1;
+    let mut i = *start;
+    while i < ranges.len() {
+        let (from2, to2) = (ranges[i][0], ranges[i][1]);
+        if to2 < orig_to1 {
+            *start = i + 1;
+        }
         if from2 < from1 {
             if to2 < from1 {
+                i += 1;
                 continue;
             }
             from1 = to2.wrapping_add(1);
@@ -330,6 +380,7 @@ fn and_code_range1(
         if from1 > to1 {
             break;
         }
+        i += 1;
     }
     if from1 <= to1 {
         add_code_range_to_buf(pbuf, from1, to1)?;
@@ -342,63 +393,72 @@ fn ranges_of(bbuf: &[OnigCodePoint]) -> &[OnigCodePoint] {
 }
 
 fn and_code_range_buf<'a>(
-    mut bbuf1: &'a CodeRanges,
+    mut bbuf1: &'a mut CodeRanges,
     mut not1: bool,
-    mut bbuf2: &'a CodeRanges,
+    mut bbuf2: &'a mut CodeRanges,
     mut not2: bool,
     pbuf: &mut CodeRanges,
 ) -> Result<(), i32> {
-    *pbuf = None;
+    pbuf.clear_ranges();
     if bbuf1.is_none() {
         if not1 && bbuf2.is_some() {
             // not1 != 0 -> not2 == 0
-            pbuf.clone_from(bbuf2);
+            pbuf.assign_ranges(bbuf2.take_ranges());
         }
         return Ok(());
     } else if bbuf2.is_none() {
         if not2 {
-            pbuf.clone_from(bbuf1);
+            pbuf.assign_ranges(bbuf1.take_ranges());
         }
         return Ok(());
     }
 
     if not1 {
-        core::mem::swap(&mut bbuf1, &mut bbuf2);
+        (bbuf1, bbuf2) = (bbuf2, bbuf1);
         core::mem::swap(&mut not1, &mut not2);
     }
 
-    let (Some(data1), Some(data2)) = (bbuf1, bbuf2) else {
+    let (Some(data1), Some(data2)) = (bbuf1.as_deref(), bbuf2.as_deref()) else {
         return Ok(());
     };
-    let data1 = ranges_of(data1);
-    let data2 = ranges_of(data2);
+    let r1s = ranges_of(data1).as_chunks::<2>().0;
+    let r2s = ranges_of(data2).as_chunks::<2>().0;
 
     if !not2 && !not1 {
-        // 1 AND 2
-        for r1 in data1.as_chunks::<2>().0 {
-            let (from1, to1) = (r1[0], r1[1]);
-            for r2 in data2.as_chunks::<2>().0 {
-                let (from2, to2) = (r2[0], r2[1]);
-                if from2 > to1 {
-                    break;
-                }
-                if to2 < from1 {
-                    continue;
-                }
+        // 1 AND 2: two-pointer merge of sorted disjoint ranges in O(N + M).
+        let (mut i, mut j) = (0, 0);
+        while i < r1s.len() && j < r2s.len() {
+            let (from1, to1) = (r1s[i][0], r1s[i][1]);
+            let (from2, to2) = (r2s[j][0], r2s[j][1]);
+            if to1 < from2 {
+                i += 1;
+            } else if to2 < from1 {
+                j += 1;
+            } else {
                 add_code_range_to_buf(pbuf, from1.max(from2), to1.min(to2))?;
+                if to1 < to2 {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
             }
         }
     } else if !not1 {
         // 1 AND (not 2)
-        for r1 in data1.as_chunks::<2>().0 {
-            and_code_range1(pbuf, r1[0], r1[1], data2)?;
+        let mut start = 0;
+        for r1 in r1s {
+            and_code_range1(pbuf, r1[0], r1[1], r2s, &mut start)?;
         }
     }
     Ok(())
 }
 
-pub(super) fn and_cclass(dest: &mut CClassNode, cc: &CClassNode, enc: Encoding) -> Result<(), i32> {
-    let not1 = dest.flags & FLAG_NCCLASS_NOT != 0;
+pub(super) fn and_cclass(
+    dest: &mut CClassNode,
+    cc: &mut CClassNode,
+    enc: Encoding,
+) -> Result<(), i32> {
+    let not1 = dest.is_not();
     let not2 = cc.is_not();
     let mut bsr1 = dest.bs;
     let mut bsr2 = cc.bs;
@@ -415,23 +475,27 @@ pub(super) fn and_cclass(dest: &mut CClassNode, cc: &CClassNode, enc: Encoding) 
     }
 
     if !enc.is_singlebyte() {
-        let mut pbuf = None;
+        let mut pbuf = CodeRanges::None;
         if not1 && not2 {
-            or_code_range_buf(&dest.mbuf, false, &cc.mbuf, false, &mut pbuf)?;
+            or_code_range_buf(&mut dest.mbuf, false, &mut cc.mbuf, false, &mut pbuf)?;
         } else {
-            and_code_range_buf(&dest.mbuf, not1, &cc.mbuf, not2, &mut pbuf)?;
+            and_code_range_buf(&mut dest.mbuf, not1, &mut cc.mbuf, not2, &mut pbuf)?;
             if not1 {
-                let mut tbuf = None;
+                let mut tbuf = CodeRanges::None;
                 not_code_range_buf(&pbuf, &mut tbuf)?;
                 pbuf = tbuf;
             }
         }
-        dest.mbuf = pbuf;
+        dest.mbuf.assign_ranges(pbuf);
     }
     Ok(())
 }
 
-pub(super) fn or_cclass(dest: &mut CClassNode, cc: &CClassNode, enc: Encoding) -> Result<(), i32> {
+pub(super) fn or_cclass(
+    dest: &mut CClassNode,
+    cc: &mut CClassNode,
+    enc: Encoding,
+) -> Result<(), i32> {
     let not1 = dest.is_not();
     let not2 = cc.is_not();
     let mut bsr1 = dest.bs;
@@ -449,18 +513,18 @@ pub(super) fn or_cclass(dest: &mut CClassNode, cc: &CClassNode, enc: Encoding) -
     }
 
     if !enc.is_singlebyte() {
-        let mut pbuf = None;
+        let mut pbuf = CodeRanges::None;
         if not1 && not2 {
-            and_code_range_buf(&dest.mbuf, false, &cc.mbuf, false, &mut pbuf)?;
+            and_code_range_buf(&mut dest.mbuf, false, &mut cc.mbuf, false, &mut pbuf)?;
         } else {
-            or_code_range_buf(&dest.mbuf, not1, &cc.mbuf, not2, &mut pbuf)?;
+            or_code_range_buf(&mut dest.mbuf, not1, &mut cc.mbuf, not2, &mut pbuf)?;
             if not1 {
-                let mut tbuf = None;
+                let mut tbuf = CodeRanges::None;
                 not_code_range_buf(&pbuf, &mut tbuf)?;
                 pbuf = tbuf;
             }
         }
-        dest.mbuf = pbuf;
+        dest.mbuf.assign_ranges(pbuf);
     }
     Ok(())
 }
@@ -476,33 +540,91 @@ fn add_ctype_to_cc_by_range(
     let from_of = |i: usize| mbr[1 + i * 2];
     let to_of = |i: usize| mbr[2 + i * 2];
 
+    // Fast path for standard Unicode ctypes: OR the precomputed ASCII bitset directly.
+    if !not && sb_out == 0x80 && ctype <= ONIGENC_MAX_STD_CTYPE {
+        bitset_or(
+            &mut cc.bs,
+            &crate::enc::unicode::STD_CTYPE_ASCII_BS[ctype as usize],
+        );
+        if cc.mbuf.is_none() {
+            if let Some(static_mb) = crate::enc::unicode::ctype_mb_static(ctype) {
+                cc.mbuf.set_static(static_mb);
+                return Ok(());
+            }
+            let mut i = 0;
+            while i < n && to_of(i) < 0x80 {
+                i += 1;
+            }
+            if i < n {
+                let partial = if from_of(i) < 0x80 {
+                    let p = (0x80, to_of(i));
+                    i += 1;
+                    Some(p)
+                } else {
+                    None
+                };
+                let extra = usize::from(partial.is_some()) + (n - i);
+                if extra > ONIG_MAX_MULTI_BYTE_RANGES_NUM as usize {
+                    return Err(ONIGERR_TOO_MANY_MULTI_BYTE_RANGES);
+                }
+                let mut buf = Vec::with_capacity(1 + extra * 2);
+                buf.push(extra as OnigCodePoint);
+                if let Some((from, to)) = partial {
+                    buf.extend_from_slice(&[from, to]);
+                }
+                if i < n {
+                    buf.extend_from_slice(&mbr[1 + i * 2..1 + n * 2]);
+                }
+                cc.mbuf.set_owned(buf);
+            }
+            return Ok(());
+        }
+        let mut i = 0;
+        while i < n && to_of(i) < 0x80 {
+            i += 1;
+        }
+        if i < n {
+            let mut ranges = AddInOrder::new(&mut cc.mbuf);
+            if from_of(i) < 0x80 {
+                ranges.add(0x80, to_of(i))?;
+                i += 1;
+            }
+            while i < n {
+                ranges.add(from_of(i), to_of(i))?;
+                i += 1;
+            }
+            ranges.finish();
+        }
+        return Ok(());
+    }
+
     // Fast path: empty `mbuf` and positive ctype can borrow static range tables directly,
     // or copy the `>= sb_out` tail in one allocation without incremental growth.
     if !not && cc.mbuf.is_none() {
         let mut i = 0;
         let mut partial: Option<(OnigCodePoint, OnigCodePoint)> = None;
-        'sb_end: while i < n {
-            let mut j = from_of(i);
-            while j <= to_of(i) {
-                if j >= sb_out {
-                    if j > from_of(i) {
-                        partial = Some((j, to_of(i)));
-                        i += 1;
-                    }
-                    break 'sb_end;
-                }
-                bitset_set_bit(&mut cc.bs, j);
-                j += 1;
+        while i < n {
+            let from = from_of(i);
+            let to = to_of(i);
+            if from >= sb_out {
+                break;
             }
+            if to >= sb_out {
+                bitset_set_range(&mut cc.bs, from as i32, (sb_out - 1) as i32);
+                partial = Some((sb_out, to));
+                i += 1;
+                break;
+            }
+            bitset_set_range(&mut cc.bs, from as i32, to as i32);
             i += 1;
         }
         if partial.is_none() && i == 0 && n > 0 {
-            cc.mbuf = Some(CodeRangeBuf::Static(mbr));
+            cc.mbuf.set_static(mbr);
             return Ok(());
         }
         if sb_out == 0x80 && (partial.is_some() || i < n) {
             if let Some(static_mb) = crate::enc::unicode::ctype_mb_static(ctype) {
-                cc.mbuf = Some(CodeRangeBuf::Static(static_mb));
+                cc.mbuf.set_static(static_mb);
                 return Ok(());
             }
         }
@@ -519,7 +641,7 @@ fn add_ctype_to_cc_by_range(
             if i < n {
                 buf.extend_from_slice(&mbr[1 + i * 2..1 + n * 2]);
             }
-            cc.mbuf = Some(CodeRangeBuf::Owned(buf));
+            cc.mbuf.set_owned(buf);
         }
         return Ok(());
     }
@@ -527,19 +649,19 @@ fn add_ctype_to_cc_by_range(
     let mut ranges = AddInOrder::new(&mut cc.mbuf);
     if !not {
         let mut i = 0;
-        'sb_end: while i < n {
-            let mut j = from_of(i);
-            while j <= to_of(i) {
-                if j >= sb_out {
-                    if j > from_of(i) {
-                        ranges.add(j, to_of(i))?;
-                        i += 1;
-                    }
-                    break 'sb_end;
-                }
-                bitset_set_bit(&mut cc.bs, j);
-                j += 1;
+        while i < n {
+            let from = from_of(i);
+            let to = to_of(i);
+            if from >= sb_out {
+                break;
             }
+            if to >= sb_out {
+                bitset_set_range(&mut cc.bs, from as i32, (sb_out - 1) as i32);
+                ranges.add(sb_out, to)?;
+                i += 1;
+                break;
+            }
+            bitset_set_range(&mut cc.bs, from as i32, to as i32);
             i += 1;
         }
         while i < n {
@@ -589,7 +711,15 @@ fn add_ctype_to_cc_by_range_limit(
     sb_out: OnigCodePoint,
     mbr: &[OnigCodePoint],
     limit: OnigCodePoint,
+    ctype: OnigCtype,
 ) -> Result<(), i32> {
+    if !not && sb_out == 0x80 && limit == ASCII_LIMIT && ctype <= ONIGENC_MAX_STD_CTYPE {
+        bitset_or(
+            &mut cc.bs,
+            &crate::enc::unicode::STD_CTYPE_ASCII_BS[ctype as usize],
+        );
+        return Ok(());
+    }
     let n = mbr[0] as usize;
     let from_of = |i: usize| mbr[1 + i * 2];
     let to_of = |i: usize| mbr[2 + i * 2];
@@ -707,7 +837,7 @@ impl ParseEnv<'_> {
                 return if !ascii_mode {
                     add_ctype_to_cc_by_range(cc, not, sb_out, ranges, ctype)
                 } else {
-                    add_ctype_to_cc_by_range_limit(cc, not, sb_out, ranges, ASCII_LIMIT)
+                    add_ctype_to_cc_by_range_limit(cc, not, sb_out, ranges, ASCII_LIMIT, ctype)
                 };
             }
             Err(r) if r != ONIG_NO_SUPPORT_CONFIG => return Err(r),
@@ -786,7 +916,7 @@ impl ParseEnv<'_> {
 pub fn onig_is_code_in_cc_len(elen: i32, code: OnigCodePoint, cc: &CClassNode) -> bool {
     let found = if elen > 1 || code >= SINGLE_BYTE_SIZE {
         cc.mbuf
-            .as_ref()
+            .as_deref()
             .is_some_and(|m| onig_is_in_code_range(m, code))
     } else {
         bitset_at(&cc.bs, code)
@@ -865,7 +995,7 @@ mod tests {
         let mut joined = 0;
         for i in 0..200_000 {
             let [n, m] = [random(9 + i / 5000) as usize, random(9) as usize];
-            let mut list = None;
+            let mut list = CodeRanges::None;
             for r in some(n, 1 + i % 6, &mut random) {
                 add_code_range_to_buf(&mut list, r[0], r[1]).unwrap();
             }
@@ -888,7 +1018,7 @@ mod tests {
             }
             let [a, b] = both(&list, &ranges);
             assert_eq!(a, b, "{ranges:?} to {list:?}");
-            let len = |list: &CodeRanges| list.as_ref().map_or(0, |list| list.len() / 2);
+            let len = |list: &CodeRanges| list.as_deref().map_or(0, |list| list.len() / 2);
             joined += usize::from(len(&a.1.unwrap()) < len(&list) + ranges.len());
         }
         assert!(joined > 50_000);
@@ -907,7 +1037,7 @@ mod tests {
                 if n > MOST {
                     continue;
                 }
-                let mut list = None;
+                let mut list = CodeRanges::None;
                 for r in every(n, 4, 100) {
                     add_code_range_to_buf(&mut list, r[0], r[1]).unwrap();
                 }
@@ -934,5 +1064,162 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&n| n > 10), "{seen:?}");
+    }
+
+    #[test]
+    fn bitset_set_range_matches_bit_by_bit() {
+        for from in (0..=256i32).step_by(if cfg!(miri) { 17 } else { 3 }) {
+            for to in (from - 1..=260i32).step_by(if cfg!(miri) { 19 } else { 5 }) {
+                let mut fast = BitSet::default();
+                bitset_set_range(&mut fast, from, to);
+                let mut slow = BitSet::default();
+                let mut i = from;
+                while i <= to && i < SINGLE_BYTE_SIZE as i32 {
+                    if i >= 0 {
+                        bitset_set_bit(&mut slow, i as u32);
+                    }
+                    i += 1;
+                }
+                assert_eq!(fast, slow, "{from}..={to}");
+            }
+        }
+    }
+
+    #[test]
+    fn and_and_not_code_range_match_naive_c() {
+        let naive_not = |bbuf: &CodeRanges| -> Result<CodeRanges, i32> {
+            let mut out = CodeRanges::None;
+            let Some(data) = bbuf.as_deref() else {
+                set_all_multi_byte_range(&mut out)?;
+                return Ok(out);
+            };
+            let n = data[0] as usize;
+            if n == 0 {
+                set_all_multi_byte_range(&mut out)?;
+                return Ok(out);
+            }
+            let mut pre = MBCODE_START_POS;
+            let mut to = 0;
+            for i in 0..n {
+                let from = data[1 + i * 2];
+                to = data[1 + i * 2 + 1];
+                if pre <= from.wrapping_sub(1) {
+                    add_code_range_to_buf(&mut out, pre, from.wrapping_sub(1))?;
+                }
+                if to == ALL {
+                    break;
+                }
+                pre = to + 1;
+            }
+            if to < ALL {
+                add_code_range_to_buf(&mut out, to + 1, ALL)?;
+            }
+            Ok(out)
+        };
+        let naive_and = |b1: &CodeRanges, not1: bool, b2: &CodeRanges, not2: bool| -> CodeRanges {
+            let mut out = CodeRanges::None;
+            let (mut b1, mut not1, mut b2, mut not2) = (b1, not1, b2, not2);
+            if b1.is_none() {
+                if not1 && b2.is_some() {
+                    out.assign_ranges(b2.clone());
+                }
+                return out;
+            }
+            if b2.is_none() {
+                if not2 {
+                    out.assign_ranges(b1.clone());
+                }
+                return out;
+            }
+            if not1 {
+                core::mem::swap(&mut b1, &mut b2);
+                core::mem::swap(&mut not1, &mut not2);
+            }
+            let d1 = ranges_of(b1.as_deref().unwrap()).as_chunks::<2>().0;
+            let d2 = ranges_of(b2.as_deref().unwrap()).as_chunks::<2>().0;
+            if !not1 && !not2 {
+                for r1 in d1 {
+                    for r2 in d2 {
+                        if r2[0] > r1[1] {
+                            break;
+                        }
+                        if r2[1] < r1[0] {
+                            continue;
+                        }
+                        add_code_range_to_buf(&mut out, r1[0].max(r2[0]), r1[1].min(r2[1]))
+                            .unwrap();
+                    }
+                }
+            } else if !not1 {
+                for r1 in d1 {
+                    let (mut from1, mut to1) = (r1[0], r1[1]);
+                    for r2 in d2 {
+                        let (from2, to2) = (r2[0], r2[1]);
+                        if from2 < from1 {
+                            if to2 < from1 {
+                                continue;
+                            }
+                            from1 = to2.wrapping_add(1);
+                        } else if from2 <= to1 {
+                            if to2 < to1 {
+                                if from1 <= from2.wrapping_sub(1) {
+                                    add_code_range_to_buf(&mut out, from1, from2.wrapping_sub(1))
+                                        .unwrap();
+                                }
+                                from1 = to2.wrapping_add(1);
+                            } else {
+                                to1 = from2.wrapping_sub(1);
+                            }
+                        } else {
+                            from1 = from2;
+                        }
+                        if from1 > to1 {
+                            break;
+                        }
+                    }
+                    if from1 <= to1 {
+                        add_code_range_to_buf(&mut out, from1, to1).unwrap();
+                    }
+                }
+            }
+            out
+        };
+
+        let mut x = 0x1234_5678u32;
+        let mut random = |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 4) % n
+        };
+        let iters = if cfg!(miri) { 50 } else { 5_000 };
+        for i in 0..iters {
+            let mut b1 = CodeRanges::None;
+            let mut b2 = CodeRanges::None;
+            for r in some(random(10) as usize, 1 + i % 12, &mut random) {
+                add_code_range_to_buf(&mut b1, r[0], r[1]).unwrap();
+            }
+            for r in some(random(10) as usize, 1 + (i / 3) % 12, &mut random) {
+                add_code_range_to_buf(&mut b2, r[0], r[1]).unwrap();
+            }
+            if random(8) == 0 {
+                add_code_range_to_buf(&mut b1, ALL - random(4), ALL).unwrap();
+            }
+            if random(8) == 0 {
+                add_code_range_to_buf(&mut b2, ALL - random(4), ALL).unwrap();
+            }
+            let mut got_not = CodeRanges::None;
+            assert_eq!(not_code_range_buf(&b1, &mut got_not), Ok(()));
+            assert_eq!(got_not, naive_not(&b1).unwrap(), "not {b1:?}");
+
+            for (not1, not2) in [(false, false), (false, true), (true, false)] {
+                let want = naive_and(&b1, not1, &b2, not2);
+                let mut a = b1.clone();
+                let mut b = b2.clone();
+                let mut got = CodeRanges::None;
+                and_code_range_buf(&mut a, not1, &mut b, not2, &mut got).unwrap();
+                assert_eq!(got, want, "and({not1}, {not2}) {b1:?} & {b2:?}");
+            }
+        }
     }
 }
