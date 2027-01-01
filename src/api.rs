@@ -3,10 +3,13 @@
 
 use alloc::vec::Vec;
 use core::fmt;
+use core::num::NonZeroU8;
 
 use crate::compile;
 use crate::enc::Encoding;
-use crate::error::{onig_error_code_to_format, onig_error_code_to_str};
+use crate::error::{
+    format_error_message, onig_is_error_code_needs_param, write_error_display, ERROR_PAR_INLINE_LEN,
+};
 use crate::exec::{onig_name_to_backref_number, onig_search_with_param, MatchParam, Region};
 use crate::syntax::ONIG_SYNTAX_PERL_NG;
 use crate::types::*;
@@ -17,40 +20,89 @@ pub const ONIGURUMA_VERSION: &str = "6.9.8";
 /// The span of a group as byte offsets into the subject; `None` for one that took no part.
 pub type Span = Option<(usize, usize)>;
 
+/// `par_len` value indicating 27 parameter bytes followed by `...`.
+const PAR_TRUNCATED: u8 = (ERROR_PAR_INLINE_LEN as u8) + 2;
+
 /// An Oniguruma error, from compiling a pattern or from a search that ran into a limit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Error {
     /// One of [`codes`](crate::codes), or the code of a `(*ERROR{-n})` in the pattern.
     pub code: i32,
-    /// The message `onig_error_code_to_str` writes. It is bytes because a message that quotes a
-    /// name can cut it inside a multibyte character; `Display` replaces what is not UTF-8. It is
-    /// empty if there was no memory for it, and `Display` then writes what the code stands for. In the
-    /// seven messages of the compiler that quote a name (-215 to -220 and -223), there is a `%n` in its
-    /// place then.
-    pub message: Vec<u8>,
+    /// `1..=28` is an exact parameter length (`0..=27`); `PAR_TRUNCATED` (29) means 27 bytes
+    /// followed by `...`. Stored as `NonZeroU8` so `Result<bool, Error>` keeps a niche.
+    par_len: NonZeroU8,
+    /// Leading bytes of the quoted name for parameterized errors; zero-padded beyond the length.
+    par: [u8; ERROR_PAR_INLINE_LEN],
 }
 
 impl Error {
+    #[cold]
     fn from_code(code: i32) -> Self {
         Self {
             code,
-            message: onig_error_code_to_str(code, None),
+            par_len: NonZeroU8::MIN,
+            par: [0; ERROR_PAR_INLINE_LEN],
         }
+    }
+
+    #[cold]
+    fn from_code_and_par(code: i32, raw_par: &[u8]) -> Self {
+        let mut par = [0; ERROR_PAR_INLINE_LEN];
+        if !onig_is_error_code_needs_param(code) || raw_par.is_empty() {
+            return Self {
+                code,
+                par_len: NonZeroU8::MIN,
+                par,
+            };
+        }
+        let len = raw_par.len().min(ERROR_PAR_INLINE_LEN);
+        par[..len].copy_from_slice(&raw_par[..len]);
+        let tag = if raw_par.len() > ERROR_PAR_INLINE_LEN {
+            PAR_TRUNCATED
+        } else {
+            (len as u8) + 1
+        };
+        Self {
+            code,
+            par_len: NonZeroU8::new(tag).unwrap_or(NonZeroU8::MIN),
+            par,
+        }
+    }
+
+    fn par_bytes(&self) -> &[u8] {
+        let len = if self.par_len.get() == PAR_TRUNCATED {
+            ERROR_PAR_INLINE_LEN
+        } else {
+            usize::from(self.par_len.get() - 1)
+        };
+        &self.par[..len]
+    }
+
+    fn is_par_truncated(&self) -> bool {
+        self.par_len.get() == PAR_TRUNCATED
+    }
+
+    /// The message `onig_error_code_to_str` writes, formatted on demand. It is bytes because a
+    /// message that quotes a name can cut it inside a multibyte character; `Display` replaces what
+    /// is not UTF-8. It is empty if there is no memory for it.
+    pub fn message(&self) -> Vec<u8> {
+        format_error_message(self.code, self.par_bytes(), self.is_par_truncated())
+    }
+}
+
+#[allow(clippy::missing_fields_in_debug)]
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Error")
+            .field("code", &self.code)
+            .field("message", &format_args!("{self}"))
+            .finish()
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.message.is_empty() {
-            return f.write_str(onig_error_code_to_format(self.code));
-        }
-        for chunk in self.message.utf8_chunks() {
-            f.write_str(chunk.valid())?;
-            if !chunk.invalid().is_empty() {
-                f.write_str("\u{fffd}")?;
-            }
-        }
-        Ok(())
+        write_error_display(self.code, self.par_bytes(), self.is_par_truncated(), f)
     }
 }
 
@@ -93,10 +145,7 @@ impl Regex {
             &ONIG_SYNTAX_PERL_NG,
             parse_depth_limit,
             |re| Self { re },
-            |e| Error {
-                code: e.code,
-                message: e.message(),
-            },
+            |code, _enc, par| Error::from_code_and_par(code, par),
         )
     }
 
@@ -284,4 +333,6 @@ const _: () = {
     assert_send_sync::<Regex>();
     assert_send_sync::<Scratch>();
     assert_send_sync::<Error>();
+    assert!(core::mem::size_of::<Error>() == 32);
+    assert!(core::mem::size_of::<Result<bool, Error>>() == 32);
 };

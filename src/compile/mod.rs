@@ -135,12 +135,13 @@ pub struct OnigError {
 }
 
 impl OnigError {
-    /// One that names nothing of the pattern.
-    fn new(code: i32, enc: Encoding) -> Self {
-        let par = Vec::new();
+    fn with_par(code: i32, enc: Encoding, par: &[u8]) -> Self {
         Self {
             code,
-            info: OnigErrorInfo { enc, par },
+            info: OnigErrorInfo {
+                enc,
+                par: par.to_vec(),
+            },
         }
     }
 
@@ -180,7 +181,7 @@ pub fn onig_new(
         syntax,
         parse_depth_limit,
         |re| re,
-        |e| e,
+        OnigError::with_par,
     )
 }
 
@@ -193,11 +194,11 @@ pub(crate) fn onig_new_as<R, E>(
     syntax: &'static OnigSyntaxType,
     parse_depth_limit: u32,
     ok: impl FnOnce(Regex) -> R,
-    err: impl FnOnce(OnigError) -> E,
+    err: impl FnOnce(i32, Encoding, &[u8]) -> E,
 ) -> Result<R, E> {
     match onig_reg_init(option, ONIGENC_CASE_FOLD_DEFAULT, enc, syntax) {
         Ok(mut reg) => onig_compile_as(&mut reg, pattern, parse_depth_limit, ok, err),
-        Err(code) => Err(err(OnigError::new(code, enc))),
+        Err(code) => Err(err(code, enc, &[])),
     }
 }
 
@@ -207,7 +208,13 @@ pub fn onig_compile(
     pattern: &[u8],
     parse_depth_limit: u32,
 ) -> Result<Regex, OnigError> {
-    onig_compile_as(reg, pattern, parse_depth_limit, |re| re, |e| e)
+    onig_compile_as(
+        reg,
+        pattern,
+        parse_depth_limit,
+        |re| re,
+        OnigError::with_par,
+    )
 }
 
 #[inline(always)]
@@ -216,13 +223,16 @@ fn onig_compile_as<R, E>(
     pattern: &[u8],
     parse_depth_limit: u32,
     ok: impl FnOnce(Regex) -> R,
-    err: impl FnOnce(OnigError) -> E,
+    err: impl FnOnce(i32, Encoding, &[u8]) -> E,
 ) -> Result<R, E> {
     let mut re = Program::empty(reg);
-    if let Err(e) = make_program(reg, pattern, parse_depth_limit, &mut re) {
-        return Err(err(e));
+    if let Err((code, span)) = make_program(reg, pattern, parse_depth_limit, &mut re) {
+        let par = span
+            .and_then(|(s, e)| pattern.get(s..e))
+            .unwrap_or_default();
+        return Err(err(code, reg.enc, par));
     }
-    Regex::verified(re, ok, || err(OnigError::new(ONIGERR_PARSER_BUG, reg.enc)))
+    Regex::verified(re, ok, || err(ONIGERR_PARSER_BUG, reg.enc, &[]))
 }
 
 /// All of `onig_compile` but for `verify`; `re` is empty before.
@@ -232,7 +242,7 @@ fn make_program(
     pattern: &[u8],
     parse_depth_limit: u32,
     re: &mut Program,
-) -> Result<(), OnigError> {
+) -> Result<(), (i32, Option<(usize, usize)>)> {
     let mut env = ParseEnv::new(pattern, parse_depth_limit);
     let mut c = Compiler {
         reg: &mut *reg,
@@ -244,14 +254,10 @@ fn make_program(
 
     let root = match c.parse_and_tune() {
         Ok(root) => root,
-        Err(code) => {
-            let info = env.error_info();
-            return Err(OnigError { code, info });
-        }
+        Err(code) => return Err((code, env.error)),
     };
     // C does not fill in the error string for these.
-    c.compile(root)
-        .map_err(|code| OnigError::new(code, c.reg.enc))?;
+    c.compile(root).map_err(|code| (code, None))?;
 
     re.options = reg.options;
     re.case_fold_flag = reg.case_fold_flag;
