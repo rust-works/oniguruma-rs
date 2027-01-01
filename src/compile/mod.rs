@@ -164,8 +164,6 @@ pub(crate) struct Compiler<'a, 'p> {
     pub(crate) re: &'a mut Program,
     /// `UnsetAddrList`: the index of an `OP_CALL` and the group it calls.
     pub(crate) unset_addr_list: Vec<(usize, NodeId)>,
-    /// Inline + overflow pool of scratch `OptNode`s for `optimize_nodes`.
-    opt_pool: optimize::OptPool,
     /// `fuse::HAS_*` bits recorded during codegen to skip unnecessary specialization passes.
     pub(crate) codegen_flags: u8,
 }
@@ -285,7 +283,6 @@ fn compile_program(
             },
             re: &mut *re,
             unset_addr_list: Vec::new(),
-            opt_pool: optimize::OptPool::new(),
             codegen_flags: 0,
         };
         c.compile(root)?;
@@ -666,7 +663,7 @@ mod tests {
         for (branch, last, right) in [(0, 1, true), (1, 1, false), (0, 2, false)] {
             let table = AltTable {
                 by_byte: [last; CHAR_MAP_SIZE],
-                branches: [branch, 1].map(|b| Next(b * Next::STEP)).to_vec(),
+                branches: [branch, 1].map(|b| Next(b * Next::STEP)).to_vec().into(),
             };
             let table = table.into();
             assert_eq!(accepts(&[Op::PushTable { addr: 1, table }]), right);
@@ -717,7 +714,7 @@ mod tests {
                     for other in others {
                         let mut table = AltTable {
                             by_byte: [other; CHAR_MAP_SIZE],
-                            branches: branches.clone(),
+                            branches: branches.clone().into(),
                         };
                         table.by_byte[at] = j;
                         let right = one_by_one(&table);
@@ -953,5 +950,39 @@ mod tests {
         let mut reg = onig_reg_init(0, 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG).unwrap();
         assert!(onig_compile(&mut reg, b"(*COUNT[t])(", 0).is_err());
         assert!(onig_compile(&mut reg, b"(*COUNT[t])", 0).is_ok());
+    }
+
+    #[test]
+    fn push_lazy_does_not_waste_seconds_when_not_needed() {
+        // `[a-z]*?1`: body cannot take `'1'`, so second-byte set is unnecessary and
+        // `Program::seconds` stays empty.
+        let re = onig_new(b"[a-z]*?12", 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG, 0).unwrap();
+        assert!(re.seconds.is_empty(), "seconds: {:?}", re.seconds);
+        // `.*?ab`: body CAN take `'a'`, so second-byte set IS needed.
+        let re2 = onig_new(b".*?ab", 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG, 0).unwrap();
+        assert_eq!(re2.seconds.len(), 1);
+    }
+
+    #[test]
+    fn alt_branches_inline_and_heap_both_verify() {
+        // 5 branches -> Inline
+        let re_small = onig_new(b"a|b|c|d|e", 0, Encoding::Utf8, &ONIG_SYNTAX_PERL_NG, 0).unwrap();
+        assert!(matches!(
+            re_small.ops.first(),
+            Some(Op::PushTable { table, .. }) if matches!(table.branches, AltBranches::Inline { len: 5, .. })
+        ));
+        // 15 branches -> Heap
+        let re_big = onig_new(
+            b"a|b|c|d|e|f|g|h|i|j|k|l|m|n|o",
+            0,
+            Encoding::Utf8,
+            &ONIG_SYNTAX_PERL_NG,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            re_big.ops.first(),
+            Some(Op::PushTable { table, .. }) if matches!(table.branches, AltBranches::Heap(_)) && table.branches.len() == 15
+        ));
     }
 }

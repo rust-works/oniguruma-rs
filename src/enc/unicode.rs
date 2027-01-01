@@ -111,8 +111,29 @@ const FOLDS2_START_BITS: [u64; (FOLDS2_START_LIMIT / 64) as usize] = {
     bits
 };
 
-const FOLDS2_ASCII_START: u128 =
+pub(crate) const FOLDS2_ASCII_START: u128 =
     (FOLDS2_START_BITS[0] as u128) | ((FOLDS2_START_BITS[1] as u128) << 64);
+
+/// Static multi-byte range tables for the only non-ASCII case folds of ASCII letters:
+/// `'s'` <-> `U+017F` (LATIN SMALL LETTER LONG S) and `'k'` <-> `U+212A` (KELVIN SIGN).
+pub(crate) static FOLD_S_MB: [OnigCodePoint; 3] = [1, 0x017f, 0x017f];
+pub(crate) static FOLD_K_MB: [OnigCodePoint; 3] = [1, 0x212a, 0x212a];
+pub(crate) static FOLD_SK_MB: [OnigCodePoint; 5] = [2, 0x017f, 0x017f, 0x212a, 0x212a];
+
+/// Whether an ASCII lowercase letter `c0` followed by raw byte `b1` may form a multi-char
+/// Unicode case fold (`FOLDS2`/`FOLDS3`) or overlong UTF-8 sequence.
+#[inline]
+pub(crate) fn ascii_may_multi_fold(c0: u8, b1: u8) -> bool {
+    (FOLDS2_ASCII_START & (1u128 << c0) != 0)
+        && match b1 {
+            // Non-ASCII byte may fold to ASCII (e.g. U+017F -> 's'), combine with c0,
+            // or be an overlong UTF-8 encoding of an ASCII letter.
+            b1 if b1 >= 0x80 => true,
+            b1 if c0 == b'f' => matches!(b1 | 0x20, b'f' | b'i' | b'l'),
+            b1 if c0 == b's' => matches!(b1 | 0x20, b's' | b't'),
+            _ => false,
+        }
+}
 
 #[inline]
 fn can_start_fold2(c: OnigCodePoint) -> bool {
@@ -252,33 +273,41 @@ fn apply_case_fold_multi(
     0
 }
 
-/// Applies only the ASCII-folded entries of `UNICODE_FOLDS1` (including their non-ASCII unfolds
-/// `U+017F` and `U+212A` unless `ONIGENC_CASE_FOLD_ASCII_ONLY` is set). Equivalent to
-/// `onigenc_unicode_apply_all_case_fold` for a UTF-8 character class with no multi-byte ranges.
-pub(crate) fn onigenc_unicode_apply_ascii_case_fold(
+/// Calls `f` for every code point in the same `UNICODE_FOLDS1` equivalence class as `code`
+/// (excluding `code` itself). Used to fold small UTF-8 character classes in O(1) per code point.
+pub(crate) fn unicode_fold1_equivalents(
+    code: OnigCodePoint,
     flag: OnigCaseFoldType,
-    f: &mut impl FnMut(OnigCodePoint, &[OnigCodePoint]) -> i32,
-) -> i32 {
-    let r = apply_case_fold1(flag, true, 0, FOLDS1_NORMAL_END_INDEX, f);
-    if r != 0 {
-        return r;
+    mut f: impl FnMut(OnigCodePoint),
+) {
+    if ascii_only(flag) && !is_ascii(code) {
+        return;
     }
-    apply_case_fold1(flag, true, FOLDS1_NORMAL_END_INDEX, FOLDS1_END_INDEX, f)
+    if let Some((index, 1)) = unfold_key(code) {
+        let fold = UNICODE_FOLDS1[index];
+        if !ascii_only(flag) || is_ascii(fold) {
+            f(fold);
+        }
+        for &u in unfolds(&UNICODE_FOLDS1, 1, index) {
+            if u != code && (!ascii_only(flag) || is_ascii(u)) {
+                f(u);
+            }
+        }
+    } else if let Some(index) = onigenc_unicode_fold1_key(code) {
+        for &u in unfolds(&UNICODE_FOLDS1, 1, index) {
+            if !ascii_only(flag) || is_ascii(u) {
+                f(u);
+            }
+        }
+    }
 }
 
-pub(super) fn onigenc_unicode_apply_all_case_fold(
+/// Applies only `UNICODE_FOLDS2` and `UNICODE_FOLDS3` (multi-character case folds and their
+/// mutual unfold pairs), in the exact order of `onigenc_unicode_apply_all_case_fold`.
+pub(crate) fn onigenc_unicode_apply_multi_case_fold(
     flag: OnigCaseFoldType,
     f: &mut impl FnMut(OnigCodePoint, &[OnigCodePoint]) -> i32,
 ) -> i32 {
-    // The Turkic block is between the NORMAL_END and END indexes, and is applied as the rest is.
-    let r = apply_case_fold1(flag, false, 0, FOLDS1_NORMAL_END_INDEX, f);
-    if r != 0 {
-        return r;
-    }
-    let r = apply_case_fold1(flag, false, FOLDS1_NORMAL_END_INDEX, FOLDS1_END_INDEX, f);
-    if r != 0 {
-        return r;
-    }
     if flag & INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR == 0 {
         return 0;
     }
@@ -299,6 +328,22 @@ pub(super) fn onigenc_unicode_apply_all_case_fold(
     apply_case_fold_multi(&UNICODE_FOLDS3, 3, 0, FOLDS3_NORMAL_END_INDEX, f)
 }
 
+pub(super) fn onigenc_unicode_apply_all_case_fold(
+    flag: OnigCaseFoldType,
+    f: &mut impl FnMut(OnigCodePoint, &[OnigCodePoint]) -> i32,
+) -> i32 {
+    // The Turkic block is between the NORMAL_END and END indexes, and is applied as the rest is.
+    let r = apply_case_fold1(flag, false, 0, FOLDS1_NORMAL_END_INDEX, f);
+    if r != 0 {
+        return r;
+    }
+    let r = apply_case_fold1(flag, false, FOLDS1_NORMAL_END_INDEX, FOLDS1_END_INDEX, f);
+    if r != 0 {
+        return r;
+    }
+    onigenc_unicode_apply_multi_case_fold(flag, f)
+}
+
 /// Appends to the items of `get_case_fold_codes_by_str`.
 struct Items<'a> {
     items: &'a mut CaseFoldCodeItems,
@@ -310,8 +355,8 @@ impl Items<'_> {
         let mut code = [0; 3];
         code[..N].copy_from_slice(&codes);
         self.items[self.n] = OnigCaseFoldCodeItem {
-            byte_len,
-            code_len: N,
+            byte_len: byte_len as u8,
+            code_len: N as u8,
             code,
         };
         self.n += 1;
@@ -349,15 +394,7 @@ pub(super) fn onigenc_unicode_get_case_fold_codes_by_str(
                 let c0 = b0 | 0x20;
                 let may_multi = flag & INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR != 0
                     && p + 1 < end
-                    && (FOLDS2_ASCII_START & (1u128 << c0) != 0)
-                    && match byte_at(s, p + 1) {
-                        // Non-ASCII byte may fold to ASCII (e.g. U+017F -> 's'), combine with c0,
-                        // or be an overlong UTF-8 encoding of an ASCII letter.
-                        b1 if b1 >= 0x80 => true,
-                        b1 if c0 == b'f' => matches!(b1 | 0x20, b'f' | b'i' | b'l'),
-                        b1 if c0 == b's' => matches!(b1 | 0x20, b's' | b't'),
-                        _ => false,
-                    };
+                    && ascii_may_multi_fold(c0, byte_at(s, p + 1));
                 if !may_multi {
                     items[0] = OnigCaseFoldCodeItem {
                         byte_len: 1,
@@ -602,6 +639,8 @@ impl Ranges {
             if code < from && (i == 0 || code > data[i * 2 - 1]) {
                 return false;
             }
+        } else if data.last().is_none_or(|&max| code > max) {
+            return false;
         }
         self.search(code)
     }
@@ -609,6 +648,9 @@ impl Ranges {
     /// The bytes from 0x80 on that a character of these can start with in UTF-8, as the upper half
     /// of a `BitSet`: also in a form that is longer than it has to be.
     pub(crate) fn lead_bytes(&self) -> [u32; 4] {
+        /// All 53 UTF-8 lead bytes `0xc0..=0xf4` as bits `64..=116`.
+        const ALL_UTF8_LEADS: u128 = ((1u128 << 53) - 1) << (0xc0 - 0x80);
+
         /// Characters with the same of these start with the same bytes in all forms, except that
         /// not all of them have the shorter ones. It does not go down from one to the next.
         fn block(code: OnigCodePoint) -> u32 {
@@ -633,6 +675,9 @@ impl Ranges {
                     bytes |= u128::from((2u64 << to) - (1 << from)) << (first - 0x80);
                 }
             }
+            if bytes == ALL_UTF8_LEADS {
+                break;
+            }
             // those that end in the same block add nothing
             let done = block(r[1]);
             ranges = rest;
@@ -651,9 +696,7 @@ impl Ranges {
         let (ranges, last) = self.parts();
         let n = ranges[0] as usize;
         let i = first_up_to(ranges, code);
-        if i < n {
-            last.store(i as u32, Relaxed);
-        }
+        last.store(i as u32, Relaxed);
         i < n && code >= ranges[1 + i * 2]
     }
 }
@@ -733,6 +776,34 @@ static DIGIT_MB: [OnigCodePoint; DIGIT_MB_LEN] = mb_tail(CODE_RANGES[ONIGENC_CTY
 
 const SPACE_MB_LEN: usize = mb_tail_len(CODE_RANGES[ONIGENC_CTYPE_SPACE as usize]);
 static SPACE_MB: [OnigCodePoint; SPACE_MB_LEN] = mb_tail(CODE_RANGES[ONIGENC_CTYPE_SPACE as usize]);
+
+/// Precomputed ASCII (`< 0x80`) bitsets for standard Unicode ctypes `0..=ONIGENC_MAX_STD_CTYPE`,
+/// matching the `< 0x80` prefix of `CODE_RANGES[ctype]`.
+pub(crate) const STD_CTYPE_ASCII_BS: [BitSet; ONIGENC_MAX_STD_CTYPE as usize + 1] = {
+    let mut table = [[0u32; BITSET_REAL_SIZE]; ONIGENC_MAX_STD_CTYPE as usize + 1];
+    let mut ctype = 0;
+    while ctype <= ONIGENC_MAX_STD_CTYPE as usize {
+        let mbr = CODE_RANGES[ctype];
+        let n = mbr[0] as usize;
+        let mut i = 0;
+        while i < n {
+            let from = mbr[1 + i * 2];
+            let to = mbr[2 + i * 2];
+            if from >= 0x80 {
+                break;
+            }
+            let end = if to < 0x80 { to } else { 0x7f };
+            let mut c = from;
+            while c <= end {
+                table[ctype][(c >> 5) as usize] |= 1u32 << (c & 31);
+                c += 1;
+            }
+            i += 1;
+        }
+        ctype += 1;
+    }
+    table
+};
 
 /// Static `>= 0x80` multi-byte range table for a ctype, when one is available without allocation.
 pub(crate) fn ctype_mb_static(ctype: OnigCtype) -> Option<&'static [OnigCodePoint]> {
@@ -1619,5 +1690,61 @@ mod tests {
             0,
             s.len()
         ));
+    }
+
+    #[test]
+    fn std_ctype_ascii_bs_and_fold1_equivalents_match_tables() {
+        for ctype in 0..=ONIGENC_MAX_STD_CTYPE {
+            let mbr = CODE_RANGES[ctype as usize];
+            for code in 0..128u32 {
+                assert_eq!(
+                    bitset_at(&STD_CTYPE_ASCII_BS[ctype as usize], code),
+                    onig_is_in_code_range(mbr, code),
+                    "ctype {ctype} code {code:#x}"
+                );
+            }
+            assert_eq!(STD_CTYPE_ASCII_BS[ctype as usize][4..], [0; 4]);
+        }
+
+        // Verify `unicode_fold1_equivalents` matches `apply_case_fold1` for every entry in FOLDS1.
+        let mut expected =
+            alloc::collections::BTreeMap::<u32, alloc::collections::BTreeSet<u32>>::new();
+        apply_case_fold1(0, false, 0, FOLDS1_NORMAL_END_INDEX, &mut |from, to| {
+            expected.entry(from).or_default().insert(to[0]);
+            0
+        });
+        apply_case_fold1(
+            0,
+            false,
+            FOLDS1_NORMAL_END_INDEX,
+            FOLDS1_END_INDEX,
+            &mut |from, to| {
+                expected.entry(from).or_default().insert(to[0]);
+                0
+            },
+        );
+        for (&code, want) in &expected {
+            let mut got = alloc::collections::BTreeSet::new();
+            unicode_fold1_equivalents(code, 0, |eq| {
+                got.insert(eq);
+            });
+            assert_eq!(&got, want, "fold1 equivalents for {code:#x}");
+        }
+    }
+
+    #[test]
+    fn ranges_contains_caches_past_the_end() {
+        let list = [3, 0x100, 0x1ff, 0x300, 0x3ff, 0x500, 0x5ff];
+        let ranges = Ranges::from(&list[..]);
+        // Repeated queries past the max (`0x5ff`) hit the cached `i == n` fast-reject path.
+        assert!(!ranges.contains(0x4e00));
+        assert!(!ranges.contains(0x9fff));
+        assert!(!ranges.contains(0x1f600));
+        // Transition back inside, before, and past again.
+        assert!(ranges.contains(0x5ff));
+        assert!(!ranges.contains(0x600));
+        assert!(!ranges.contains(0x0080));
+        assert!(ranges.contains(0x100));
+        assert!(!ranges.contains(u32::MAX));
     }
 }

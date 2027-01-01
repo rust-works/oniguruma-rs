@@ -36,12 +36,17 @@ fn node(out: &mut String, env: &ParseEnv, id: NodeId) {
             out.push(')');
         }
         NodeKind::CClass(cc) => {
-            write!(out, "(cc {st} {} ", cc.flags).unwrap();
+            write!(
+                out,
+                "(cc {st} {} ",
+                if cc.is_not() { FLAG_NCCLASS_NOT } else { 0 }
+            )
+            .unwrap();
             for w in &cc.bs {
                 write!(out, "{w:08x}").unwrap();
             }
             out.push(' ');
-            match &cc.mbuf {
+            match cc.mbuf.as_deref() {
                 None => out.push('-'),
                 Some(m) => {
                     write!(out, "{}", m[0]).unwrap();

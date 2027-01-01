@@ -191,19 +191,12 @@ impl Compiler<'_, '_> {
     /// `compile_length_tree`.
     pub(super) fn compile_length_tree(&mut self, node: NodeId) -> Result<i32, i32> {
         match &self.env.tree[node].kind {
-            NodeKind::List(_) => {
-                let mut len = 0i32;
-                let mut next = Some(node);
-                while let Some(n) = next {
-                    let c = self.env.tree[n].cons();
-                    len = len.wrapping_add(self.compile_length_tree(c.car)?);
-                    next = c.cdr;
-                }
-                Ok(len)
-            }
             NodeKind::String(s) => Ok(if s.s.is_empty() {
                 0
-            } else if s.flag & ND_STRING_CRUDE != 0 {
+            } else if s.flag & ND_STRING_CRUDE != 0
+                || self.reg.enc == Encoding::Ascii
+                || s.s.is_ascii()
+            {
                 1
             } else {
                 string_runs(self.reg.enc, &s.s).count() as i32
@@ -216,6 +209,7 @@ impl Compiler<'_, '_> {
             NodeKind::Quant(QuantNode { code_len, .. })
             | NodeKind::Bag(BagNode { code_len, .. })
             | NodeKind::Anchor(AnchorNode { code_len, .. })
+            | NodeKind::List(ConsAltNode { code_len, .. })
             | NodeKind::Alt(ConsAltNode { code_len, .. }) => match *code_len {
                 Some(len) => Ok(len),
                 None => self.compile_length_below(node),
@@ -227,6 +221,7 @@ impl Compiler<'_, '_> {
     /// that it depends on changes any more once operations are made.
     fn compile_length_below(&mut self, node: NodeId) -> Result<i32, i32> {
         let len = match &self.env.tree[node].kind {
+            NodeKind::List(_) => self.compile_length_list(node)?,
             NodeKind::Quant(_) => self.compile_length_quantifier(node)?,
             NodeKind::Bag(_) => self.compile_length_bag(node)?,
             NodeKind::Alt(_) => self.compile_length_alt(node),
@@ -235,9 +230,21 @@ impl Compiler<'_, '_> {
         if let NodeKind::Quant(QuantNode { code_len, .. })
         | NodeKind::Bag(BagNode { code_len, .. })
         | NodeKind::Anchor(AnchorNode { code_len, .. })
+        | NodeKind::List(ConsAltNode { code_len, .. })
         | NodeKind::Alt(ConsAltNode { code_len, .. }) = &mut self.env.tree[node].kind
         {
             *code_len = Some(len);
+        }
+        Ok(len)
+    }
+
+    fn compile_length_list(&mut self, node: NodeId) -> Result<i32, i32> {
+        let mut len = 0i32;
+        let mut next = Some(node);
+        while let Some(n) = next {
+            let c = self.env.tree[n].cons();
+            len = len.wrapping_add(self.compile_length_tree(c.car)?);
+            next = c.cdr;
         }
         Ok(len)
     }
@@ -460,16 +467,7 @@ impl Compiler<'_, '_> {
     }
 
     fn compile_alt(&mut self, node: NodeId) -> Result<(), i32> {
-        let mut len = 0i32;
-        let mut next = Some(node);
-        while let Some(n) = next {
-            let c = self.env.tree[n].cons();
-            len = len.wrapping_add(self.compile_length_tree(c.car).unwrap_or_else(|e| e));
-            if c.cdr.is_some() {
-                len = len.wrapping_add(2);
-            }
-            next = c.cdr;
-        }
+        let len = self.compile_length_tree(node)?;
         let goal = (self.re.ops.len() as i32).wrapping_add(len);
 
         let mut next = Some(node);
@@ -506,10 +504,10 @@ impl Compiler<'_, '_> {
             return;
         }
         let (s, ops) = (&sn.s, &mut self.re.ops);
-        if sn.flag & ND_STRING_CRUDE != 0 {
+        let enc = self.tuner.reg.enc;
+        if sn.flag & ND_STRING_CRUDE != 0 || enc == Encoding::Ascii || s.is_ascii() {
             add_string(ops, s, 1, s.len());
         } else {
-            let enc = self.tuner.reg.enc;
             for (start, mb_len, n) in string_runs(enc, s) {
                 add_string(ops, &s[start..], mb_len, n);
             }
@@ -521,33 +519,35 @@ impl Compiler<'_, '_> {
         let not = cc.is_not();
         let bs = cc.bs;
         let next = Next::default();
-        let op = match &cc.mbuf {
-            None if not => Op::CClassNot { bs, next },
-            None => Op::CClass { bs, next },
-            Some(m) => {
-                let mb = match m {
-                    CodeRangeBuf::Static(s) => Ranges::from_static(s),
-                    CodeRangeBuf::Owned(m) => {
-                        // mbuf->used: the count and the ranges
-                        let used = m
-                            .first()
-                            .map_or(0, |&n| (n as usize).saturating_mul(2).saturating_add(1))
-                            .min(m.len());
-                        Ranges::from(&m[..used])
-                    }
-                };
-                if bs.iter().all(|&w| w == 0) {
-                    if not {
-                        Op::CClassMbNot { mb }
-                    } else {
-                        Op::CClassMb { mb }
-                    }
-                } else if not {
-                    Op::CClassMixNot { bs, mb }
-                } else {
-                    Op::CClassMix { bs, mb, next }
-                }
+        let mb = match &cc.mbuf {
+            CodeRanges::None => {
+                self.add_op(|| Op::CClass { bs, next });
+                return;
             }
+            CodeRanges::NoneNot => {
+                self.add_op(|| Op::CClassNot { bs, next });
+                return;
+            }
+            CodeRanges::Static(s) | CodeRanges::StaticNot(s) => Ranges::from_static(s),
+            CodeRanges::Owned(m) | CodeRanges::OwnedNot(m) => {
+                // mbuf->used: the count and the ranges
+                let used = m
+                    .first()
+                    .map_or(0, |&n| (n as usize).saturating_mul(2).saturating_add(1))
+                    .min(m.len());
+                Ranges::from(&m[..used])
+            }
+        };
+        let op = if bs.iter().all(|&w| w == 0) {
+            if not {
+                Op::CClassMbNot { mb }
+            } else {
+                Op::CClassMb { mb }
+            }
+        } else if not {
+            Op::CClassMixNot { bs, mb }
+        } else {
+            Op::CClassMix { bs, mb, next }
         };
         self.add_op(|| op);
     }

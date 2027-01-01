@@ -379,8 +379,8 @@ impl Parser<'_, '_> {
                     v.state = CState::Complete;
 
                     let anode = self.prs_cc(tok, &mut p)?;
-                    let acc = self.env.tree[anode].cclass().clone();
-                    or_cclass(&mut cc, &acc, self.env.enc)?;
+                    let enc = self.env.enc;
+                    or_cclass(&mut cc, self.env.tree[anode].cclass_mut(), enc)?;
                 }
 
                 TokenSyms::CcAnd => {
@@ -390,9 +390,9 @@ impl Parser<'_, '_> {
                     and_start = true;
                     v.state = CState::Start;
 
-                    let done = core::mem::take(&mut cc);
+                    let mut done = core::mem::take(&mut cc);
                     match &mut prev_cc {
-                        Some(prev) => and_cclass(prev, &done, self.env.enc)?,
+                        Some(prev) => and_cclass(prev, &mut done, self.env.enc)?,
                         None => prev_cc = Some(done),
                     }
                 }
@@ -433,7 +433,7 @@ impl Parser<'_, '_> {
         }
 
         if let Some(mut prev) = prev_cc {
-            and_cclass(&mut prev, &cc, self.env.enc)?;
+            and_cclass(&mut prev, &mut cc, self.env.enc)?;
             cc = prev;
         }
 

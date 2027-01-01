@@ -299,34 +299,133 @@ impl Parser<'_, '_> {
 
     /// A character class, expanded for `ONIG_OPTION_IGNORECASE`.
     fn prs_cc_exp(&mut self, tok: &mut PToken, src: &mut usize) -> Result<NodeId, i32> {
-        let mut np = self.prs_cc(tok, src)?;
+        let np = self.prs_cc(tok, src)?;
         if self.env.options & ONIG_OPTION_IGNORECASE != 0 {
-            let enc = self.env.enc;
-            let flag = self.reg.case_fold_flag;
-            let mut cc = core::mem::take(self.env.tree[np].cclass_mut());
-            let mut alts = Vec::new();
-            let r = if enc == crate::enc::Encoding::Utf8 && cc.mbuf.is_none() {
-                // No multi-byte code points in `cc`: non-ASCII entries of FOLDS1/FOLDS2/FOLDS3
-                // cannot match `cc`, and the two non-ASCII unfolds of ASCII ('k'->U+212A,
-                // 's'->U+017F) do not appear in non-ASCII FOLDS1/FOLDS2/FOLDS3.
-                crate::enc::unicode::onigenc_unicode_apply_ascii_case_fold(flag, &mut |from, to| {
+            return self.apply_cc_case_fold(np);
+        }
+        Ok(np)
+    }
+
+    /// Expands `cc` node `np` for `ONIG_OPTION_IGNORECASE`.
+    #[inline(never)]
+    fn apply_cc_case_fold(&mut self, mut np: NodeId) -> Result<NodeId, i32> {
+        const ASCII_ALPHA_MASK: u32 = 0x07ff_fffe;
+        const BIT_K: u32 = 1 << (b'k' & 31);
+        const BIT_S: u32 = 1 << (b's' & 31);
+
+        let enc = self.env.enc;
+        let flag = self.reg.case_fold_flag;
+        if enc == crate::enc::Encoding::Ascii {
+            let cc = self.env.tree[np].cclass_mut();
+            let alpha = (cc.bs[2] | cc.bs[3]) & ASCII_ALPHA_MASK;
+            cc.bs[2] |= alpha;
+            cc.bs[3] |= alpha;
+            return Ok(np);
+        }
+
+        // UTF-8 with no multi-byte ranges (positive or negative): fold ASCII in 3 bitwise ops
+        // and attach the static U+017F / U+212A range table without heap allocation.
+        if self.env.tree[np].cclass().mbuf.is_none() {
+            let cc = self.env.tree[np].cclass_mut();
+            let alpha = (cc.bs[2] | cc.bs[3]) & ASCII_ALPHA_MASK;
+            cc.bs[2] |= alpha;
+            cc.bs[3] |= alpha;
+            if flag & ONIGENC_CASE_FOLD_ASCII_ONLY == 0 {
+                match (alpha & BIT_S != 0, alpha & BIT_K != 0) {
+                    (true, true) => cc.mbuf.set_static(&crate::enc::unicode::FOLD_SK_MB),
+                    (true, false) => cc.mbuf.set_static(&crate::enc::unicode::FOLD_S_MB),
+                    (false, true) => cc.mbuf.set_static(&crate::enc::unicode::FOLD_K_MB),
+                    (false, false) => {}
+                }
+            }
+            return Ok(np);
+        }
+
+        // UTF-8 ASCII-only without multi-char folds: only ASCII <-> ASCII folds apply.
+        if flag & ONIGENC_CASE_FOLD_ASCII_ONLY != 0
+            && flag & INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR == 0
+        {
+            let cc = self.env.tree[np].cclass_mut();
+            let alpha = (cc.bs[2] | cc.bs[3]) & ASCII_ALPHA_MASK;
+            cc.bs[2] |= alpha;
+            cc.bs[3] |= alpha;
+            return Ok(np);
+        }
+
+        let mut cc = core::mem::take(self.env.tree[np].cclass_mut());
+        let mut alts = Vec::new();
+
+        // Small multi-byte class (<= 128 non-ASCII code points): fold ASCII via bitmask,
+        // fold FOLDS1 via O(1) gperf per code point, and only scan FOLDS2/FOLDS3 when `mbuf`
+        // overlaps [0x00df, 0xfb17].
+        let mut small_codes = [0 as OnigCodePoint; 128];
+        let mut small_len = 0usize;
+        let mut is_small = true;
+        let mut overlaps_multi = false;
+        if let Some(ranges) = cc.mbuf.as_deref() {
+            let n = ranges[0] as usize;
+            'count: for r in ranges[1..1 + n * 2].as_chunks::<2>().0 {
+                let from = r[0].max(0x80);
+                let to = r[1];
+                if from <= to {
+                    if from <= 0xfb17 && to >= 0x00df {
+                        overlaps_multi = true;
+                    }
+                    let count = u64::from(to - from) + 1;
+                    if (small_len as u64).saturating_add(count) > 128 {
+                        is_small = false;
+                        break 'count;
+                    }
+                    for c in from..=to {
+                        small_codes[small_len] = c;
+                        small_len += 1;
+                    }
+                }
+            }
+        }
+
+        let r = if is_small {
+            let alpha = (cc.bs[2] | cc.bs[3]) & ASCII_ALPHA_MASK;
+            cc.bs[2] |= alpha;
+            cc.bs[3] |= alpha;
+            if flag & ONIGENC_CASE_FOLD_ASCII_ONLY == 0 {
+                if alpha & BIT_S != 0 {
+                    cclass::add_code_into_cc(&mut cc, 0x017f, enc);
+                }
+                if alpha & BIT_K != 0 {
+                    cclass::add_code_into_cc(&mut cc, 0x212a, enc);
+                }
+            }
+            for &c in &small_codes[..small_len] {
+                crate::enc::unicode::unicode_fold1_equivalents(c, flag, |eq| {
+                    if (0x00df..=0xfb17).contains(&eq) {
+                        overlaps_multi = true;
+                    }
+                    cclass::add_code_into_cc(&mut cc, eq, enc);
+                });
+            }
+            if overlaps_multi && flag & INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR != 0 {
+                crate::enc::unicode::onigenc_unicode_apply_multi_case_fold(flag, &mut |from, to| {
                     self.i_apply_case_fold(&mut cc, &mut alts, from, to);
                     0
                 })
             } else {
-                enc.apply_all_case_fold(flag, |from, to| {
-                    self.i_apply_case_fold(&mut cc, &mut alts, from, to);
-                    0
-                })
-            };
-            *self.env.tree[np].cclass_mut() = cc;
-            if r != 0 {
-                return Err(r);
+                0
             }
-            if !alts.is_empty() {
-                alts.insert(0, np);
-                np = self.env.tree.make_alt(&alts);
-            }
+        } else {
+            enc.apply_all_case_fold(flag, |from, to| {
+                self.i_apply_case_fold(&mut cc, &mut alts, from, to);
+                0
+            })
+        };
+
+        *self.env.tree[np].cclass_mut() = cc;
+        if r != 0 {
+            return Err(r);
+        }
+        if !alts.is_empty() {
+            alts.insert(0, np);
+            np = self.env.tree.make_alt(&alts);
         }
         Ok(np)
     }
@@ -682,13 +781,31 @@ impl Parser<'_, '_> {
         } else {
             3
         };
+        let is_utf8 = self.env.enc == crate::enc::Encoding::Utf8;
         let scan_plain = |s: &[u8], mut p: usize| -> usize {
             while p < s.len() {
                 let b = s[p];
-                if b >= 128 || PLAIN_BYTE[usize::from(b)] & mask == 0 {
-                    break;
+                if b < 128 {
+                    if PLAIN_BYTE[usize::from(b)] & mask == 0 {
+                        break;
+                    }
+                    p += 1;
+                } else if !is_utf8 {
+                    p += 1;
+                } else {
+                    // Break on 0xc0/0xc1/0xe0/0xf0 (and >= 0xf5) so overlong UTF-8 sequences
+                    // that decode to ASCII metacharacters still go through `fetch_token`.
+                    let step = match b {
+                        0xc2..=0xdf => 2,
+                        0xe1..=0xef => 3,
+                        0xf1..=0xf4 => 4,
+                        _ => break,
+                    };
+                    if p + step > s.len() {
+                        break;
+                    }
+                    p += step;
                 }
-                p += 1;
             }
             p
         };
