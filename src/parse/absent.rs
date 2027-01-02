@@ -11,11 +11,13 @@ impl Parser<'_, '_> {
         let tree = &mut self.env.tree;
         let boundary = tree.node_new_anchor_with_options(ANCR_NO_TEXT_SEGMENT_BOUNDARY, options);
         let any = tree.node_new_true_anychar();
-        let body = tree.make_list(&[boundary, any]);
+        let any_cell = tree.onig_node_new_list(any, None);
+        let body = tree.onig_node_new_list(boundary, Some(any_cell));
         let repeat = tree.node_new_quantifier(0, INFINITE_REPEAT, true);
         tree[repeat].set_body(Some(body));
         let first = tree.node_new_true_anychar();
-        let list = tree.make_list(&[first, repeat]);
+        let repeat_cell = tree.onig_node_new_list(repeat, None);
+        let list = tree.onig_node_new_list(first, Some(repeat_cell));
         tree.node_new_stop_backtrack(Some(list))
     }
 

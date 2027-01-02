@@ -85,6 +85,10 @@ pub enum CodeRanges {
     #[default]
     None,
     NoneNot,
+    /// Up to 2 code-point ranges `[n, from1, to1, from2, to2]` stored inline without heap
+    /// allocation.
+    Inline([OnigCodePoint; 5]),
+    InlineNot([OnigCodePoint; 5]),
     Static(&'static [OnigCodePoint]),
     StaticNot(&'static [OnigCodePoint]),
     Owned(Vec<OnigCodePoint>),
@@ -104,7 +108,10 @@ impl CodeRanges {
 
     #[inline]
     pub fn is_not(&self) -> bool {
-        matches!(self, Self::NoneNot | Self::StaticNot(_) | Self::OwnedNot(_))
+        matches!(
+            self,
+            Self::NoneNot | Self::InlineNot(_) | Self::StaticNot(_) | Self::OwnedNot(_)
+        )
     }
 
     #[inline]
@@ -115,6 +122,8 @@ impl CodeRanges {
         *self = match core::mem::take(self) {
             Self::None => Self::NoneNot,
             Self::NoneNot => Self::None,
+            Self::Inline(r) => Self::InlineNot(r),
+            Self::InlineNot(r) => Self::Inline(r),
             Self::Static(s) => Self::StaticNot(s),
             Self::StaticNot(s) => Self::Static(s),
             Self::Owned(v) => Self::OwnedNot(v),
@@ -126,6 +135,7 @@ impl CodeRanges {
     pub fn as_deref(&self) -> Option<&[OnigCodePoint]> {
         match self {
             Self::None | Self::NoneNot => None,
+            Self::Inline(r) | Self::InlineNot(r) => Some(&r[..1 + (r[0] as usize) * 2]),
             Self::Static(s) | Self::StaticNot(s) => Some(s),
             Self::Owned(v) | Self::OwnedNot(v) => Some(v),
         }
@@ -170,6 +180,13 @@ impl CodeRanges {
                     Self::None
                 }
             }
+            Self::Inline(r) | Self::InlineNot(r) => {
+                if not {
+                    Self::InlineNot(r)
+                } else {
+                    Self::Inline(r)
+                }
+            }
             Self::Static(s) | Self::StaticNot(s) => {
                 if not {
                     Self::StaticNot(s)
@@ -194,6 +211,7 @@ impl CodeRanges {
         let old = core::mem::replace(self, if not { Self::NoneNot } else { Self::None });
         match old {
             Self::None | Self::NoneNot => Self::None,
+            Self::Inline(r) | Self::InlineNot(r) => Self::Inline(r),
             Self::Static(s) | Self::StaticNot(s) => Self::Static(s),
             Self::Owned(v) | Self::OwnedNot(v) => Self::Owned(v),
         }
@@ -204,6 +222,7 @@ impl CodeRanges {
     pub(crate) fn take_vec(&mut self) -> Vec<OnigCodePoint> {
         match self.take_ranges() {
             Self::None | Self::NoneNot => Vec::new(),
+            Self::Inline(r) | Self::InlineNot(r) => r[..1 + (r[0] as usize) * 2].to_vec(),
             Self::Static(s) | Self::StaticNot(s) => s.to_vec(),
             Self::Owned(v) | Self::OwnedNot(v) => v,
         }
@@ -226,6 +245,26 @@ impl CodeRanges {
             Self::NoneNot => {
                 let mut buf = Vec::with_capacity(32);
                 buf.push(0);
+                *self = Self::OwnedNot(buf);
+                match self {
+                    Self::OwnedNot(v) => v,
+                    _ => unreachable!(),
+                }
+            }
+            Self::Inline(r) => {
+                let used = 1 + (r[0] as usize) * 2;
+                let mut buf = Vec::with_capacity(32);
+                buf.extend_from_slice(&r[..used]);
+                *self = Self::Owned(buf);
+                match self {
+                    Self::Owned(v) => v,
+                    _ => unreachable!(),
+                }
+            }
+            Self::InlineNot(r) => {
+                let used = 1 + (r[0] as usize) * 2;
+                let mut buf = Vec::with_capacity(32);
+                buf.extend_from_slice(&r[..used]);
                 *self = Self::OwnedNot(buf);
                 match self {
                     Self::OwnedNot(v) => v,
@@ -561,6 +600,9 @@ pub struct Tree {
     /// Clamped initial capacity hint reserved lazily on the first `Tree::add` so early parse
     /// errors allocate nothing while valid patterns avoid early reallocations.
     pub(super) init_cap: u8,
+    /// Estimated extra bytecode ops from multi-op nodes (quantifiers, if-else, lookarounds),
+    /// used to size `Program::ops` without reallocating.
+    pub extra_ops: u32,
 }
 
 impl Index<NodeId> for Tree {

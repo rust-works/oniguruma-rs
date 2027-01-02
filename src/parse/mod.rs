@@ -33,6 +33,7 @@ pub use node::*;
 pub const PE_FLAG_HAS_CALL_ZERO: u32 = 1 << 0;
 pub const PE_FLAG_HAS_WHOLE_OPTIONS: u32 = 1 << 1;
 pub const PE_FLAG_HAS_ABSENT_STOPPER: u32 = 1 << 2;
+pub const PE_FLAG_HAS_EMPTY_REPEAT: u32 = 1 << 3;
 
 /// `MaxCaptureNum`.
 const MAX_CAPTURE_NUM: i32 = 32767;
@@ -204,6 +205,9 @@ impl MemEnvs {
         if self.len < SCANENV_MEMENV_SIZE {
             self.inline[self.len] = val;
         } else {
+            if self.overflow.is_empty() {
+                self.overflow.reserve(16);
+            }
             self.overflow.push(val);
         }
         self.len += 1;
@@ -285,11 +289,7 @@ impl<'p> ParseEnv<'p> {
             },
             flags: 0,
             // Allocated lazily on first node so early parse errors do 0 node allocations.
-            tree: Tree {
-                nodes: Vec::new(),
-                may_reduce: false,
-                init_cap: 0,
-            },
+            tree: Tree::default(),
         }
     }
 

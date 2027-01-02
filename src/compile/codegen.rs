@@ -132,37 +132,52 @@ impl Compiler<'_, '_> {
     // `Op` that a function makes has its own place in its frame, and those that compile a body
     // recurse.
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn add_push(&mut self, addr: i32) {
         self.codegen_flags |= HAS_SPECIALIZABLE;
         self.add_op(|| Op::Push { addr });
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn add_jump(&mut self, addr: i32) {
-        self.codegen_flags |= HAS_JUMP;
+        if self.re.ops.last().is_some_and(|op| {
+            matches!(
+                op,
+                Op::Str1 { .. }
+                    | Op::Str2 { .. }
+                    | Op::Str { .. }
+                    | Op::CClass { .. }
+                    | Op::CClassNot { .. }
+                    | Op::CClassMix { .. }
+                    | Op::Word { .. }
+                    | Op::MemEnd { .. }
+                    | Op::MemEndPush { .. }
+            )
+        }) {
+            self.codegen_flags |= HAS_JUMP;
+        }
         self.add_op(|| Op::Jump { addr });
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn add_pop(&mut self) {
         self.codegen_flags |= HAS_POP;
         self.add_op(|| Op::Pop);
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn add_mark(&mut self, id: i32, save_pos: bool) {
         self.add_op(|| Op::Mark { id, save_pos });
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn add_cut_to_mark(&mut self, id: i32, restore_pos: bool) {
         self.add_op(|| Op::CutToMark { id, restore_pos });
     }
 
     /// The push of a greedy loop, which may look at the first byte of the body or of what
     /// follows the loop.
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn add_loop_push(
         &mut self,
         addr: i32,
@@ -528,6 +543,7 @@ impl Compiler<'_, '_> {
                 self.add_op(|| Op::CClassNot { bs, next });
                 return;
             }
+            CodeRanges::Inline(r) | CodeRanges::InlineNot(r) => Ranges::from_inline(*r),
             CodeRanges::Static(s) | CodeRanges::StaticNot(s) => Ranges::from_static(s),
             CodeRanges::Owned(m) | CodeRanges::OwnedNot(m) => {
                 // mbuf->used: the count and the ranges
@@ -652,7 +668,9 @@ impl Compiler<'_, '_> {
         }
 
         self.compile_tree(body)?;
-        self.add_empty_check_end(node, mem);
+        if emptiness != BodyEmptyType::IsNotEmpty {
+            self.add_empty_check_end(node, mem);
+        }
         Ok(())
     }
 
@@ -906,7 +924,13 @@ impl Compiler<'_, '_> {
 
             self.add_push(len.wrapping_add(3));
             self.compile_tree(body)?;
-            self.add_pop();
+            // A 1-op `takes_one` possessive loop `[Push, body, Pop, Jump(-3)]` is fused into
+            // `PushPopLoop` and does not need `HAS_POP` scanning in `Program::specialize`.
+            if len == 1 && self.re.ops.last().is_some_and(super::fuse::takes_one) {
+                self.add_op(|| Op::Pop);
+            } else {
+                self.add_pop();
+            }
             self.add_jump(len.wrapping_add(2).wrapping_neg());
         } else {
             let body = self.body(node)?;
