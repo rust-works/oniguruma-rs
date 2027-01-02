@@ -31,6 +31,10 @@ const ASCII_WORD: [u32; 4] = [0, 0x03ff_0000, 0x87ff_fffe, 0x07ff_fffe];
 /// How many entries the way that `other` of `Op::PushSet` is about can push before it fails.
 pub(crate) const OTHER_ROOM: u16 = 3;
 
+/// Maximum `Follow::room` for nested loops propagated by `push_deep` (`only_light` fits
+/// `room + 2` into `u8`).
+const MOST_ROOM_DEEP: u16 = 250;
+
 /// The set of `c` alone. Made as a whole: it is mostly read at once, and a processor lets a read of
 /// all wait for a write to a part of it just before.
 pub(super) fn only(c: u8) -> BitSet {
@@ -184,6 +188,7 @@ impl Program {
                     })
             });
         let mut seconds_full = false;
+        let mut is_deep = false;
         for i in 0..self.ops.len() {
             match self.ops[i] {
                 Op::PushOrJumpExact1 { addr, c } => {
@@ -254,6 +259,7 @@ impl Program {
                         }
                     }
                     let Some(op) = self.push_and_more(i, addr, has_pop) else {
+                        is_deep |= self.inner_loop(i).is_some();
                         continue;
                     };
                     let is_push_loop = matches!(op, Op::PushLoop { .. });
@@ -304,6 +310,62 @@ impl Program {
                 _ => {}
             }
         }
+        if is_deep {
+            self.push_deep(has_pop);
+        }
+    }
+
+    /// Loops over what starts with another such loop, deeper than `first` looks: what comes next
+    /// in each is what comes next in the one inside it.
+    fn push_deep(&mut self, has_pop: bool) {
+        for i in (0..self.ops.len()).rev() {
+            if let Op::Push { addr } = self.ops[i] {
+                if let Some(op) = self.push_around(i, addr, has_pop) {
+                    self.ops[i] = op;
+                }
+            }
+        }
+    }
+
+    /// Where the body of a loop goes on, if the `Push` at `i` is that of one whose body, or the
+    /// group that it is, starts with a loop: past the `Push` of that.
+    fn inner_loop(&self, i: usize) -> Option<usize> {
+        let at = i + 1 + usize::from(matches!(self.ops.get(i + 1)?, Op::MemStartPush { .. }));
+        match *self.ops.get(at)? {
+            Op::Jump { addr } => target(at, addr, self.ops.len()),
+            _ => None,
+        }
+    }
+
+    /// What to make of the `Push` at `i`, if what comes after it is known from the one inside.
+    fn push_around(&self, i: usize, addr: i32, has_pop: bool) -> Option<Op> {
+        let inner = self.inner_loop(i)?.checked_sub(1)?;
+        let (Op::PushMem { first, .. } | Op::PushSet { first, .. }) = *self.ops.get(inner)? else {
+            return None;
+        };
+        let other = self.other_byte(i, addr, has_pop);
+        // `first` counts the entry of a `Push` already (the inner `Jump` skips the inner `Push`).
+        Some(match self.ops[i + 1] {
+            Op::MemStartPush { .. } if first.room >= MOST_ROOM_DEEP => return None,
+            Op::MemStartPush { num } => Op::PushMem {
+                addr,
+                num,
+                first: Follow {
+                    room: first.room + 1,
+                    ..first
+                },
+                other,
+            },
+            _ => Op::PushSet { addr, first, other },
+        })
+    }
+
+    /// The sole byte that can start the exit branch of a `Push` at `i`, if no `Pop` requires its
+    /// stack entry to remain present.
+    fn other_byte(&self, i: usize, addr: i32, has_pop: bool) -> Option<u8> {
+        target(i, addr, self.ops.len())
+            .filter(|_| !has_pop)
+            .and_then(|to| self.only_byte(to))
     }
 
     /// Finds `Follow::then` for a single loop operation at `i`.
@@ -628,9 +690,7 @@ impl Program {
         }
         first.room += 1;
         // `Pop` takes the last entry off, and that has to be there
-        let other = target(i, addr, self.ops.len())
-            .filter(|_| !has_pop)
-            .and_then(|to| self.only_byte(to));
+        let other = self.other_byte(i, addr, has_pop);
         if let Op::MemStartPush { num } = *body {
             return Some(Op::PushMem {
                 addr,
