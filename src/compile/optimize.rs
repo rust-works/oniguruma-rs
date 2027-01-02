@@ -1495,6 +1495,18 @@ impl TeddyBranches {
         (start..self.len).all(|i| self.get(i).is_done())
     }
 
+    /// Grows with every change to the branches in `start..`: bytes, stops and branches are only ever
+    /// added.
+    #[inline]
+    fn progress(&self, start: usize) -> usize {
+        (start..self.len)
+            .map(|i| {
+                let b = self.get(i);
+                1 + usize::from(b.len) + usize::from(b.stopped)
+            })
+            .sum()
+    }
+
     /// Marks all unfinished branches in `start..` as stopped, returning `false` immediately if any
     /// unfinished branch has fewer than 2 prefix bytes (which guarantees `min_len < 2`).
     #[inline]
@@ -1742,9 +1754,15 @@ fn collect_teddy_prefixes(
                 if branches.all_done(start) {
                     break;
                 }
+                let before = branches.progress(start);
                 if !collect_teddy_prefixes(tree, body, enc, ignorecase, branches, start, depth + 1)
                 {
                     return false;
+                }
+                // A body that adds nothing (`()`) adds nothing the next time either. Nested, such
+                // repeats would take 3 times as long for each level.
+                if branches.progress(start) == before {
+                    break;
                 }
             }
             if q.lower > 3 || q.upper != q.lower {
