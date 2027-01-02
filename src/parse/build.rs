@@ -4,7 +4,7 @@ use crate::bytes::Bytes;
 
 use super::node::*;
 use super::{opton_is_ascii_mode_ctype, ParseEnv};
-use crate::enc::{onigenc_get_prev_char_head, Encoding, ONIGENC_CODE_TO_MBC_MAXLEN};
+use crate::enc::{onigenc_get_prev_char_head, Encoding};
 use crate::types::*;
 
 impl Tree {
@@ -54,6 +54,7 @@ impl Tree {
     }
 
     pub fn onig_node_new_alt(&mut self, left: NodeId, right: Option<NodeId>) -> NodeId {
+        self.extra_ops = self.extra_ops.saturating_add(2);
         self.add(|| {
             NodeKind::Alt(ConsAltNode {
                 car: left,
@@ -84,6 +85,12 @@ impl Tree {
     }
 
     pub(super) fn node_new_anchor(&mut self, anchor_type: u32) -> NodeId {
+        if anchor_type
+            & (ANCR_PREC_READ | ANCR_PREC_READ_NOT | ANCR_LOOK_BEHIND | ANCR_LOOK_BEHIND_NOT)
+            != 0
+        {
+            self.extra_ops = self.extra_ops.saturating_add(6);
+        }
         self.add(|| {
             NodeKind::Anchor(AnchorNode {
                 body: None,
@@ -121,6 +128,7 @@ impl Tree {
         upper: i32,
         by_number: bool,
     ) -> NodeId {
+        self.extra_ops = self.extra_ops.saturating_add(4);
         let node = self.add(|| {
             NodeKind::Quant(QuantNode {
                 body: None,
@@ -157,6 +165,7 @@ impl Tree {
     }
 
     pub(super) fn node_new_stop_backtrack(&mut self, body: Option<NodeId>) -> NodeId {
+        self.extra_ops = self.extra_ops.saturating_add(2);
         let node = self.onig_node_new_bag(BagType::StopBacktrack);
         self[node].set_body(body);
         node
@@ -168,6 +177,7 @@ impl Tree {
         then: Option<NodeId>,
         els: Option<NodeId>,
     ) -> NodeId {
+        self.extra_ops = self.extra_ops.saturating_add(6);
         let n = self.onig_node_new_bag(BagType::IfElse { then, els });
         self[n].set_body(Some(cond));
         n
@@ -422,35 +432,19 @@ impl ParseEnv<'_> {
     }
 
     pub(super) fn node_new_general_newline(&mut self) -> Result<NodeId, i32> {
-        let mut buf = [0u8; ONIGENC_CODE_TO_MBC_MAXLEN * 2];
-        let dlen = self.enc.code_to_mbc(0x0d, &mut buf);
-        if dlen < 0 {
-            return Err(dlen);
-        }
-        let dlen = dlen as usize;
-        let alen = self.enc.code_to_mbc(0x0a, &mut buf[dlen..]);
-        if alen < 0 {
-            return Err(alen);
-        }
+        static GENERAL_NEWLINE_MB: [OnigCodePoint; 5] = [2, 0x85, 0x85, 0x2028, 0x2029];
 
-        let crnl = self
-            .tree
-            .node_new_str_crude(&buf[..dlen + alen as usize], ONIG_OPTION_NONE);
-        let ncc = self.tree.node_new_cclass();
+        // Valid ASCII `\r\n` inside `IfElse` condition: never adjacent to another string in a
+        // `List`, so `may_reduce` does not need to be set.
+        let crnl = self.tree.onig_node_new_str(b"\r\n");
+        self.tree[crnl].str_mut().flag |= ND_STRING_CRUDE;
         let mut cc = CClassNode::default();
-        if dlen == 1 {
-            super::cclass::bitset_set_range(&mut cc.bs, 0x0a, 0x0d);
-        } else {
-            self.add_code_range(&mut cc.mbuf, 0x0a, 0x0d)
-                .map_err(|_| ONIGERR_MEMORY)?;
-        }
+        // Code points 0x0a..=0x0d (`\n`, `\x0b`, `\x0c`, `\r`).
+        cc.bs[0] = 0b1111 << 0x0a;
         if self.enc.is_unicode_encoding() {
-            self.add_code_range(&mut cc.mbuf, 0x85, 0x85)
-                .map_err(|_| ONIGERR_MEMORY)?;
-            self.add_code_range(&mut cc.mbuf, 0x2028, 0x2029)
-                .map_err(|_| ONIGERR_MEMORY)?;
+            cc.mbuf.set_static(&GENERAL_NEWLINE_MB);
         }
-        *self.tree[ncc].cclass_mut() = cc;
+        let ncc = self.tree.add(|| NodeKind::CClass(cc));
 
         Ok(self.tree.node_new_bag_if_else(crnl, None, Some(ncc)))
     }

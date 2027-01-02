@@ -209,24 +209,24 @@ pub(super) struct OptNode {
     map: OptMap,
 }
 
-/// Inline `[OptNode; 2]` + overflow `Vec<OptNode>` pool used during `set_optimize_info_from_tree`.
-/// Recursive `optimize_*` functions pass `usize` slot indices instead of holding `OptNode`s on
-/// the call stack, avoiding both stack bloat and heap allocations for shallow trees.
-const OPT_POOL_INLINE: usize = 2;
-
+/// Pool used during `set_optimize_info_from_tree`: slot 0 is the caller's `&mut OptNode`
+/// (avoiding a 256-byte return copy), slot 1 is initialized lazily (so shallow `Quant(leaf)`
+/// roots never zero a second `OptNode`), and deeper slots spill to `overflow`.
 #[derive(Debug)]
-struct OptPool {
-    inline: [OptNode; OPT_POOL_INLINE],
+struct OptPool<'r> {
+    root: &'r mut OptNode,
+    scratch: Option<OptNode>,
     overflow: Vec<OptNode>,
     used: usize,
 }
 
-impl OptPool {
-    fn new() -> Self {
+impl<'r> OptPool<'r> {
+    fn new(root: &'r mut OptNode) -> Self {
         Self {
-            inline: [OptNode::default(); OPT_POOL_INLINE],
+            root,
+            scratch: None,
             overflow: Vec::new(),
-            used: 0,
+            used: 1,
         }
     }
 
@@ -234,7 +234,11 @@ impl OptPool {
     fn push(&mut self) -> usize {
         let idx = self.used;
         self.used += 1;
-        if idx >= OPT_POOL_INLINE && idx - OPT_POOL_INLINE >= self.overflow.len() {
+        if idx == 1 {
+            if self.scratch.is_none() {
+                self.scratch = Some(OptNode::default());
+            }
+        } else if idx - 2 >= self.overflow.len() {
             self.grow_overflow();
         }
         idx
@@ -253,19 +257,19 @@ impl OptPool {
 
     #[inline]
     fn get(&self, idx: usize) -> &OptNode {
-        if idx < OPT_POOL_INLINE {
-            &self.inline[idx]
-        } else {
-            &self.overflow[idx - OPT_POOL_INLINE]
+        match idx {
+            0 => self.root,
+            1 => self.scratch.as_ref().expect("scratch initialized on push"),
+            _ => &self.overflow[idx - 2],
         }
     }
 
     #[inline]
     fn get_mut(&mut self, idx: usize) -> &mut OptNode {
-        if idx < OPT_POOL_INLINE {
-            &mut self.inline[idx]
-        } else {
-            &mut self.overflow[idx - OPT_POOL_INLINE]
+        match idx {
+            0 => self.root,
+            1 => self.scratch.as_mut().expect("scratch initialized on push"),
+            _ => &mut self.overflow[idx - 2],
         }
     }
 
@@ -273,29 +277,35 @@ impl OptPool {
     #[inline]
     fn pair_mut(&mut self, a: usize, b: usize) -> (&mut OptNode, &mut OptNode) {
         debug_assert!(a < b);
-        if b < OPT_POOL_INLINE {
-            let (left, right) = self.inline.split_at_mut(b);
-            (&mut left[a], &mut right[0])
-        } else if a < OPT_POOL_INLINE {
-            (&mut self.inline[a], &mut self.overflow[b - OPT_POOL_INLINE])
-        } else {
-            let (left, right) = self.overflow.split_at_mut(b - OPT_POOL_INLINE);
-            (&mut left[a - OPT_POOL_INLINE], &mut right[0])
+        match (a, b) {
+            (0, 1) => (
+                self.root,
+                self.scratch.as_mut().expect("scratch initialized on push"),
+            ),
+            (0, b) => (self.root, &mut self.overflow[b - 2]),
+            (1, b) => (
+                self.scratch.as_mut().expect("scratch initialized on push"),
+                &mut self.overflow[b - 2],
+            ),
+            (a, b) => {
+                let (left, right) = self.overflow.split_at_mut(b - 2);
+                (&mut left[a - 2], &mut right[0])
+            }
         }
     }
 }
 
 /// Scratch context for `optimize_nodes` so `OptPool` does not live on [`Compiler`] and leaf
 /// roots never initialize `OptPool`.
-struct Optimizer<'a, 'b, 'p> {
+struct Optimizer<'a, 'b, 'p, 'r> {
     c: &'a mut Compiler<'b, 'p>,
-    pool: OptPool,
+    pool: OptPool<'r>,
 }
 
 impl OptNode {
     /// `clear_node_opt_info` and `set_bound_node_opt_info`. Skips zeroing unused `s` arrays and
     /// skips zeroing `map.map` when `map.value == 0` (already all zeros).
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn reset(&mut self, mm: MinMaxLen) {
         self.len = MinMaxLen::default();
         self.anc = OptAnc::default();
@@ -457,7 +467,11 @@ fn concat_opt_exact_str(to: &mut OptStr, s: &[u8], enc: Encoding) {
 
 fn alt_merge_opt_exact(to: &mut OptStr, add: &OptStr, enc: Encoding) {
     if add.len == 0 || to.len == 0 || to.mm != add.mm {
-        to.clear(MinMaxLen::default());
+        if to.len != 0 || to.reach_end || to.anc.left != 0 || to.anc.right != 0 {
+            to.clear(MinMaxLen::default());
+        } else {
+            to.mm = MinMaxLen::default();
+        }
         return;
     }
 
@@ -866,7 +880,7 @@ fn optimize_ctype_into(c: &CtypeNode, enc: Encoding, opt: &mut OptNode) {
     opt.len = MinMaxLen { min, max };
 }
 
-impl Optimizer<'_, '_, '_> {
+impl Optimizer<'_, '_, '_, '_> {
     /// `optimize_nodes`; `mm` is the position of `node` in the match. What `opt` had before is
     /// gone.
     fn optimize_nodes(&mut self, node: NodeId, opt: usize, mm: MinMaxLen) -> Result<(), i32> {
@@ -1212,14 +1226,12 @@ impl Optimizer<'_, '_, '_> {
 
 impl Compiler<'_, '_> {
     #[inline(never)]
-    fn optimize_tree(&mut self, root: NodeId) -> Result<OptNode, i32> {
+    fn optimize_tree(&mut self, root: NodeId, opt: &mut OptNode) -> Result<(), i32> {
         let mut ctx = Optimizer {
             c: self,
-            pool: OptPool::new(),
+            pool: OptPool::new(opt),
         };
-        let opt_idx = ctx.pool.push();
-        ctx.optimize_nodes(root, opt_idx, MinMaxLen::default())?;
-        Ok(*ctx.pool.get(opt_idx))
+        ctx.optimize_nodes(root, 0, MinMaxLen::default())
     }
 
     fn set_optimize_exact(&mut self, e: &OptStr) {
@@ -1271,23 +1283,20 @@ impl Compiler<'_, '_> {
 
     /// `set_optimize_info_from_tree`.
     pub(super) fn set_optimize_info_from_tree(&mut self, root: NodeId) -> Result<(), i32> {
-        let mut opt = match &self.tuner.env.tree[root].kind {
+        let mut opt = OptNode::default();
+        match &self.tuner.env.tree[root].kind {
             NodeKind::String(_) | NodeKind::CClass(_) => {
-                let mut opt = OptNode::default();
                 optimize_string_or_cclass(
                     &self.tuner.env.tree[root].kind,
                     self.tuner.reg.enc,
                     &mut opt,
                 );
-                opt
             }
             NodeKind::Ctype(c) => {
-                let mut opt = OptNode::default();
                 optimize_ctype_into(c, self.tuner.reg.enc, &mut opt);
-                opt
             }
-            _ => self.optimize_tree(root)?,
-        };
+            _ => self.optimize_tree(root, &mut opt)?,
+        }
 
         self.re.anchor = opt.anc.left
             & (ANCR_BEGIN_BUF

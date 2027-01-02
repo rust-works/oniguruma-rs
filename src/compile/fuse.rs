@@ -132,11 +132,21 @@ pub(super) fn all_below(numbers: &[u8; CHAR_MAP_SIZE], n: usize) -> bool {
 
 impl Next {
     /// The operation this goes to from the one at `i`, if there is one.
+    #[inline]
     pub(super) fn target(self, i: usize, len: usize) -> Option<usize> {
-        if self.0 % Self::STEP != 0 {
-            return None;
-        }
-        target(i, self.0 / Self::STEP, len)
+        const IS_POW2: bool = Next::STEP.count_ones() == 1;
+        let steps = if IS_POW2 {
+            if self.0 & (Self::STEP - 1) != 0 {
+                return None;
+            }
+            self.0 >> Self::STEP.trailing_zeros()
+        } else {
+            if self.0 % Self::STEP != 0 {
+                return None;
+            }
+            self.0 / Self::STEP
+        };
+        target(i, steps, len)
     }
 }
 
@@ -146,9 +156,36 @@ impl Program {
     /// the backtracks it counts and the stack it uses stay the same.
     pub(super) fn specialize(&mut self, flags: u8) {
         debug_assert!(
-            flags & HAS_JUMP != 0 || !self.ops.iter().any(|op| matches!(op, Op::Jump { .. }))
+            flags & HAS_JUMP != 0
+                || !(1..self.ops.len()).any(|i| {
+                    matches!(self.ops[i], Op::Jump { .. })
+                        && matches!(
+                            self.ops[i - 1],
+                            Op::Str1 { .. }
+                                | Op::Str2 { .. }
+                                | Op::Str { .. }
+                                | Op::CClass { .. }
+                                | Op::CClassNot { .. }
+                                | Op::CClassMix { .. }
+                                | Op::Word { .. }
+                                | Op::MemEnd { .. }
+                                | Op::MemEndPush { .. }
+                        )
+                })
         );
-        debug_assert!(flags & HAS_POP != 0 || !self.ops.contains(&Op::Pop));
+        debug_assert!(
+            flags & HAS_POP != 0
+                || !(0..self.ops.len()).any(|i| {
+                    self.ops[i] == Op::Pop
+                        && !i.checked_sub(2).is_some_and(|i| {
+                            matches!(
+                                &self.ops[i..],
+                                [Op::Push { .. }, body, Op::Pop, Op::Jump { addr: -3 }, ..]
+                                    if takes_one(body)
+                            )
+                        })
+                })
+        );
         debug_assert!(
             flags & HAS_SPECIALIZABLE != 0
                 || !self.ops.iter().any(|op| matches!(
@@ -196,10 +233,14 @@ impl Program {
                         self.ops.get(i + 1..)
                     {
                         if c == *d {
-                            let follow = self.follow(i, addr);
-                            self.ops[i] = Op::PushOrJumpLoop { addr, c, follow };
+                            let known = self.first_at(i, addr);
+                            self.ops[i] = Op::PushOrJumpLoop {
+                                addr,
+                                c,
+                                follow: known.unwrap_or_default(),
+                            };
                             if !seconds_full {
-                                self.attach_second(i, addr, 1, &mut seconds_full);
+                                self.attach_second(i, addr, 1, known, &mut seconds_full);
                             }
                         }
                     } else if let Some(&[Op::MemStartPush { num }, ref then, ..]) =
@@ -222,56 +263,67 @@ impl Program {
                     }
                 }
                 Op::Push { addr } => {
-                    match self.push_lazy(i, addr, has_pop, &mut seconds_full) {
-                        LazyOutcome::Specialized(op) => {
-                            self.ops[i] = op;
-                            continue;
+                    if !has_pop && (addr < 0 || addr == 2) {
+                        match self.push_lazy(i, addr, has_pop, &mut seconds_full) {
+                            LazyOutcome::Specialized(op) => {
+                                self.ops[i] = op;
+                                continue;
+                            }
+                            LazyOutcome::KeepPush => continue,
+                            LazyOutcome::NotLazy => {}
                         }
-                        LazyOutcome::KeepPush => continue,
-                        LazyOutcome::NotLazy => {}
                     }
-                    let is_loop = self.ops.get(i + 1).is_some_and(takes_one)
-                        && matches!(
-                            self.ops.get(i + 2..),
-                            Some(
-                                [Op::Jump { addr: -2 }, ..] | [Op::Pop, Op::Jump { addr: -3 }, ..]
-                            )
-                        );
-                    // Try `alt_table` before `push_and_more` when not a loop: any `Push` whose
-                    // body has `first_bytes` (required for `alt_table`) would also succeed in
+                    if self.ops.get(i + 1).is_some_and(takes_one) {
+                        match self.ops.get(i + 2..) {
+                            Some([Op::Jump { addr: -2 }, ..]) => {
+                                let known = self.first_at(i, addr);
+                                self.ops[i] = Op::PushLoop {
+                                    addr,
+                                    follow: known.unwrap_or_default(),
+                                };
+                                if !seconds_full {
+                                    self.attach_second(i, addr, 1, known, &mut seconds_full);
+                                }
+                                continue;
+                            }
+                            Some([Op::Pop, Op::Jump { addr: -3 }, ..]) => {
+                                self.ops[i] = Op::PushPopLoop { addr };
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Try `alt_table` before `push_and_more`: any `Push` whose body has
+                    // `first_bytes` (required for `alt_table`) would also succeed in
                     // `push_and_more`.
-                    if !is_loop {
-                        if let Some(table) = self.alt_table(i) {
-                            // once for an alternation: the other branches get none
-                            if let [_, others @ .., _] = &table.branches[..] {
-                                for b in others {
-                                    let b = i.wrapping_add_signed(b.steps());
-                                    let Some(&Op::Push { addr }) = self.ops.get(b) else {
-                                        continue;
-                                    };
-                                    if let Some(op) = self.push_and_more(b, addr, has_pop) {
-                                        self.ops[b] = op;
-                                    }
+                    if let Some(table) = self.alt_table(i) {
+                        // once for an alternation: the other branches get none
+                        if let [_, others @ .., _] = &table.branches[..] {
+                            for b in others {
+                                let b = i.wrapping_add_signed(b.steps());
+                                let Some(&Op::Push { addr }) = self.ops.get(b) else {
+                                    continue;
+                                };
+                                if let Some(op) = self.push_and_more(b, addr, has_pop) {
+                                    self.ops[b] = op;
                                 }
                             }
-                            self.ops[i] = Op::PushTable { addr, table };
-                            continue;
                         }
+                        self.ops[i] = Op::PushTable { addr, table };
+                        continue;
                     }
                     let Some(op) = self.push_and_more(i, addr, has_pop) else {
                         is_deep |= self.inner_loop(i).is_some();
                         continue;
                     };
-                    let is_push_loop = matches!(op, Op::PushLoop { .. });
                     self.ops[i] = op;
-                    if is_push_loop && !seconds_full {
-                        self.attach_second(i, addr, 1, &mut seconds_full);
-                    }
                 }
                 // A branch further ahead that an earlier `PushTable` specialized into `PushLoop`.
-                Op::PushLoop { addr, .. } => {
+                Op::PushLoop { addr, follow } => {
                     if !seconds_full {
-                        self.attach_second(i, addr, 1, &mut seconds_full);
+                        let known = (!(follow.at_end && follow.set == [!0; BITSET_REAL_SIZE]))
+                            .then_some(follow);
+                        self.attach_second(i, addr, 1, known, &mut seconds_full);
                     }
                 }
                 Op::PushIfPeekNext { addr, c } => {
@@ -285,26 +337,34 @@ impl Program {
                 }
                 Op::Repeat { id, addr } => {
                     if let Some(op) = self.repeat_one(i, id, addr) {
+                        let known = match &op {
+                            Op::RepeatOne { follow, .. } => (!(follow.at_end
+                                && follow.set == [!0; BITSET_REAL_SIZE]))
+                                .then_some(*follow),
+                            _ => None,
+                        };
                         self.ops[i] = op;
                         if !seconds_full {
-                            self.attach_second(i, addr, 1, &mut seconds_full);
+                            self.attach_second(i, addr, 1, known, &mut seconds_full);
                         }
                     }
                 }
                 Op::AnyCharStar { .. } => {
+                    let known = self.first_at(i, 1);
                     self.ops[i] = Op::AnyCharStar {
-                        follow: self.follow(i, 1),
+                        follow: known.unwrap_or_default(),
                     };
                     if !seconds_full {
-                        self.attach_second(i, 1, 0, &mut seconds_full);
+                        self.attach_second(i, 1, 0, known, &mut seconds_full);
                     }
                 }
                 Op::AnyCharMlStar { .. } => {
+                    let known = self.first_at(i, 1);
                     self.ops[i] = Op::AnyCharMlStar {
-                        follow: self.follow(i, 1),
+                        follow: known.unwrap_or_default(),
                     };
                     if !seconds_full {
-                        self.attach_second(i, 1, 0, &mut seconds_full);
+                        self.attach_second(i, 1, 0, known, &mut seconds_full);
                     }
                 }
                 _ => {}
@@ -369,14 +429,21 @@ impl Program {
     }
 
     /// Finds `Follow::then` for a single loop operation at `i`.
-    fn attach_second(&mut self, i: usize, addr: i32, body: i32, seconds_full: &mut bool) {
+    fn attach_second(
+        &mut self,
+        i: usize,
+        addr: i32,
+        body: i32,
+        known_first: Option<Follow>,
+        seconds_full: &mut bool,
+    ) {
         let Some(at) = target(i, addr, self.ops.len()) else {
             return;
         };
         if matches!(self.ops.get(at), None | Some(Op::End)) {
             return;
         }
-        let Some((mut first, set)) = self.two(at) else {
+        let Some((mut first, set)) = self.two(at, known_first) else {
             return;
         };
         // Not worth it if all that the loop takes can come second, as in a*aa: it is left to tell
@@ -419,10 +486,10 @@ impl Program {
 
     /// `first`, and the bytes after the first character without which it fails, if whatever takes
     /// that character takes it whole, and C notices no difference between the two failures.
-    fn two(&self, mut at: usize) -> Option<(Follow, BitSet)> {
+    /// `known_first` is `self.first(orig_at, &mut 12)` already computed by the caller.
+    fn two(&self, orig_at: usize, known_first: Option<Follow>) -> Option<(Follow, BitSet)> {
         let len = self.ops.len();
-        let mut first = self.first_of(at, &mut 12, true)?;
-        // `first_of` has gone the same way, which is not longer than that
+        let mut at = orig_at;
         for _ in 0..12 {
             at = match *self.ops.get(at)? {
                 Op::MemEnd { next, .. } | Op::MemEndPush { next, .. } => next.target(at, len)?,
@@ -431,7 +498,7 @@ impl Program {
                 _ => break,
             };
         }
-        let op = &self.ops[at];
+        let op = self.ops.get(at)?;
         let str = match op {
             Op::Str2 { c, d, .. } => &[*c, *d][..],
             Op::Str { s, .. } => s,
@@ -451,25 +518,43 @@ impl Program {
             Some(_) => return None,
         };
         let mut set = BitSet::default();
+        let then_room;
         if let Some(&c) = str.get(n) {
             bitset_set_bit(&mut set, u32::from(c));
+            then_room = 0;
         } else {
-            let then = self.first(at + 1, &mut 12)?;
-            if then.fails != 1 || then.mem_end != 0 {
+            if matches!(self.ops.get(at + 1), None | Some(Op::End)) {
                 return None;
             }
-            // what the first one pushes is still there
-            first.room = (first.room + then.room).min(100);
+            let then = self.first(at + 1, &mut 12)?;
+            if then.fails != 1 || then.mem_end != 0 || then.set == [!0; BITSET_REAL_SIZE] {
+                return None;
+            }
+            then_room = then.room;
             set = then.set;
         }
-        (set != [!0; BITSET_REAL_SIZE]).then_some((first, set))
+        let mut first = match known_first {
+            Some(first) => first,
+            None if matches!(op, Op::AnyChar | Op::AnyCharMl) => {
+                self.first_of(orig_at, &mut 12, true)?
+            }
+            None => return None,
+        };
+        if then_room != 0 {
+            // what the first one pushes is still there
+            first.room = (first.room + then_room).min(100);
+        }
+        Some((first, set))
+    }
+
+    /// What is known of what comes at `i + addr`, as `Option<Follow>`.
+    fn first_at(&self, i: usize, addr: i32) -> Option<Follow> {
+        target(i, addr, self.ops.len()).and_then(|at| self.first(at, &mut 12))
     }
 
     /// What is known of what comes at `i + addr`.
     fn follow(&self, i: usize, addr: i32) -> Follow {
-        target(i, addr, self.ops.len())
-            .and_then(|at| self.first(at, &mut 12))
-            .unwrap_or_default()
+        self.first_at(i, addr).unwrap_or_default()
     }
 
     /// What is known of the place `at`, from no more than `left` operations.
@@ -615,6 +700,21 @@ impl Program {
     fn skip_jump(&mut self, i: usize) {
         /// Jumps can go round in a circle.
         const MOST: usize = 4;
+
+        if !matches!(
+            self.ops[i],
+            Op::Str1 { .. }
+                | Op::Str2 { .. }
+                | Op::Str { .. }
+                | Op::CClass { .. }
+                | Op::CClassNot { .. }
+                | Op::CClassMix { .. }
+                | Op::Word { .. }
+                | Op::MemEnd { .. }
+                | Op::MemEndPush { .. }
+        ) {
+            return;
+        }
 
         let mut to = i + 1;
         for _ in 0..MOST {
@@ -773,7 +873,7 @@ impl Program {
         };
 
         if !*seconds_full {
-            if let Some((mut first2, set)) = self.two(main) {
+            if let Some((mut first2, set)) = self.two(main, exact) {
                 let body_fb = first_bytes(&self.ops[at]);
                 let is_of_use = body_fb.is_none_or(|b| b.iter().zip(set).any(|(b, s)| b & !s != 0));
                 // one is enough where the loop does not take what comes after it

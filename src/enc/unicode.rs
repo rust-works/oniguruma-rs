@@ -619,6 +619,9 @@ pub enum Ranges {
         ranges: Box<[OnigCodePoint]>,
         last: AtomicU32,
     },
+    /// Up to 2 code-point ranges `[n, from1, to1, from2, to2]` stored inline without heap
+    /// allocation.
+    Inline { len: u8, ranges: [OnigCodePoint; 5] },
 }
 
 const _: () = assert!(core::mem::size_of::<Ranges>() <= 24);
@@ -633,15 +636,31 @@ impl Ranges {
     }
 
     #[inline]
+    pub(crate) fn from_inline(ranges: [OnigCodePoint; 5]) -> Self {
+        let n = ranges[0] as usize;
+        debug_assert!(n <= 2);
+        Self::Inline {
+            len: (1 + n * 2) as u8,
+            ranges,
+        }
+    }
+
+    #[inline]
     fn parts(&self) -> (&[OnigCodePoint], &AtomicU32) {
         match self {
             Self::Static { ranges, last } => (ranges, last),
             Self::Owned { ranges, last } => (ranges, last),
+            Self::Inline { .. } => unreachable!(),
         }
     }
 
     #[inline]
     pub(crate) fn contains(&self, code: OnigCodePoint) -> bool {
+        if let Self::Inline { ranges, .. } = self {
+            let n = ranges[0];
+            return (n >= 1 && code.wrapping_sub(ranges[1]) <= ranges[2] - ranges[1])
+                || (n >= 2 && code.wrapping_sub(ranges[3]) <= ranges[4] - ranges[3]);
+        }
         let (ranges, last) = self.parts();
         let data = &ranges[1..];
         let i = last.load(Relaxed) as usize;
@@ -716,6 +735,18 @@ impl Ranges {
 
 impl From<&[OnigCodePoint]> for Ranges {
     fn from(ranges: &[OnigCodePoint]) -> Self {
+        if ranges.len() <= 5
+            && ranges
+                .first()
+                .is_some_and(|&n| n <= 2 && 1 + (n as usize) * 2 == ranges.len())
+        {
+            let mut buf = [0; 5];
+            buf[..ranges.len()].copy_from_slice(ranges);
+            return Self::Inline {
+                len: ranges.len() as u8,
+                ranges: buf,
+            };
+        }
         Self::Owned {
             ranges: ranges.into(),
             last: AtomicU32::new(0),
@@ -731,6 +762,7 @@ impl Deref for Ranges {
         match self {
             Self::Static { ranges, .. } => ranges,
             Self::Owned { ranges, .. } => ranges,
+            Self::Inline { len, ranges } => &ranges[..usize::from(*len)],
         }
     }
 }
@@ -740,6 +772,10 @@ impl Clone for Ranges {
         match self {
             Self::Static { ranges, .. } => Self::from_static(ranges),
             Self::Owned { ranges, .. } => Self::from(&ranges[..]),
+            Self::Inline { len, ranges } => Self::Inline {
+                len: *len,
+                ranges: *ranges,
+            },
         }
     }
 }

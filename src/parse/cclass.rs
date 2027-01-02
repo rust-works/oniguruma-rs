@@ -59,6 +59,33 @@ pub(super) fn add_code_range_to_buf(
         core::mem::swap(&mut from, &mut to);
     }
 
+    // Inline fast path for 1- and 2-range multi-byte classes: zero heap allocation and exact
+    // parity with C's range-coalescing rules (appends when `from > r_to`, merges when
+    // `to + 1 >= r_from` or `to == ALL`).
+    match pbuf {
+        CodeRanges::None => {
+            *pbuf = CodeRanges::Inline([1, from, to, 0, 0]);
+            return Ok(());
+        }
+        CodeRanges::NoneNot => {
+            *pbuf = CodeRanges::InlineNot([1, from, to, 0, 0]);
+            return Ok(());
+        }
+        CodeRanges::Inline(r) | CodeRanges::InlineNot(r) if r[0] == 1 => {
+            let (r_from, r_to) = (r[1], r[2]);
+            if from > r_to {
+                *r = [2, r_from, r_to, from, to];
+            } else if to != ALL && to.wrapping_add(1) < r_from {
+                *r = [2, from, to, r_from, r_to];
+            } else {
+                r[1] = from.min(r_from);
+                r[2] = to.max(r_to);
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let bbuf = pbuf.get_or_init_vec();
     let n = bbuf[0] as usize;
 

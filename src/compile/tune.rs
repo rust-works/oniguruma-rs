@@ -1389,6 +1389,7 @@ impl Tuner<'_, '_> {
             if body_empty {
                 let emptiness = self.quantifiers_memory_node_info(body);
                 self.env.tree[node].quant_mut().emptiness = emptiness;
+                self.env.flags |= PE_FLAG_HAS_EMPTY_REPEAT;
             }
         }
 
@@ -1404,30 +1405,20 @@ impl Tuner<'_, '_> {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn tune_quant_after(&mut self, node: NodeId, body: NodeId) {
         let q = self.env.tree[node].quant();
         let (lower, upper, greedy, emptiness) = (q.lower, q.upper, q.greedy, q.emptiness);
 
         // expand string
-        if let NodeKind::String(s) = &self.env.tree[body].kind {
-            if lower != INFINITE_REPEAT
-                && lower == upper
-                && lower > 1
-                && lower <= EXPAND_STRING_MAX_LENGTH
-                && (s.s.len() as u64) * (lower as u64) <= EXPAND_STRING_MAX_LENGTH as u64
-            {
-                let expanded = s.s.repeat(lower as usize);
-                let flag = s.flag;
-                let status = self.env.tree[body].status;
-                let n = &mut self.env.tree[node];
-                n.kind = NodeKind::String(StrNode {
-                    s: expanded[..].into(),
-                    flag,
-                });
-                n.status = status;
-                n.parent = None;
-                return;
+        if lower != INFINITE_REPEAT && lower == upper && lower > 1 {
+            if let NodeKind::String(s) = &self.env.tree[body].kind {
+                if lower <= EXPAND_STRING_MAX_LENGTH
+                    && (s.s.len() as u64) * (lower as u64) <= EXPAND_STRING_MAX_LENGTH as u64
+                {
+                    self.expand_repeated_string(node, body, lower as usize);
+                    return;
+                }
             }
         }
 
@@ -1442,6 +1433,22 @@ impl Tuner<'_, '_> {
             };
             self.env.tree[node].quant_mut().head_exact = head;
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expand_repeated_string(&mut self, node: NodeId, body: NodeId, lower: usize) {
+        let s = self.env.tree[body].str_();
+        let expanded = s.s.repeat(lower);
+        let flag = s.flag;
+        let status = self.env.tree[body].status;
+        let n = &mut self.env.tree[node];
+        n.kind = NodeKind::String(StrNode {
+            s: expanded[..].into(),
+            flag,
+        });
+        n.status = status;
+        n.parent = None;
     }
 
     /// What it calls that does not recurse is kept out of its frame: it recurses once per tree
@@ -1500,14 +1507,23 @@ impl Tuner<'_, '_> {
                 self.tune_tree(car, state)?;
             }
             if let Some(prev) = prev {
-                if matches!(
-                    self.env.tree[prev].kind,
-                    NodeKind::Quant(_)
-                        | NodeKind::Bag(BagNode {
-                            bag: BagType::Memory { .. },
-                            ..
-                        })
-                ) {
+                let need_tune_next = match &self.env.tree[prev].kind {
+                    NodeKind::Quant(_) => true,
+                    NodeKind::Bag(BagNode {
+                        bag: BagType::Memory { .. },
+                        body: Some(body),
+                        ..
+                    }) => matches!(
+                        self.env.tree[*body].kind,
+                        NodeKind::Quant(_)
+                            | NodeKind::Bag(BagNode {
+                                bag: BagType::Memory { .. },
+                                ..
+                            })
+                    ),
+                    _ => false,
+                };
+                if need_tune_next {
                     self.tune_next(prev, car)?;
                 }
             }

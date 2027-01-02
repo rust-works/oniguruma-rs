@@ -348,6 +348,7 @@ impl Program {
         }
     }
 
+    #[inline(always)]
     fn empty(reg: &ParseReg) -> Self {
         Self {
             ops: Vec::new(),
@@ -480,9 +481,11 @@ impl Tuner<'_, '_> {
 
         self.tune_tree(root, 0)?;
 
-        if self.env.backref_num != 0 {
+        if self.env.backref_num != 0
+            && self.env.flags & PE_FLAG_HAS_EMPTY_REPEAT != 0
+            && self.set_empty_repeat_node_trav(root, None)
+        {
             self.set_parent_node_trav(root, None);
-            self.set_empty_repeat_node_trav(root, None);
             self.set_empty_status_check_trav(root);
         }
 
@@ -509,7 +512,10 @@ impl Compiler<'_, '_> {
         self.set_optimize_info_from_tree(root)?;
 
         // Pre-size from the tuned tree so most patterns emit bytecode without reallocating.
-        let room = self.tuner.env.tree.nodes.len() + self.tuner.env.num_mem.max(0) as usize + 5;
+        let room = self.tuner.env.tree.nodes.len()
+            + self.tuner.env.num_mem.max(0) as usize
+            + (self.tuner.env.tree.extra_ops as usize).min(256)
+            + 2;
         self.re.ops = Vec::with_capacity(room);
         self.compile_tree(root)?;
         if self.tuner.env.keep_num > 0 {

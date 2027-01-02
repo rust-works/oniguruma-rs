@@ -447,15 +447,22 @@ impl Tuner<'_, '_> {
         Ok(())
     }
 
-    /// `set_empty_repeat_node_trav`.
-    pub(super) fn set_empty_repeat_node_trav(&mut self, node: NodeId, mut empty: Option<NodeId>) {
+    /// `set_empty_repeat_node_trav`. Returns whether any backref'd capture group was found inside
+    /// a may-be-empty repeat (otherwise `set_parent_node_trav` and `set_empty_status_check_trav`
+    /// have nothing to do).
+    pub(super) fn set_empty_repeat_node_trav(
+        &mut self,
+        node: NodeId,
+        mut empty: Option<NodeId>,
+    ) -> bool {
+        let mut found = false;
         match &self.env.tree[node].kind {
             NodeKind::List(_) | NodeKind::Alt(_) => {
                 let mut next = Some(node);
                 while let Some(n) = next {
                     let c = self.env.tree[n].cons();
                     if !self.env.tree[c.car].is_plain() {
-                        self.set_empty_repeat_node_trav(c.car, empty);
+                        found |= self.set_empty_repeat_node_trav(c.car, empty);
                     }
                     next = c.cdr;
                 }
@@ -466,7 +473,7 @@ impl Tuner<'_, '_> {
                     if anchor_type == ANCR_PREC_READ || anchor_type == ANCR_LOOK_BEHIND {
                         empty = None;
                     }
-                    self.set_empty_repeat_node_trav(body, empty);
+                    found |= self.set_empty_repeat_node_trav(body, empty);
                 }
             }
             NodeKind::Quant(q) => {
@@ -474,30 +481,32 @@ impl Tuner<'_, '_> {
                     empty = Some(node);
                 }
                 if let Some(body) = q.body {
-                    self.set_empty_repeat_node_trav(body, empty);
+                    found |= self.set_empty_repeat_node_trav(body, empty);
                 }
             }
             NodeKind::Bag(b) => {
                 if let Some(body) = b.body {
-                    self.set_empty_repeat_node_trav(body, empty);
+                    found |= self.set_empty_repeat_node_trav(body, empty);
                 }
                 if let Some(regnum) = memory_regnum(&self.env.tree[node]) {
                     if self.env.tree[node].has_status(ND_ST_BACKREF) && empty.is_some() {
                         if let Some(m) = self.env.mem_env.get_mut(regnum as usize) {
                             m.empty_repeat_node = empty;
+                            found = true;
                         }
                     }
                 } else if let Some((then, els)) = if_else_parts(&self.env.tree[node]) {
                     if let Some(then) = then {
-                        self.set_empty_repeat_node_trav(then, empty);
+                        found |= self.set_empty_repeat_node_trav(then, empty);
                     }
                     if let Some(els) = els {
-                        self.set_empty_repeat_node_trav(els, empty);
+                        found |= self.set_empty_repeat_node_trav(els, empty);
                     }
                 }
             }
             _ => {}
         }
+        found
     }
 
     /// `is_ancestor_node`.
