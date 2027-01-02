@@ -745,9 +745,17 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
     };
     let end = str.len();
     let ops = &reg.ops[..];
+    // `Return` adds a `COUNT` for each loop counted in the call, which C has no entry for. There is at
+    // most one for each `COUNT` that C does have an entry for, so twice the limit is never stricter
+    // than C, and still a limit.
+    let stack_limit = if NEST && !reg.repeat_range.is_empty() {
+        bounds.stack_limit.saturating_mul(2)
+    } else {
+        bounds.stack_limit
+    };
     debug_assert!(MODE < Mode::ALL || (end <= MAX_BACK_POS && u32::try_from(ops.len()).is_ok()));
     if MODE == Mode::ALL {
-        let cap = bounds.stack_limit.min(i32::MAX as usize);
+        let cap = stack_limit.min(i32::MAX as usize);
         if back.len() > cap {
             back.truncate(cap);
         }
@@ -840,7 +848,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     Some(slot) => slot,
                     None => {
                         let limit = if MODE == Mode::ALL {
-                            bounds.stack_limit
+                            stack_limit
                         } else {
                             usize::MAX
                         };
