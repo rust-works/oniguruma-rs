@@ -70,6 +70,16 @@ impl Bounds {
             stack_limit,
         }
     }
+
+    /// Whether the retry limits can end a search in a text of `len` bytes. `Mode::NONE` and `Mode::SOME` do
+    /// not count what C pushes and what fails as soon as it is popped, so that a loop that goes on to the
+    /// end from each start would not come to a limit at all. `Mode::ALL` does, and can do what they can.
+    #[inline(always)]
+    pub(super) fn has_to_count(&self, len: usize) -> bool {
+        let n = len as u64;
+        n > self.retry_limit_in_match
+            || self.retry_limit_in_search != 0 && n.saturating_mul(n) > self.retry_limit_in_search
+    }
 }
 
 /// An attempt that goes back more often than this is likely to go on for long (`(a+)+b`), and
@@ -412,9 +422,9 @@ struct Known {
     from: usize,
     /// Number of operations in `from..code.len()`.
     span: usize,
-    /// Number of active `u64` words in `bits`.
-    words: usize,
-    /// Maximum position `s` covered by `bits[..words]` (`str.len() + max_enc_len - 1`, covering
+    /// The words of `bits` that are not 0, when `per_attempt`: from the first number up to the second.
+    used: (usize, usize),
+    /// Maximum position `s` covered by `bits` (`str.len() + max_enc_len - 1`, covering
     /// `s > str.len()` after a truncated UTF-8 character). Positions beyond `max_s` are ignored
     /// as defense-in-depth against stale words in `bits`.
     max_s: usize,
@@ -453,10 +463,20 @@ impl Known {
         self.bits[..words].fill(0);
         self.from = from;
         self.span = span;
-        self.words = words;
+        self.used = (usize::MAX, 0);
         self.max_s = max_s;
         self.per_attempt = per_attempt;
         Ok(true)
+    }
+
+    /// Before an attempt, when `per_attempt`. Only what was marked is cleared, as the whole of it is as
+    /// long as the text, and there can be an attempt at each place.
+    #[inline(always)]
+    fn forget(&mut self) {
+        let (from, to) = core::mem::replace(&mut self.used, (usize::MAX, 0));
+        if let Some(words) = self.bits.get_mut(from..to) {
+            words.fill(0);
+        }
     }
 
     #[inline(always)]
@@ -478,6 +498,9 @@ impl Known {
         let idx = s * self.span + (i - self.from);
         if let Some(w) = self.bits.get_mut(idx >> 6) {
             *w |= 1u64 << (idx & 63);
+            if self.per_attempt {
+                self.used = (self.used.0.min(idx >> 6), self.used.1.max((idx >> 6) + 1));
+            }
         }
     }
 }
@@ -793,7 +816,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
             }
         };
         if MODE == Mode::KNOWN && known.per_attempt {
-            known.bits[..known.words].fill(0);
+            known.forget();
         }
 
         let mut s = start;
@@ -817,7 +840,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
             last: usize::MAX,
             depth: 0,
         };
-        // for `KNOWN`: the operation before, and prefix backtracks before `known.from`
+        // for `KNOWN`: the operation before, and how often what is before `known.from` was gone back to,
+        // or it led to what is known to fail
         let mut before = 0;
         let mut prefix_returns = 0u64;
 
@@ -897,6 +921,20 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
             ($n:expr) => {
                 if MODE >= Mode::SOME && MODE != Mode::KNOWN {
                     others += $n;
+                }
+            };
+        }
+        // What a lazy loop has passed, each place a backtrack of C's. `Mode::KNOWN` has to count it
+        // before `known.from`, where it comes to the same loop again and again.
+        macro_rules! passed_lazily {
+            ($n:expr) => {
+                if MODE != Mode::KNOWN {
+                    others += $n;
+                } else if i < known.from {
+                    prefix_returns += $n;
+                    if prefix_returns > retry_limit {
+                        return retry_err();
+                    }
                 }
             };
         }
@@ -1888,9 +1926,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     e = skip_to_two(reg, lazy, near, e);
                                 }
                                 if e != s {
-                                    if MODE != Mode::KNOWN {
-                                        others += (e - s) as u64;
-                                    }
+                                    passed_lazily!((e - s) as u64);
                                     if MODE == Mode::ALL {
                                         light.passed = light.passed.saturating_add(e - s);
                                     }
@@ -1919,9 +1955,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 i = after(i, *next);
                                 continue;
                             }
-                            if MODE != Mode::KNOWN {
-                                others += 1;
-                            }
+                            passed_lazily!(1);
                             lazy_groups(lazy, mem, &counts, s);
                             if !takes {
                                 break 'fail;
@@ -1951,9 +1985,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 {
                                     continue;
                                 }
-                                if MODE != Mode::KNOWN {
-                                    others += 1;
-                                }
+                                passed_lazily!(1);
                                 lazy_groups(lazy, mem, &counts, s);
                                 if !bitset_at(&lazy.takes, u32::from(c)) {
                                     break 'fail;
@@ -1965,23 +1997,21 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     let most = few_enough(retry_limit.saturating_add(1), others);
                                     lazy_run::<false>(reg, body, lazy, str, s, end, most)
                                 };
+                                passed_lazily!(passed as u64);
                                 if MODE == Mode::KNOWN {
                                     if e >= mark {
                                         before = usize::MAX;
                                     }
-                                } else {
-                                    others += passed as u64;
-                                    if MODE == Mode::ALL {
-                                        let bytes = if matches!(
-                                            body,
-                                            Op::AnyChar | Op::AnyCharMl | Op::CClassNot { .. }
-                                        ) {
-                                            e.saturating_sub(s)
-                                        } else {
-                                            passed.saturating_mul(CHARACTER_PASSED)
-                                        };
-                                        light.passed = light.passed.saturating_add(bytes);
-                                    }
+                                } else if MODE == Mode::ALL {
+                                    let bytes = if matches!(
+                                        body,
+                                        Op::AnyChar | Op::AnyCharMl | Op::CClassNot { .. }
+                                    ) {
+                                        e.saturating_sub(s)
+                                    } else {
+                                        passed.saturating_mul(CHARACTER_PASSED)
+                                    };
+                                    light.passed = light.passed.saturating_add(bytes);
                                 }
                                 lazy_limit!();
                                 s = e;
@@ -2146,11 +2176,12 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             let Some(body) = ops.get(i + 1) else {
                                 return LEFT;
                             };
-                            let limit = if MODE == Mode::KNOWN {
-                                usize::MAX
+                            let made = if MODE == Mode::KNOWN {
+                                prefix_returns
                             } else {
-                                few_enough(retry_limit.saturating_add(1), others)
+                                others
                             };
+                            let limit = few_enough(retry_limit.saturating_add(1), made);
                             let (new_s, n, fails, can_exit) = repeat_one_ng_light(
                                 reg,
                                 body,
@@ -2166,11 +2197,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 if follow.mem_end != 0 {
                                     mem[follow.mem_end as usize][1] = new_s;
                                 }
-                                if MODE != Mode::KNOWN {
-                                    others += fails as u64 * u64::from(follow.fails);
-                                    if others > retry_limit {
-                                        return retry_err();
-                                    }
+                                passed_lazily!(fails as u64 * u64::from(follow.fails));
+                                if MODE != Mode::KNOWN && others > retry_limit {
+                                    return retry_err();
                                 }
                             }
                             if !can_exit {
@@ -2216,11 +2245,13 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     {
                                         if *rid as usize == id {
                                             let upper = *upper as usize;
-                                            let limit = if MODE == Mode::KNOWN {
-                                                usize::MAX
+                                            let made = if MODE == Mode::KNOWN {
+                                                prefix_returns
                                             } else {
-                                                few_enough(retry_limit.saturating_add(1), others)
+                                                others
                                             };
+                                            let limit =
+                                                few_enough(retry_limit.saturating_add(1), made);
                                             let (new_s, total, fails, can_exit) =
                                                 repeat_inc_ng_light(
                                                     reg,
@@ -2237,12 +2268,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                                 if follow.mem_end != 0 {
                                                     mem[follow.mem_end as usize][1] = new_s;
                                                 }
-                                                if MODE != Mode::KNOWN {
-                                                    others +=
-                                                        fails as u64 * u64::from(follow.fails);
-                                                    if others > retry_limit {
-                                                        return retry_err();
-                                                    }
+                                                passed_lazily!(
+                                                    fails as u64 * u64::from(follow.fails)
+                                                );
+                                                if MODE != Mode::KNOWN && others > retry_limit {
+                                                    return retry_err();
                                                 }
                                             }
                                             if !can_exit {
@@ -2468,9 +2498,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 } else {
                                     last_place_apart(reg, follow, str, lo, hi, end)
                                 };
+                                let passed = place.map_or(hi - lo + 1, |p| hi - p) as u64;
                                 if MODE != Mode::KNOWN {
-                                    let passed = place.map_or(hi - lo + 1, |p| hi - p);
-                                    others += passed as u64;
+                                    others += passed;
+                                } else if op_idx < known.from {
+                                    prefix_returns += passed;
                                 }
                                 let Some(p) = place else {
                                     if follow.mem_end != 0 {
@@ -2496,7 +2528,12 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         Some(found) => found,
                         None if n_back == 0 => None,
                         None => {
-                            let at = Way { n_back, others };
+                            let at = Way {
+                                n_back,
+                                others,
+                                from: known.from,
+                                prefix_returns,
+                            };
                             let (found, way) = go_back_far::<MODE>(
                                 reg,
                                 str,
@@ -2507,6 +2544,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 at,
                             );
                             (n_back, others) = (way.n_back, way.others);
+                            prefix_returns = way.prefix_returns;
                             found
                         }
                     };
@@ -2529,11 +2567,13 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     break 'run longest;
                 };
                 if MODE == Mode::KNOWN {
-                    if to.0 < known.from {
+                    // What is before `known.from` comes to the same places again and again. There it
+                    // fails at once, but C goes on from each, so these count as well.
+                    if to.0 < known.from || known.from != 0 && known.is_failed(to.0, to.1) {
                         prefix_returns += 1;
-                        if prefix_returns > retry_limit {
-                            return retry_err();
-                        }
+                    }
+                    if prefix_returns > retry_limit {
+                        return retry_err();
                     }
                     if known.per_attempt
                         && bounds.retry_limit_in_search != 0
@@ -2786,6 +2826,9 @@ fn loop_at(reg: &Regex, i: usize) -> Option<(i32, &Follow)> {
 struct Way {
     n_back: usize,
     others: u64,
+    /// For `Mode::KNOWN`: `Known::from`, and what has been gone back to before it.
+    from: usize,
+    prefix_returns: u64,
 }
 
 /// `go_back`, for entries of all kinds. `at` is passed by value, so that it need not be in memory in `run`.
@@ -2815,7 +2858,12 @@ fn go_back_to<const MODE: u8>(
     back: &mut [Back],
     at: &mut Way,
 ) -> Option<(usize, usize)> {
-    let Way { n_back, others } = at;
+    let Way {
+        n_back,
+        others,
+        from,
+        prefix_returns,
+    } = at;
     loop {
         let k = n_back.checked_sub(1)?;
         let e = back.get_mut(k)?;
@@ -2840,6 +2888,8 @@ fn go_back_to<const MODE: u8>(
                 };
                 if MODE != Mode::KNOWN {
                     *others += passed as u64;
+                } else if op_idx < *from {
+                    *prefix_returns += passed as u64;
                 }
                 let Some(p) = place else {
                     // what the last failure leaves

@@ -33,6 +33,13 @@ impl OnePass {
         (self.0 / Found::MODE % 4) as u8
     }
 
+    /// The same with `Mode::ALL`, which can do what those below it can, and counts all that it goes back to.
+    #[inline(always)]
+    pub(crate) fn with_all(self) -> Self {
+        let other = (Found::MODE * 3) | Found::ALL_GROUPS_SET;
+        Self((self.0 & !other) | (u32::from(Mode::ALL) * Found::MODE))
+    }
+
     /// For `ONIG_OPTION_FIND_LONGEST`, how long a match can be, if that is known, or 0:
     /// `Program::most_bytes`.
     #[inline(always)]
