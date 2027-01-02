@@ -154,17 +154,33 @@ impl Ways {
     }
 }
 
+/// Maximum subject length supported by 16-byte `Back` entries: leaves headroom for truncated
+/// UTF-8 positions (`end + MOST_BYTES`) strictly below `i32::MAX`, so `u32::MAX` (`-1i32`) is
+/// reserved exclusively for `INVALID` / `usize::MAX` and sign-extends back in one instruction.
+const MAX_BACK_POS: usize = (i32::MAX as usize) - 16;
+
+/// Decodes a `u32` position or stack index stored in `Back`, mapping `u32::MAX` back to
+/// `INVALID` (`usize::MAX`) via sign extension.
+#[inline(always)]
+const fn decode_pos(x: u32) -> usize {
+    x as i32 as isize as usize
+}
+
 /// What a failure goes back to, or undoes on the way there, for `Mode::ALL`.
 ///
-/// In this order for the reason that `Entry` is in its own.
+/// Packed to 16 bytes (power-of-two stride, 4 entries per 64-byte cache line) for subjects up to
+/// `MAX_BACK_POS`; larger subjects hand off cleanly to `match_at` (`LEFT`).
+/// `(kind, a)` and `(b, c)` sit on aligned 8-byte halves so entries write with aligned stores.
 #[derive(Debug, Clone, Copy, Default)]
-#[repr(C)]
+#[repr(C, align(8))]
 struct Back {
-    b: usize,
     kind: u32,
-    c: usize,
-    a: usize,
+    a: u32,
+    b: u32,
+    c: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<Back>() == 16);
 
 /// On at `a` from the place `b`.
 const ALT: u32 = 0;
@@ -211,7 +227,7 @@ const KIND: u32 = (1 << KIND_BITS) - 1;
 /// `CutToMark`: voids what can be gone back to since mark `id` was set, and that. Returns where
 /// that was. C's stack stays as high as it is.
 #[inline]
-fn cut(back: &mut [Back], n_back: &mut usize, id: usize) -> Option<usize> {
+fn cut(back: &mut [Back], n_back: &mut usize, id: u32) -> Option<usize> {
     let mut is_all = true;
     for k in (0..*n_back).rev() {
         let e = &mut back[k];
@@ -220,7 +236,7 @@ fn cut(back: &mut [Back], n_back: &mut usize, id: usize) -> Option<usize> {
             kind if kind & KIND == PEEK => e.kind = VOID,
             MARK if e.a == id => {
                 e.kind = VOID;
-                let s = e.b;
+                let s = e.b as usize;
                 if is_all {
                     *n_back = k;
                 }
@@ -281,11 +297,11 @@ fn start_of(back: &[Back], num: u32) -> Option<usize> {
         k -= 1;
         if e.kind == RETURN {
             // As many have ended in the call as have started.
-            k = k.min(e.b);
+            k = k.min(e.b as usize);
         } else if e.kind >> KIND_BITS == num {
             match e.kind & KIND {
                 END | END_MARK => level += 1,
-                START if level == 0 => return Some(e.a),
+                START if level == 0 => return Some(e.a as usize),
                 START => level -= 1,
                 _ => {}
             }
@@ -367,11 +383,12 @@ pub(super) fn rounds_far(bs: &BitSet, is_not: bool, c: u8, d: u8, rest: &[u8]) -
     crate::simd::find(&stop, rest).unwrap_or(rest.len())
 }
 
-/// Initial heap capacity for `Work::back`, allocated lazily on the first `Mode::ALL` push.
-/// Small enough to keep first-search warm-up cheap while covering typical backtracking depth.
-const MIN_BACK: usize = 16;
-/// Growth step once `Work::back` outgrows `MIN_BACK` (matches C's initial stack of 160 entries).
-const GROW_BACK: usize = 160;
+/// Initial heap entries for `Work::back`, allocated lazily on the first `Mode::ALL` push (256 B).
+const FIRST_BACK: usize = 16;
+/// How many entries are filled at a time when `back` grows, at least and at most.
+/// Chunked filling keeps untouched virtual pages out of RSS, matching `Stack::grow`.
+const MIN_BACK_FILL_STEP: usize = 160;
+const MAX_BACK_FILL_STEP: usize = 16384;
 
 /// Maximum number of `(op, pos)` bits in `Known::bits` (16M bits = 2 MiB max).
 const MOST_KNOWN_BITS: usize = 1 << 24;
@@ -465,20 +482,38 @@ impl Known {
     }
 }
 
-/// Makes room for more entries in `back`, which is full. False if there is no memory for it.
+/// Makes room for `n_back` in `back`, enforcing `limit` and the `i32::MAX` index cap for
+/// 16-byte `Back` entries. Returns the writable slot, or an error/handoff code.
 #[cold]
 #[inline(never)]
-fn grow_back(back: &mut Vec<Back>) -> bool {
-    let add = if back.is_empty() {
-        MIN_BACK
-    } else {
-        back.len().max(GROW_BACK)
-    };
-    if back.try_reserve(add).is_err() {
-        return false;
+fn grow_back_slot(back: &mut Vec<Back>, n_back: usize, limit: usize) -> Result<&mut Back, isize> {
+    if n_back >= limit {
+        return Err(ONIGERR_MATCH_STACK_LIMIT_OVER as isize);
     }
-    back.resize(back.len() + add, Back::default());
-    true
+    if n_back >= i32::MAX as usize {
+        return Err(LEFT);
+    }
+    let add = if back.is_empty() {
+        FIRST_BACK
+    } else {
+        back.len().clamp(MIN_BACK_FILL_STEP, MAX_BACK_FILL_STEP)
+    };
+    let new_len = back
+        .len()
+        .saturating_add(add)
+        .max(n_back + 1)
+        .min(limit)
+        .min(i32::MAX as usize);
+    if back.try_reserve(new_len - back.len()).is_err() {
+        // Initial allocation failure falls back to `match_at` (which uses stack space).
+        return Err(if back.is_empty() {
+            LEFT
+        } else {
+            ONIGERR_MEMORY as isize
+        });
+    }
+    back.resize(new_len, Back::default());
+    back.get_mut(n_back).ok_or(ONIGERR_MEMORY as isize)
 }
 
 #[inline]
@@ -597,6 +632,9 @@ impl<'a> Light<'a> {
             Mode::NONE => run::<true, { Mode::NONE }, true, false>,
             // which gains nothing
             Mode::SOME => return None,
+            _ if self.str.len() > MAX_BACK_POS || u32::try_from(self.reg.ops.len()).is_err() => {
+                return None;
+            }
             _ if way.is_nested() => run::<true, { Mode::ALL }, true, true>,
             _ => run::<true, { Mode::ALL }, true, false>,
         })
@@ -605,6 +643,9 @@ impl<'a> Light<'a> {
     /// The same for `Mode::ALL`, and makes room for `best_mem` under `ONIG_OPTION_FIND_LONGEST`.
     #[inline(never)]
     fn attempt_with_all(&mut self, way: OnePass) -> Attempt {
+        if self.str.len() > MAX_BACK_POS || u32::try_from(self.reg.ops.len()).is_err() {
+            return |_, _, _| LEFT;
+        }
         let enc = self.reg.enc;
         if self.reg.options & ONIG_OPTION_FIND_LONGEST != 0 {
             let n = self.reg.num_mem as usize + 1;
@@ -704,6 +745,13 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
     };
     let end = str.len();
     let ops = &reg.ops[..];
+    debug_assert!(MODE < Mode::ALL || (end <= MAX_BACK_POS && u32::try_from(ops.len()).is_ok()));
+    if MODE == Mode::ALL {
+        let cap = bounds.stack_limit.min(i32::MAX as usize);
+        if back.len() > cap {
+            back.truncate(cap);
+        }
+    }
     let clear_mem = mem.len() > 1 && (MODE != Mode::NONE || !light.all_groups_set);
     let mut returns = 0u32;
     'places: loop {
@@ -776,7 +824,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
         macro_rules! other_way {
             ($to:expr) => {
                 if MODE >= Mode::ALL {
-                    back!(ALT, $to, s, 0, 1);
+                    back!(ALT, ($to) as u32, s as u32, 0, 1);
                 } else if MODE == Mode::SOME && !ways.push($to, s) {
                     return LEFT;
                 }
@@ -784,22 +832,25 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
         }
         macro_rules! back {
             ($kind:expr, $a:expr, $b:expr, $c:expr, $_n:expr) => {{
-                if MODE == Mode::ALL && n_back >= bounds.stack_limit {
-                    return ONIGERR_MATCH_STACK_LIMIT_OVER as isize;
-                }
                 if MODE == Mode::KNOWN && $kind != FAILED && n_back - n_failed >= bounds.stack_limit
                 {
                     return ONIGERR_MATCH_STACK_LIMIT_OVER as isize;
                 }
-                if n_back == back.len() && !grow_back(back) {
-                    // Initial allocation failure falls back to `match_at` (which uses stack space).
-                    return if back.is_empty() {
-                        LEFT
-                    } else {
-                        ONIGERR_MEMORY as isize
-                    };
-                }
-                back[n_back] = Back {
+                let slot = match back.get_mut(n_back) {
+                    Some(slot) => slot,
+                    None => {
+                        let limit = if MODE == Mode::ALL {
+                            bounds.stack_limit
+                        } else {
+                            usize::MAX
+                        };
+                        match grow_back_slot(back, n_back, limit) {
+                            Ok(slot) => slot,
+                            Err(code) => return code,
+                        }
+                    }
+                };
+                *slot = Back {
                     kind: $kind,
                     a: $a,
                     b: $b,
@@ -817,11 +868,17 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                 let (lo, e, n): (usize, usize, usize) = ($lo, $e, $n);
                 if MODE >= Mode::ALL && n != 0 {
                     if n == 1 {
-                        back!(ALT, $exit, lo, 0, $each);
+                        back!(ALT, ($exit) as u32, lo as u32, 0, $each);
                     } else if n == e - lo {
-                        back!(RUN, i, lo, e - 1, n * $each);
+                        back!(RUN, i as u32, lo as u32, (e - 1) as u32, n * $each);
                     } else if $clean {
-                        back!(RUN_CHARS, i, lo, char_before(str, e), n * $each);
+                        back!(
+                            RUN_CHARS,
+                            i as u32,
+                            lo as u32,
+                            char_before(str, e) as u32,
+                            n * $each
+                        );
                     } else {
                         return LEFT;
                     }
@@ -942,7 +999,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             if known.is_failed(i, s) {
                                 break 'fail;
                             }
-                            back!(FAILED, i, s, 0, 0);
+                            back!(FAILED, i as u32, s as u32, 0, 0);
                         }
                     }
                     match op {
@@ -1215,7 +1272,13 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         Op::MemStartPush { num } => {
                             if MODE >= Mode::ALL {
                                 let [b, c] = mem[*num as usize];
-                                back!(START | (*num as u32) << KIND_BITS, s, b, c, 1);
+                                back!(
+                                    START | (*num as u32) << KIND_BITS,
+                                    if NEST { s as u32 } else { 0 },
+                                    b as u32,
+                                    c as u32,
+                                    1
+                                );
                                 mem[*num as usize] = [s, INVALID];
                                 i += 1;
                             } else {
@@ -1245,7 +1308,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         Op::MemEndPush { num, next } => {
                             if MODE >= Mode::ALL {
                                 let [b, c] = mem[*num as usize];
-                                back!(END | (*num as u32) << KIND_BITS, 0, b, c, 1);
+                                back!(END | (*num as u32) << KIND_BITS, 0, b as u32, c as u32, 1);
                             }
                             mem[*num as usize][1] = s;
                             i = after(i, *next);
@@ -1270,13 +1333,19 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 break 'fail;
                             }
                             let last = n_back;
-                            back!(CALL, i + 1, calls.last, 0, 1);
+                            back!(CALL, (i + 1) as u32, calls.last as u32, 0, 1);
                             calls.last = last;
                             calls.depth += 1;
                             i = *addr;
                             if let Some(Op::MemStartPush { num }) = ops.get(i) {
                                 let [b, c] = mem[*num as usize];
-                                back!(START | (*num as u32) << KIND_BITS, s, b, c, 1);
+                                back!(
+                                    START | (*num as u32) << KIND_BITS,
+                                    s as u32,
+                                    b as u32,
+                                    c as u32,
+                                    1
+                                );
                                 mem[*num as usize] = [s, INVALID];
                                 i += 1;
                             }
@@ -1294,20 +1363,20 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     let in_call = counts;
                                     for e in back[calls.last..n_back].iter().rev() {
                                         if e.kind == COUNT {
-                                            counts[e.a] = e.b as u32;
+                                            counts[e.a as usize] = e.b;
                                         }
                                     }
                                     for (id, n) in in_call.into_iter().enumerate() {
                                         if n != counts[id] {
-                                            back!(COUNT, id, n as usize, 0, 0);
+                                            back!(COUNT, id as u32, n, 0, 0);
                                         }
                                     }
                                 }
-                                back!(RETURN, 0, calls.last, 0, 1);
+                                back!(RETURN, 0, calls.last as u32, 0, 1);
                             }
-                            calls.last = b;
+                            calls.last = decode_pos(b);
                             calls.depth -= 1;
-                            i = a;
+                            i = a as usize;
                             if let Some(Op::Jump { addr }) = ops.get(i) {
                                 i = i.wrapping_add_signed(*addr as isize);
                             }
@@ -1324,7 +1393,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     && back[calls.last + 1].kind == start_kind
                                 {
                                     let st = back[calls.last + 1];
-                                    mem[*num as usize] = [st.a, s];
+                                    mem[*num as usize] = [st.a as usize, s];
                                     let coalesce = calls.last > 0 && {
                                         let pk = back[calls.last - 1].kind;
                                         pk >> KIND_BITS == *num as u32
@@ -1341,9 +1410,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                         };
                                         n_back = calls.last + 1;
                                     }
-                                    calls.last = b;
+                                    calls.last = decode_pos(b);
                                     calls.depth -= 1;
-                                    i = a;
+                                    i = a as usize;
                                     if let Some(Op::Jump { addr }) = ops.get(i) {
                                         i = i.wrapping_add_signed(*addr as isize);
                                     }
@@ -1363,10 +1432,10 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 let Some(&Back { a, b, .. }) = back.get(calls.last) else {
                                     return LEFT;
                                 };
-                                back!(RETURN, 0, calls.last, 0, 1);
-                                calls.last = b;
+                                back!(RETURN, 0, calls.last as u32, 0, 1);
+                                calls.last = decode_pos(b);
                                 calls.depth -= 1;
-                                i = a;
+                                i = a as usize;
                                 if let Some(Op::Jump { addr }) = ops.get(i) {
                                     i = i.wrapping_add_signed(*addr as isize);
                                 }
@@ -1377,7 +1446,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 return LEFT;
                             };
                             let [b, c] = mem[*num as usize];
-                            back!(END | (*num as u32) << KIND_BITS, 0, b, c, 1);
+                            back!(END | (*num as u32) << KIND_BITS, 0, b as u32, c as u32, 1);
                             mem[*num as usize] = [start, s];
                             i += 1;
                         }
@@ -1394,8 +1463,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                             hit = true;
                                             break;
                                         }
-                                        back!(FAILED, i, s, 0, 0);
-                                        back!(ALT, exit, s, 0, 1);
+                                        back!(FAILED, i as u32, s as u32, 0, 0);
+                                        back!(ALT, exit as u32, s as u32, 0, 1);
                                         s = next;
                                     }
                                 }
@@ -1425,8 +1494,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                         hit = true;
                                         break;
                                     }
-                                    back!(FAILED, i, s, 0, 0);
-                                    back!(ALT, exit, s, 0, 1);
+                                    back!(FAILED, i as u32, s as u32, 0, 0);
+                                    back!(ALT, exit as u32, s as u32, 0, 1);
                                     s += 1;
                                 }
                                 if hit {
@@ -1452,8 +1521,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                         hit = true;
                                         break;
                                     }
-                                    back!(FAILED, i, s, 0, 0);
-                                    back!(ALT, i + 1, s, 0, 1);
+                                    back!(FAILED, i as u32, s as u32, 0, 0);
+                                    back!(ALT, (i + 1) as u32, s as u32, 0, 1);
                                     s = next;
                                 }
                                 if hit {
@@ -1480,8 +1549,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                         hit = true;
                                         break;
                                     }
-                                    back!(FAILED, i, s, 0, 0);
-                                    back!(ALT, i + 1, s, 0, 1);
+                                    back!(FAILED, i as u32, s as u32, 0, 0);
+                                    back!(ALT, (i + 1) as u32, s as u32, 0, 1);
                                     s = next;
                                 }
                                 if hit {
@@ -1503,9 +1572,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     if known.is_failed(i, s) {
                                         break 'fail;
                                     }
-                                    back!(FAILED, i, s, 0, 0);
+                                    back!(FAILED, i as u32, s as u32, 0, 0);
                                     if byte(str, s) == *c {
-                                        back!(ALT, i + 1, s, 0, 1);
+                                        back!(ALT, (i + 1) as u32, s as u32, 0, 1);
                                     }
                                     let next = s + enc.mbc_enc_len(str, s);
                                     if next > end || (!ml && byte(str, s) == b'\n') {
@@ -1527,7 +1596,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     return LEFT;
                                 }
                                 let kind = PEEK | (times as u32 - 1) << KIND_BITS;
-                                back!(kind, i + 1, s, last, times);
+                                back!(kind, (i + 1) as u32, s as u32, last as u32, times);
                             }
                             if e < end {
                                 break 'fail;
@@ -1554,8 +1623,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                             hit = true;
                                             break;
                                         }
-                                        back!(FAILED, i + 1, s, 0, 0);
-                                        back!(ALT, exit, s, 0, 1);
+                                        back!(FAILED, (i + 1) as u32, s as u32, 0, 0);
+                                        back!(ALT, exit as u32, s as u32, 0, 1);
                                         s = next;
                                     }
                                 }
@@ -1627,7 +1696,13 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 if MODE >= Mode::ALL {
                                     other_way!(i.wrapping_add_signed(*addr as isize));
                                     let [b, c] = mem[*num as usize];
-                                    back!(START | (*num as u32) << KIND_BITS, s, b, c, 1);
+                                    back!(
+                                        START | (*num as u32) << KIND_BITS,
+                                        if NEST { s as u32 } else { 0 },
+                                        b as u32,
+                                        c as u32,
+                                        1
+                                    );
                                 }
                                 mem[*num as usize] = [s, INVALID];
                                 s += usize::from(*takes);
@@ -1711,9 +1786,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     if known.is_failed(i, s) {
                                         break 'fail;
                                     }
-                                    back!(FAILED, i, s, 0, 0);
+                                    back!(FAILED, i as u32, s as u32, 0, 0);
                                     if s < end && byte(str, s) == *c {
-                                        back!(ALT, exit, s, 0, 1);
+                                        back!(ALT, exit as u32, s as u32, 0, 1);
                                     }
                                     match ops
                                         .get(i + 1)
@@ -1746,7 +1821,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     };
                                     let left = peek.times - 1;
                                     let kind = PEEK | (left as u32 - 1) << KIND_BITS;
-                                    back!(kind, exit, s, s + prev_off, left);
+                                    back!(kind, exit as u32, s as u32, (s + prev_off) as u32, left);
                                     failed_for_all!(1);
                                     s = peek.last;
                                     i = exit;
@@ -1953,7 +2028,13 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 if let (true, Op::PushMem { num, .. }) = (MODE >= Mode::ALL, op) {
                                     // the operation after it, which starts the group
                                     let [b, c] = mem[*num as usize];
-                                    back!(START | (*num as u32) << KIND_BITS, s, b, c, 1);
+                                    back!(
+                                        START | (*num as u32) << KIND_BITS,
+                                        if NEST { s as u32 } else { 0 },
+                                        b as u32,
+                                        c as u32,
+                                        1
+                                    );
                                     mem[*num as usize] = [s, INVALID];
                                     i += 1;
                                 }
@@ -1996,7 +2077,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         Op::Repeat { id, addr } if MODE != Mode::NONE => {
                             let id = *id as usize;
                             if MODE >= Mode::ALL {
-                                back!(COUNT, id, counts[id] as usize, 0, 1);
+                                back!(COUNT, id as u32, counts[id], 0, 1);
                             }
                             counts[id] = 0;
                             if reg.repeat_range[id].lower == 0 {
@@ -2025,7 +2106,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             // `ALT` on loop exit also pops `COUNT` instead of accumulating an
                             // extra entry per exited repeat loop.
                             if MODE >= Mode::ALL {
-                                back!(COUNT, id, prev as usize, 0, 1);
+                                back!(COUNT, id as u32, prev, 0, 1);
                             }
                         }
 
@@ -2039,7 +2120,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     // as many as there have to be, without a choice
                                     let lower = range.lower as usize;
                                     let (e, n) = up_to(Some(body), lower, enc, str, s);
-                                    back!(COUNT, id, counts[id] as usize, 0, n + 1);
+                                    back!(COUNT, id as u32, counts[id], 0, n + 1);
                                     if n < lower {
                                         break 'fail;
                                     }
@@ -2052,7 +2133,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     continue;
                                 }
                             }
-                            back!(COUNT, id, counts[id] as usize, 0, 1);
+                            back!(COUNT, id as u32, counts[id], 0, 1);
                             counts[id] = 0;
                             if reg.repeat_range[id].lower == 0 {
                                 other_way!(i + 1);
@@ -2063,7 +2144,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         }
                         Op::RepeatIncNg { id } if MODE >= Mode::ALL => {
                             let id = *id as usize;
-                            back!(COUNT, id, counts[id] as usize, 0, 1);
+                            back!(COUNT, id as u32, counts[id], 0, 1);
                             let range = &reg.repeat_range[id];
                             let n = counts[id] + 1;
                             counts[id] = n;
@@ -2106,7 +2187,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 continue;
                             }
                             if MODE >= Mode::ALL {
-                                back!(MARK, *id as usize, s, 0, 1);
+                                back!(MARK, *id as u32, s as u32, 0, 1);
                                 i += 1;
                             } else if MODE == Mode::SOME {
                                 if let Some((is_set, to)) = condition(ops, i, mem) {
@@ -2122,7 +2203,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                         }
                         Op::CutToMark { id, restore_pos } if MODE >= Mode::ALL => {
-                            let Some(at) = cut(back, &mut n_back, *id as usize) else {
+                            let Some(at) = cut(back, &mut n_back, *id as u32) else {
                                 return LEFT;
                             };
                             if *restore_pos {
@@ -2136,33 +2217,33 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             };
                             n_back = k;
                             let e = back[k];
-                            if e.kind == MARK && e.a == *id as usize {
+                            if e.kind == MARK && e.a == *id as u32 {
                                 i += 1;
                                 break;
                             }
                             undo(&e, mem, &mut counts, &mut calls);
                         },
                         Op::EmptyCheckStart { mem } if MODE >= Mode::ALL => {
-                            back!(EMPTY, *mem as usize, s, 0, 1);
+                            back!(EMPTY, *mem as u32, s as u32, 0, 1);
                             i += 1;
                         }
                         Op::EmptyCheckEnd { mem } if MODE >= Mode::ALL => {
-                            let id = *mem as usize;
+                            let id = *mem as u32;
                             let mut down = back[..n_back].iter().rev();
                             let Some(e) = down.find(|e| e.kind == EMPTY && e.a == id) else {
                                 return LEFT;
                             };
                             // an empty loop skips the next operation
-                            i += if e.b == s { 2 } else { 1 };
+                            i += if e.b as usize == s { 2 } else { 1 };
                         }
                         Op::SaveVal { .. } if MODE >= Mode::ALL => {
-                            back!(KEEP, 0, s, 0, 1);
+                            back!(KEEP, 0, s as u32, 0, 1);
                             i += 1;
                         }
                         Op::UpdateVar { .. } if MODE >= Mode::ALL => {
                             // a failure does not restore it
                             if let Some(e) = back[..n_back].iter().rev().find(|e| e.kind == KEEP) {
-                                keep = e.b;
+                                keep = e.b as usize;
                             }
                             i += 1;
                         }
@@ -2244,7 +2325,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         if e.kind == ALT {
                             n_back = k;
                             others += 1;
-                            break Some(Some((e.a, e.b)));
+                            break Some(Some((e.a as usize, e.b as usize)));
                         }
                         match e.kind & KIND {
                             FAILED if MODE == Mode::KNOWN => {
@@ -2253,10 +2334,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                             RUN => {
                                 n_back = k;
-                                let Some((addr, follow)) = loop_at(reg, e.a) else {
+                                let op_idx = e.a as usize;
+                                let Some((addr, follow)) = loop_at(reg, op_idx) else {
                                     break Some(None);
                                 };
-                                let (lo, hi) = (e.b, e.c);
+                                let (lo, hi) = (e.b as usize, e.c as usize);
                                 let place = if hi < end
                                     && follow.then == 0
                                     && bitset_at(&follow.set, u32::from(str[hi]))
@@ -2277,10 +2359,10 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 };
                                 others += 1;
                                 if p > lo {
-                                    e.c = p - 1;
+                                    e.c = (p - 1) as u32;
                                     n_back = k + 1;
                                 }
-                                break Some(Some((e.a.wrapping_add_signed(addr as isize), p)));
+                                break Some(Some((op_idx.wrapping_add_signed(addr as isize), p)));
                             }
                             RUN_CHARS | PEEK => break None,
                             _ => {
@@ -2316,7 +2398,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         if e.kind == FAILED {
                             n_failed -= 1;
                             debug_assert!(n_failed <= n_back);
-                            known.mark_failed(e.a, e.b);
+                            known.mark_failed(e.a as usize, e.b as usize);
                             continue;
                         }
                     }
@@ -2462,16 +2544,18 @@ const MOST_BYTES: usize = 6;
 #[inline(always)]
 fn undo(e: &Back, mem: &mut [[usize; 2]], counts: &mut [u32; MOST_REPEATS], calls: &mut Calls) {
     match e.kind & KIND {
-        START | END | RESTORE => mem[(e.kind >> KIND_BITS) as usize] = [e.b, e.c],
+        START | END | RESTORE => {
+            mem[(e.kind >> KIND_BITS) as usize] = [decode_pos(e.b), decode_pos(e.c)];
+        }
         CALL => {
-            calls.last = e.b;
+            calls.last = decode_pos(e.b);
             calls.depth -= 1;
         }
         RETURN => {
-            calls.last = e.b;
+            calls.last = decode_pos(e.b);
             calls.depth += 1;
         }
-        COUNT => counts[e.a] = e.b as u32,
+        COUNT => counts[e.a as usize] = e.b,
         _ => {}
     }
 }
@@ -2618,14 +2702,15 @@ fn go_back_to<const MODE: u8>(
         // the one there is most of
         if e.kind == ALT {
             *others += 1;
-            return Some((e.a, e.b));
+            return Some((e.a as usize, e.b as usize));
         }
         match e.kind & KIND {
             // `run` sees to it
             FAILED => return None,
             RUN | RUN_CHARS => {
-                let (addr, follow) = loop_at(reg, e.a)?;
-                let (lo, hi) = (e.b, e.c);
+                let op_idx = e.a as usize;
+                let (addr, follow) = loop_at(reg, op_idx)?;
+                let (lo, hi) = (e.b as usize, e.c as usize);
                 let (place, passed) = if e.kind == RUN {
                     let place = last_place_apart(reg, follow, str, lo, hi, str.len());
                     (place, place.map_or(hi - lo + 1, |p| hi - p))
@@ -2645,23 +2730,24 @@ fn go_back_to<const MODE: u8>(
                 *others += 1;
                 if p > lo {
                     e.c = if e.kind == RUN {
-                        p - 1
+                        (p - 1) as u32
                     } else {
-                        char_before(str, p)
+                        char_before(str, p) as u32
                     };
                     *n_back = k + 1;
                 }
-                return Some((e.a.wrapping_add_signed(addr as isize), p));
+                return Some((op_idx.wrapping_add_signed(addr as isize), p));
             }
             PEEK => {
-                let (p, left) = (e.c, e.kind >> KIND_BITS);
+                let (p, left) = (e.c as usize, e.kind >> KIND_BITS);
                 *others += 1;
                 if left != 0 {
                     e.kind -= 1 << KIND_BITS;
-                    e.c = e.b + last_byte(byte(str, p), str.get(e.b..p)?)?;
+                    let lo = e.b as usize;
+                    e.c = (lo + last_byte(byte(str, p), str.get(lo..p)?)?) as u32;
                     *n_back = k + 1;
                 }
-                return Some((e.a, p));
+                return Some((e.a as usize, p));
             }
             _ => undo(e, mem, counts, calls),
         }
@@ -3039,6 +3125,40 @@ pub(super) fn put_groups_all(region: &mut Region, mem: &[[usize; 2]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_pos_roundtrip_and_invalid() {
+        for pos in [
+            0usize,
+            1,
+            123_456,
+            MAX_BACK_POS,
+            MAX_BACK_POS + MOST_BYTES,
+            INVALID,
+        ] {
+            assert_eq!(decode_pos(pos as u32), pos);
+        }
+    }
+
+    #[test]
+    fn grow_back_slot_enforces_limits_and_chunks() {
+        let mut back = Vec::new();
+        assert!(grow_back_slot(&mut back, 0, 10).is_ok());
+        assert_eq!(back.len(), 10);
+        assert_eq!(
+            grow_back_slot(&mut back, 10, 10).unwrap_err(),
+            ONIGERR_MATCH_STACK_LIMIT_OVER as isize
+        );
+        assert_eq!(
+            grow_back_slot(&mut back, i32::MAX as usize, usize::MAX).unwrap_err(),
+            LEFT
+        );
+        // Chunked growth caps each fill step at MAX_BACK_FILL_STEP.
+        back.resize(MAX_BACK_FILL_STEP * 2, Back::default());
+        let len_before = back.len();
+        assert!(grow_back_slot(&mut back, len_before, usize::MAX).is_ok());
+        assert_eq!(back.len(), len_before + MAX_BACK_FILL_STEP);
+    }
 
     /// `peek_run_utf8_stop` against going from character to character, in texts with so much that is not
     /// well-formed that the scan starts again soon, late or never.
