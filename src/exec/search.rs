@@ -1492,6 +1492,11 @@ fn light_first<'a, R: SearchRegion<'a>>(
         mp.retry_limit_in_search,
         area.from,
     );
+    let way = if bounds.has_to_count(str.len()) {
+        way.with_all()
+    } else {
+        way
+    };
     let n = reg.num_mem as usize + 1;
     if !has_room_for(&mut mp.mem, n) {
         return Err(0);

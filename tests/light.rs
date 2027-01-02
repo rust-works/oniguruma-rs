@@ -1704,6 +1704,127 @@ fn known_mode_accounts_prefix_returns_in_search_retry_limit() {
     );
 }
 
+/// Loops that go on to the end of the text from each start, and fail there, do not take a time that is the
+/// square of its length, where C comes to a limit: the light matcher does not count all that C goes back
+/// to, unless the limits are low for the text.
+#[test]
+fn what_fails_far_from_each_start_is_bounded_by_the_limits() {
+    let time = std::time::Instant::now();
+    for pattern in [
+        r"(a)+x",
+        r"(a)+?x",
+        r"(a){2,}?[xy]",
+        r"(?:a|b)*\zx",
+        r"(?:a|b)+x",
+        r"(?:a|b){2,}?[xy]",
+    ] {
+        let re = compile(pattern, 0).unwrap();
+        // 1,000 times what the limits allow, and more, if they are not kept
+        let text = format!("{}\r", "a".repeat(200_000));
+        for (in_match, in_search) in [(5_000, 0), (10_000_000, 1_000_000)] {
+            let mut scratch = Scratch::new();
+            scratch.set_retry_limit_in_match(in_match);
+            scratch.set_retry_limit_in_search(in_search);
+            let got = search(&re, &mut scratch, text.as_bytes(), 0);
+            assert!(
+                got == Ok(None) || matches!(got, Err(e) if is_limit(e)),
+                "{pattern}: {got:?}"
+            );
+        }
+        // and none that C does not come to, on both sides of where it starts to count
+        for (n, retries) in [
+            (40, 60),
+            (40, 40),
+            (40, 41),
+            (300, 300),
+            (300, 301),
+            (300, 5_000),
+        ] {
+            agree(
+                &re,
+                pattern,
+                format!("{}\r", "a".repeat(n)).as_bytes(),
+                retries,
+                0,
+            );
+        }
+    }
+    let time = time.elapsed();
+    assert!(time < std::time::Duration::from_secs(20), "{time:?}");
+
+    // What `Mode::KNOWN` does not remember goes back to what it knows to fail, from each start.
+    let re = compile(r"(?>a+?)+(a)??", ONIG_OPTION_FIND_LONGEST).unwrap();
+    let mut scratch = Scratch::new();
+    scratch.set_retry_limit_in_match(10_000_000);
+    scratch.set_retry_limit_in_search(20_000);
+    assert_eq!(
+        search(&re, &mut scratch, "a".repeat(2_000).as_bytes(), 0),
+        Err(ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER)
+    );
+}
+
+/// Loops before what `Mode::KNOWN` remembers are gone through again and again: each place that they pass
+/// counts, as it does in C.
+#[test]
+fn loops_before_what_is_remembered_are_bounded_by_the_limits() {
+    let time = std::time::Instant::now();
+    for pattern in [
+        r"(?:a{1,30000}?b|a)+c.*d",
+        r"(?:a{3,30000}?b|a)+c.*d",
+        r"(?:(a{1,30000}?)b|a){1,9000}c.*d",
+        r"(?:a+?b|a){1,9000}c.*d",
+        r"(?:(a+?)b|a){1,9000}c.*d",
+        r"(?:[aあ]+?b|[aあ]){1,9000}c.*d",
+        r"(?:a{2,9000}b|a){1,9000}c.*d",
+        r"(?:[aあ]{2,9000}b|[aあ]){1,9000}c.*d",
+    ] {
+        let re = compile(pattern, 0).unwrap();
+        for text in ["a".repeat(8_000), "あ".repeat(8_000)] {
+            for (in_match, in_search) in [(5_000, 0), (10_000_000, 1_000_000)] {
+                let mut scratch = Scratch::new();
+                scratch.set_retry_limit_in_match(in_match);
+                scratch.set_retry_limit_in_search(in_search);
+                let got = search(&re, &mut scratch, text.as_bytes(), 0);
+                assert!(
+                    got == Ok(None) || matches!(got, Err(e) if is_limit(e)),
+                    "{pattern}: {got:?}"
+                );
+            }
+        }
+        for n in [5, 20, 60] {
+            for tail in ["", "b", "cd", "bacad", "bcad"] {
+                for retries in [60, 300, 1_000, 5_000] {
+                    agree(
+                        &re,
+                        pattern,
+                        format!("{}{tail}", "a".repeat(n)).as_bytes(),
+                        retries,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+    let time = time.elapsed();
+    assert!(time < std::time::Duration::from_secs(20), "{time:?}");
+}
+
+/// What one attempt has remembered is not there for the next, where it depends on a group.
+#[test]
+fn what_is_remembered_for_one_attempt_is_forgotten() {
+    // The attempt at the first `a` goes back often, and finds that `\1x` fails at the last `b`. For the
+    // next one, whose group is `b`, it does not.
+    for n in [12, 18, 40, 200] {
+        let re = compile(r"(.)(?:a|aa|b)+\1x", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let text = format!("ab{}bx", "a".repeat(n));
+        let mut scratch = Scratch::new();
+        let got = search(&re, &mut scratch, text.as_bytes(), 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got[0], Some((1, n + 4)), "{n}");
+    }
+}
+
 /// Regression for `Known::max_s`: truncated UTF-8 advancing `s > str.len()` (`[^a]` / `\W`)
 /// inside `Mode::KNOWN` must not read stale failed bits left by a longer prior search on the
 /// same `Scratch`.
