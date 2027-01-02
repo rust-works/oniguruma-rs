@@ -2621,6 +2621,26 @@ fn teddy_prefilter_agrees_with_full_matcher() {
     }
 }
 
+/// Repeats of what has no bytes, in each other, must not take 3 times as long to compile for each
+/// level: 30 levels would never end.
+#[test]
+fn nested_empty_repeats_compile_fast() {
+    for (open, close) in [("(", "){3}"), ("(?:", "(?=a)){3}"), ("(?>", "\\b){3}")] {
+        for levels in 1..=30 {
+            let nested = format!("{}(){}", open.repeat(levels), close.repeat(levels));
+            let pattern = format!("foo|{nested}bar");
+            let start = std::time::Instant::now();
+            let result = Regex::new(pattern.as_bytes(), 0);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "{pattern} took {:?}",
+                start.elapsed()
+            );
+            assert!(result.is_ok(), "{pattern}");
+        }
+    }
+}
+
 /// Texts where the scan for `.*x` stops at what is not well-formed and goes on behind it, and `\W` of
 /// ASCII over other characters, of which some are longer than they have to be.
 #[test]
