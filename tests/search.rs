@@ -699,3 +699,70 @@ fn an_empty_round_that_sets_a_group_goes_on() {
         assert_eq!(span_at_first(pattern, subject), want, "{pattern}");
     }
 }
+
+/// Inline capture spans (`<= 7` groups), spilling to heap (`>= 8` groups), and `one_pass`
+/// `Mode::ALL` inline `Back` spilling past 16 entries all preserve spans, names, and limits.
+#[test]
+fn inline_scratch_and_back_spills_preserve_behaviour() {
+    let re7 = compile("(?<a>a)(b)(c)(d)(e)(f)(?<a>g)");
+    let re8 = compile("(a)(b)(c)(d)(e)(f)(g)(h)");
+    let re2 = compile("(?<x>a)(?<x>b)?");
+    let mut sc = Scratch::new();
+    assert!(sc.is_empty());
+    assert_eq!(sc.len(), 0);
+    assert_eq!(sc.span(0), None);
+
+    // 7 groups fits inline.
+    assert!(re7.search_in(&mut sc, b"abcdefg", 0).unwrap());
+    assert!(!sc.is_empty());
+    assert_eq!(sc.len(), 8);
+    assert_eq!(sc.span(0), Some((0, 7)));
+    assert_eq!(sc.span(7), Some((6, 7)));
+    assert_eq!(sc.span(8), None);
+    assert_eq!(re7.name_to_backref_number(b"a", Some(&sc)).unwrap(), 7);
+
+    // Clone preserves inline spans independently.
+    let cloned = sc.clone();
+    assert_eq!(cloned.len(), 8);
+    assert_eq!(cloned.span(7), Some((6, 7)));
+
+    // Search past end of subject still clears/updates len to the pattern's span count.
+    assert!(!re2.search_in(&mut sc, b"ab", 10).unwrap());
+    assert_eq!(sc.len(), 3);
+    assert_eq!(sc.span(0), None);
+
+    // 8 groups spills to heap and stays consistent across smaller subsequent patterns.
+    assert!(re8.search_in(&mut sc, b"abcdefgh", 0).unwrap());
+    assert_eq!(sc.len(), 9);
+    assert_eq!(sc.span(8), Some((7, 8)));
+    assert!(re2.search_in(&mut sc, b"a", 0).unwrap());
+    assert_eq!(sc.len(), 3);
+    assert_eq!(sc.span(1), Some((0, 1)));
+    assert_eq!(sc.span(2), None);
+    assert_eq!(re2.name_to_backref_number(b"x", Some(&sc)).unwrap(), 1);
+    assert_eq!(cloned.span(7), Some((6, 7)));
+
+    // Mode::ALL inline Back buffer (16 entries): exercise <= 16, exact boundary, > 16 spill,
+    // and matching against `force_full()` with tight stack limits.
+    let nested = compile(r"(?<n>\((?:[^()]|\g<n>)*\))");
+    for depth in [1usize, 8, 16, 17, 20] {
+        let s = format!("{}x{}", "(".repeat(depth), ")".repeat(depth));
+        let mut sc = Scratch::new();
+        for _ in 0..4 {
+            assert!(nested.search_in(&mut sc, s.as_bytes(), 0).unwrap());
+            assert_eq!(sc.span(0), Some((0, s.len())));
+        }
+    }
+    // Ambiguous body inside called group pushes > 350 Back entries (past C's 320 alloca-doubling floor).
+    let ambig_call = compile(r"(?<n>\((?:a|ab|\g<n>)*\))");
+    let deep_back = format!("({}x)", "a".repeat(400));
+    let mut sc = Scratch::new();
+    sc.set_match_stack_limit(350);
+    for _ in 0..4 {
+        let err = ambig_call
+            .search_in(&mut sc, deep_back.as_bytes(), 0)
+            .unwrap_err()
+            .code;
+        assert_eq!(err, oniguruma_rs::error::ONIGERR_MATCH_STACK_LIMIT_OVER);
+    }
+}

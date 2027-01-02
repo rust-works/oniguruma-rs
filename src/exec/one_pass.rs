@@ -20,7 +20,7 @@ use super::vm::{
     step_cclass_not, step_mb, step_mix, step_other, step_word, string_cmp_ic, Ascii, ASCII_ALL,
     ASCII_NOT_NEWLINE, MAX_NEST_LEVEL,
 };
-use super::{fill, lengthen, stack::INVALID, Region};
+use super::{fill, lengthen, stack::INVALID, RegionRef};
 use crate::compile::{
     First, Follow, Lazy, Mode, Next, OnePass, Op, Regex, TextSegmentBoundaryType, MOST_REPEATS,
 };
@@ -670,38 +670,52 @@ impl Known {
     }
 }
 
-/// Makes room for `n_back` in `back`, enforcing `limit` and the `i32::MAX` index cap for
-/// 16-byte `Back` entries. Returns the writable slot, or an error/handoff code.
+/// Number of `Back` entries kept inline in `Work` in `Mode::ALL` before spilling to `Work::back`.
+const INLINE_BACK: usize = 16;
+
+/// Makes room for `n_back` in `work_back`, enforcing `limit` and the `i32::MAX` index cap for
+/// 16-byte `Back` entries. Copies `inline_prefix` on the initial spill from `Work::inline_back`.
 #[cold]
 #[inline(never)]
-fn grow_back_slot(back: &mut Vec<Back>, n_back: usize, limit: usize) -> Result<&mut Back, isize> {
+fn grow_back_from<'a>(
+    work_back: &'a mut Vec<Back>,
+    inline_prefix: &[Back],
+    n_back: usize,
+    limit: usize,
+) -> Result<&'a mut [Back], isize> {
     if n_back >= limit {
         return Err(ONIGERR_MATCH_STACK_LIMIT_OVER as isize);
     }
     if n_back >= i32::MAX as usize {
         return Err(LEFT);
     }
-    let add = if back.is_empty() {
+    let was_empty = work_back.is_empty();
+    let add = if was_empty {
         FIRST_BACK
     } else {
-        back.len().clamp(MIN_BACK_FILL_STEP, MAX_BACK_FILL_STEP)
+        work_back
+            .len()
+            .clamp(MIN_BACK_FILL_STEP, MAX_BACK_FILL_STEP)
     };
-    let new_len = back
+    let new_len = work_back
         .len()
         .saturating_add(add)
         .max(n_back + 1)
         .min(limit)
         .min(i32::MAX as usize);
-    if back.try_reserve(new_len - back.len()).is_err() {
+    if work_back.try_reserve(new_len - work_back.len()).is_err() {
         // Initial allocation failure falls back to `match_at` (which uses stack space).
-        return Err(if back.is_empty() {
+        return Err(if was_empty {
             LEFT
         } else {
             ONIGERR_MEMORY as isize
         });
     }
-    back.resize(new_len, Back::default());
-    back.get_mut(n_back).ok_or(ONIGERR_MEMORY as isize)
+    work_back.resize(new_len, Back::default());
+    if was_empty && !inline_prefix.is_empty() {
+        work_back[..inline_prefix.len()].copy_from_slice(inline_prefix);
+    }
+    Ok(&mut work_back[..])
 }
 
 #[inline]
@@ -757,6 +771,7 @@ pub(crate) struct Work {
     /// Snapshot of `mem[1..=num_mem]` for the longest match found so far under
     /// `ONIG_OPTION_FIND_LONGEST`.
     best_mem: Vec<[usize; 2]>,
+    inline_back: [Back; INLINE_BACK],
 }
 
 impl Work {
@@ -938,7 +953,8 @@ fn run<
     } = *light;
     let mem = &mut mem[..];
     let Work {
-        back,
+        inline_back,
+        back: work_back,
         known,
         best_mem,
     } = &mut **work;
@@ -958,10 +974,16 @@ fn run<
         bounds.stack_limit
     };
     debug_assert!(MODE < Mode::ALL || (end <= MAX_BACK_POS && u32::try_from(ops.len()).is_ok()));
-    if MODE == Mode::ALL {
+    let inline_cap = if MODE == Mode::ALL {
+        INLINE_BACK.min(stack_limit)
+    } else {
+        0
+    };
+    let mut on_heap = MODE != Mode::ALL || !work_back.is_empty();
+    if MODE == Mode::ALL && on_heap {
         let cap = stack_limit.min(i32::MAX as usize);
-        if back.len() > cap {
-            back.truncate(cap);
+        if work_back.len() > cap {
+            work_back.truncate(cap);
         }
     }
     let clear_mem = mem.len() > 1 && (MODE != Mode::NONE || !light.all_groups_set);
@@ -1042,36 +1064,63 @@ fn run<
                 }
             };
         }
+        macro_rules! back_slice {
+            () => {
+                if MODE == Mode::ALL && !on_heap {
+                    &mut inline_back[..inline_cap]
+                } else {
+                    &mut work_back[..]
+                }
+            };
+        }
         macro_rules! back {
             ($kind:expr, $a:expr, $b:expr, $c:expr, $_n:expr) => {{
-                if MODE == Mode::KNOWN && $kind != FAILED && n_back - n_failed >= bounds.stack_limit
-                {
-                    return ONIGERR_MATCH_STACK_LIMIT_OVER as isize;
-                }
-                let slot = match back.get_mut(n_back) {
-                    Some(slot) => slot,
-                    None => {
-                        let limit = if MODE == Mode::ALL {
-                            stack_limit
-                        } else {
-                            usize::MAX
-                        };
-                        match grow_back_slot(back, n_back, limit) {
-                            Ok(slot) => slot,
+                if MODE == Mode::ALL {
+                    let slot = if !on_heap && n_back < inline_cap {
+                        &mut inline_back[n_back]
+                    } else if on_heap && n_back < work_back.len() {
+                        &mut work_back[n_back]
+                    } else {
+                        let prefix = if on_heap { &[] } else { &inline_back[..n_back] };
+                        match grow_back_from(work_back, prefix, n_back, stack_limit) {
+                            Ok(slice) => {
+                                on_heap = true;
+                                &mut slice[n_back]
+                            }
                             Err(code) => return code,
                         }
+                    };
+                    *slot = Back {
+                        kind: $kind,
+                        a: $a,
+                        b: $b,
+                        c: $c,
+                    };
+                } else {
+                    if MODE == Mode::KNOWN
+                        && $kind != FAILED
+                        && n_back - n_failed >= bounds.stack_limit
+                    {
+                        return ONIGERR_MATCH_STACK_LIMIT_OVER as isize;
                     }
-                };
-                *slot = Back {
-                    kind: $kind,
-                    a: $a,
-                    b: $b,
-                    c: $c,
-                };
-                n_back += 1;
-                if MODE == Mode::KNOWN && $kind == FAILED {
-                    n_failed += 1;
+                    let slot = match work_back.get_mut(n_back) {
+                        Some(slot) => slot,
+                        None => match grow_back_from(work_back, &[], n_back, usize::MAX) {
+                            Ok(slice) => &mut slice[n_back],
+                            Err(code) => return code,
+                        },
+                    };
+                    *slot = Back {
+                        kind: $kind,
+                        a: $a,
+                        b: $b,
+                        c: $c,
+                    };
+                    if MODE == Mode::KNOWN && $kind == FAILED {
+                        n_failed += 1;
+                    }
                 }
+                n_back += 1;
             }};
         }
         // After a loop at `i`, which goes on at `$exit` from each of the `$n` places from `$lo` on.
@@ -1643,7 +1692,7 @@ fn run<
                             go_straight!();
                         }
                         Op::Return if MODE == Mode::ALL && NEST => {
-                            let Some(&Back { a, b, .. }) = back.get(calls.last) else {
+                            let Some(&Back { a, b, .. }) = back_slice!().get(calls.last) else {
                                 return LEFT;
                             };
                             if reg.repeat_range.is_empty() && n_back == calls.last + 1 {
@@ -1652,7 +1701,7 @@ fn run<
                                 if !reg.repeat_range.is_empty() {
                                     // `repeat_count` does not see what has been counted in the call
                                     let in_call = counts;
-                                    for e in back[calls.last..n_back].iter().rev() {
+                                    for e in back_slice!()[calls.last..n_back].iter().rev() {
                                         if e.kind == COUNT {
                                             counts[e.a as usize] = e.b;
                                         }
@@ -1676,24 +1725,24 @@ fn run<
                             if let (Some(Op::Return), true) =
                                 (ops.get(i + 1), reg.repeat_range.is_empty())
                             {
-                                let Some(&Back { a, b, .. }) = back.get(calls.last) else {
+                                let bs = back_slice!();
+                                let Some(&Back { a, b, .. }) = bs.get(calls.last) else {
                                     return LEFT;
                                 };
                                 let start_kind = START | (*num as u32) << KIND_BITS;
-                                if n_back == calls.last + 2
-                                    && back[calls.last + 1].kind == start_kind
+                                if n_back == calls.last + 2 && bs[calls.last + 1].kind == start_kind
                                 {
-                                    let st = back[calls.last + 1];
+                                    let st = bs[calls.last + 1];
                                     mem[*num as usize] = [st.a as usize, s];
                                     let coalesce = calls.last > 0 && {
-                                        let pk = back[calls.last - 1].kind;
+                                        let pk = bs[calls.last - 1].kind;
                                         pk >> KIND_BITS == *num as u32
                                             && matches!(pk & KIND, RESTORE | START | END)
                                     };
                                     if coalesce {
                                         n_back = calls.last;
                                     } else {
-                                        back[calls.last] = Back {
+                                        bs[calls.last] = Back {
                                             kind: RESTORE | (*num as u32) << KIND_BITS,
                                             a: 0,
                                             b: st.b,
@@ -1710,7 +1759,8 @@ fn run<
                                     continue;
                                 }
                             }
-                            let Some(start) = start_of(&back[..n_back], *num as u32) else {
+                            let Some(start) = start_of(&back_slice!()[..n_back], *num as u32)
+                            else {
                                 return LEFT;
                             };
                             mem[*num as usize] = [start, s];
@@ -1720,7 +1770,7 @@ fn run<
                             if let (Some(Op::Return), true) =
                                 (ops.get(i), reg.repeat_range.is_empty())
                             {
-                                let Some(&Back { a, b, .. }) = back.get(calls.last) else {
+                                let Some(&Back { a, b, .. }) = back_slice!().get(calls.last) else {
                                     return LEFT;
                                 };
                                 back!(RETURN, 0, calls.last as u32, 0, 1);
@@ -1733,7 +1783,8 @@ fn run<
                             }
                         }
                         Op::MemEndPushRec { num } if MODE == Mode::ALL && NEST => {
-                            let Some(start) = start_of(&back[..n_back], *num as u32) else {
+                            let Some(start) = start_of(&back_slice!()[..n_back], *num as u32)
+                            else {
                                 return LEFT;
                             };
                             let [b, c] = mem[*num as usize];
@@ -2583,7 +2634,7 @@ fn run<
                             }
                         }
                         Op::CutToMark { id, restore_pos } if MODE >= Mode::ALL => {
-                            let Some(at) = cut(back, &mut n_back, *id as u32) else {
+                            let Some(at) = cut(back_slice!(), &mut n_back, *id as u32) else {
                                 return LEFT;
                             };
                             if *restore_pos {
@@ -2596,7 +2647,7 @@ fn run<
                                 return LEFT;
                             };
                             n_back = k;
-                            let e = back[k];
+                            let e = back_slice!()[k];
                             if e.kind == MARK && e.a == *id as u32 {
                                 i += 1;
                                 break;
@@ -2609,7 +2660,7 @@ fn run<
                         }
                         Op::EmptyCheckEnd { mem } if MODE >= Mode::ALL => {
                             let id = *mem as u32;
-                            let mut down = back[..n_back].iter().rev();
+                            let mut down = back_slice!()[..n_back].iter().rev();
                             let Some(e) = down.find(|e| e.kind == EMPTY && e.a == id) else {
                                 return LEFT;
                             };
@@ -2622,7 +2673,11 @@ fn run<
                         }
                         Op::UpdateVar { .. } if MODE >= Mode::ALL => {
                             // a failure does not restore it
-                            if let Some(e) = back[..n_back].iter().rev().find(|e| e.kind == KEEP) {
+                            if let Some(e) = back_slice!()[..n_back]
+                                .iter()
+                                .rev()
+                                .find(|e| e.kind == KEEP)
+                            {
                                 keep = e.b as usize;
                             }
                             i += 1;
@@ -2712,7 +2767,7 @@ fn run<
                         let Some(k) = n_back.checked_sub(1) else {
                             break None;
                         };
-                        let Some(e) = back.get_mut(k) else {
+                        let Some(e) = back_slice!().get_mut(k) else {
                             break None;
                         };
                         if e.kind == ALT {
@@ -2782,7 +2837,7 @@ fn run<
                                 mem,
                                 &mut counts,
                                 &mut calls,
-                                back,
+                                back_slice!(),
                                 at,
                             );
                             (n_back, others) = (way.n_back, way.others);
@@ -2795,7 +2850,7 @@ fn run<
                     }
                     // Only mark `FAILED` when an entry was actually popped.
                     if let (Mode::KNOWN, None, true) = (MODE, found, n_back < prev) {
-                        let e = back[n_back];
+                        let e = work_back[n_back];
                         if e.kind == FAILED {
                             n_failed -= 1;
                             debug_assert!(n_failed <= n_back);
@@ -3692,7 +3747,7 @@ fn up_to(body: Option<&Op>, most: usize, enc: Encoding, str: &[u8], s: usize) ->
 }
 
 /// The groups of a match, to the region.
-pub(super) fn put_groups(region: &mut Region, mem: &[[usize; 2]]) {
+pub(super) fn put_groups(region: &mut RegionRef<'_>, mem: &[[usize; 2]]) {
     let to = region.beg[1..].iter_mut().zip(&mut region.end[1..]);
     for ((beg, end), at) in to.zip(&mem[1..]) {
         if at[1] != INVALID {
@@ -3704,7 +3759,7 @@ pub(super) fn put_groups(region: &mut Region, mem: &[[usize; 2]]) {
 /// The groups of a match, to the region, when `OnePass::all_groups_set()` proves every group
 /// `1..=num_mem` was written with non-`INVALID` positions.
 #[inline]
-pub(super) fn put_groups_all(region: &mut Region, mem: &[[usize; 2]]) {
+pub(super) fn put_groups_all(region: &mut RegionRef<'_>, mem: &[[usize; 2]]) {
     let len = mem.len().saturating_sub(1);
     let (Some(begs), Some(ends), Some(src)) = (
         region.beg.get_mut(1..1 + len),
@@ -3742,20 +3797,28 @@ mod tests {
     #[test]
     fn grow_back_slot_enforces_limits_and_chunks() {
         let mut back = Vec::new();
-        assert!(grow_back_slot(&mut back, 0, 10).is_ok());
-        assert_eq!(back.len(), 10);
+        let prefix = [Back {
+            kind: ALT,
+            a: 7,
+            b: 11,
+            c: 13,
+        }; 3];
+        let slice = grow_back_from(&mut back, &prefix, 3, 10).unwrap();
+        assert_eq!(slice.len(), 10);
+        assert_eq!(slice[2].a, 7);
+        assert_eq!(slice[2].b, 11);
         assert_eq!(
-            grow_back_slot(&mut back, 10, 10).unwrap_err(),
+            grow_back_from(&mut back, &[], 10, 10).unwrap_err(),
             ONIGERR_MATCH_STACK_LIMIT_OVER as isize
         );
         assert_eq!(
-            grow_back_slot(&mut back, i32::MAX as usize, usize::MAX).unwrap_err(),
+            grow_back_from(&mut back, &[], i32::MAX as usize, usize::MAX).unwrap_err(),
             LEFT
         );
         // Chunked growth caps each fill step at MAX_BACK_FILL_STEP.
         back.resize(MAX_BACK_FILL_STEP * 2, Back::default());
         let len_before = back.len();
-        assert!(grow_back_slot(&mut back, len_before, usize::MAX).is_ok());
+        assert!(grow_back_from(&mut back, &[], len_before, usize::MAX).is_ok());
         assert_eq!(back.len(), len_before + MAX_BACK_FILL_STEP);
     }
 

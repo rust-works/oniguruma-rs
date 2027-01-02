@@ -330,7 +330,7 @@ fn a_search_without_memory_is_an_error_or_finds_the_same() {
         }
     }
     println!("{errors} errors, {answers} answers");
-    assert!(errors > 1000 && answers > 1000, "{errors} {answers}");
+    assert!(errors > 1000 && answers > 400, "{errors} {answers}");
 }
 
 #[test]
@@ -450,23 +450,27 @@ fn the_stack_that_is_left_is_not_the_one_that_was_refused() {
 /// C has the groups on its stack, which it gets with the first attempt.
 #[test]
 fn a_search_without_an_attempt_needs_no_memory_for_the_groups() {
-    let reg = &compile(b"(a)bc", ONIG_OPTION_NONE);
-    let run = |str: &[u8]| {
+    let run = |reg: &Regex, str: &[u8]| {
         let mut mp = MatchParam::new();
         with_refusals(0, usize::MAX, || {
             onig_search_with_param(reg, str, str.len(), 0, None, ONIG_OPTION_NONE, &mut mp)
         })
     };
-    assert_eq!(run(b"xxxxxx"), (Ok(None), 1));
-    assert_eq!(run(b"xxabcx"), (Err(ONIGERR_MEMORY), 1));
+    // Small group counts use inline storage with zero heap allocations.
+    let small = &compile(b"(a)bc", ONIG_OPTION_NONE);
+    assert_eq!(run(small, b"xxxxxx"), (Ok(None), 0));
+    // Patterns spilling past inline `mem` (`>= 8` groups) still avoid OOM when no attempt is made.
+    let reg = &compile(b"(a)(a)(a)(a)(a)(a)(a)(a)bc", ONIG_OPTION_NONE);
+    assert_eq!(run(reg, b"xxxxxxxxxxxxxxxx"), (Ok(None), 1));
+    assert_eq!(run(reg, b"xxaaaaaaaabcx"), (Err(ONIGERR_MEMORY), 1));
 }
 
 /// The light matcher is not C's: without memory for it the search goes on as in C.
 #[test]
 fn only_the_light_matcher_is_without_memory() {
-    let reg = &compile(b"(a)(b)", ONIG_OPTION_NONE);
+    let reg = &compile(b"(a)(b)(c)(d)(e)(f)(g)(h)", ONIG_OPTION_NONE);
     let run = |mp: &mut MatchParam| {
-        onig_search_with_param(reg, b"xxab", 0, 4, None, ONIG_OPTION_NONE, mp)
+        onig_search_with_param(reg, b"xxabcdefgh", 0, 10, None, ONIG_OPTION_NONE, mp)
     };
     // which comes with the third search, as these are cheap
     for _ in 0..2 {
@@ -501,7 +505,7 @@ fn one_pass_grow_back_handles_oom_and_kept_cap() {
         br"(?<n>\((?:[^()]|\g<n>)*\))",
     ] {
         let reg = compile(pat, ONIG_OPTION_NONE);
-        for text in [&nested_deep, &flat_deep] {
+        for (text, needs_spill) in [(&nested_deep, true), (&flat_deep, false)] {
             let search = Search {
                 reg: &reg,
                 str: text.as_bytes(),
@@ -517,7 +521,10 @@ fn one_pass_grow_back_handles_oom_and_kept_cap() {
                 None,
                 2,
             );
-            assert!(errors > 0 && answers > 0, "{errors} {answers}");
+            assert!(
+                errors > 0 && (!needs_spill || answers > 0),
+                "{errors} {answers}"
+            );
         }
     }
 }

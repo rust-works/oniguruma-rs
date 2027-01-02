@@ -4,7 +4,7 @@
 use super::one_pass::{self, Bounds, Light, More};
 use super::stack::INVALID;
 use super::vm::{match_at, ptr_num, MatchArg, Now};
-use super::{lengthen, MatchParam, Region};
+use super::{lengthen, MatchParam, Region, RegionRef, INLINE_MEM};
 use crate::compile::{First, Literal, Mode, OnePass, OptimizeType, Regex, SHORT};
 use crate::enc::{
     onigenc_get_prev_char_head, onigenc_get_right_adjust_char_head, onigenc_step_back, Encoding,
@@ -650,28 +650,28 @@ const DEFER_CLEAR_MIN_GROUPS: i32 = 8;
 /// `Region` (`DeferredRegion`, cleared on drop or fallback if `one_pass` did not overwrite every
 /// slot). Monomorphizing `search_body` over this trait keeps `onig_search_with_param` completely
 /// free of `Drop` glue and `needs_clear` branches when `reg.num_mem < DEFER_CLEAR_MIN_GROUPS`.
-trait SearchRegion<'a> {
+trait SearchRegion<'a, 'r> {
     const DEFERRED: bool;
 
-    fn clear_and_get(&mut self) -> Option<&mut Region>;
-    fn get_unchecked(&mut self) -> Option<&mut Region>;
+    fn clear_and_get(&mut self) -> Option<&mut RegionRef<'r>>;
+    fn get_unchecked(&mut self) -> Option<&mut RegionRef<'r>>;
     fn mark_all_written(&mut self);
-    fn into_cleared(self) -> Option<&'a mut Region>;
+    fn into_cleared(self) -> Option<&'a mut RegionRef<'r>>;
 }
 
 #[repr(transparent)]
-struct ClearedRegion<'a>(Option<&'a mut Region>);
+struct ClearedRegion<'a, 'r>(Option<&'a mut RegionRef<'r>>);
 
-impl<'a> SearchRegion<'a> for ClearedRegion<'a> {
+impl<'a, 'r> SearchRegion<'a, 'r> for ClearedRegion<'a, 'r> {
     const DEFERRED: bool = false;
 
     #[inline(always)]
-    fn clear_and_get(&mut self) -> Option<&mut Region> {
+    fn clear_and_get(&mut self) -> Option<&mut RegionRef<'r>> {
         self.0.as_deref_mut()
     }
 
     #[inline(always)]
-    fn get_unchecked(&mut self) -> Option<&mut Region> {
+    fn get_unchecked(&mut self) -> Option<&mut RegionRef<'r>> {
         self.0.as_deref_mut()
     }
 
@@ -679,22 +679,22 @@ impl<'a> SearchRegion<'a> for ClearedRegion<'a> {
     fn mark_all_written(&mut self) {}
 
     #[inline(always)]
-    fn into_cleared(self) -> Option<&'a mut Region> {
+    fn into_cleared(self) -> Option<&'a mut RegionRef<'r>> {
         self.0
     }
 }
 
-/// A `Region` whose `clear()` was deferred because `one_pass` with `all_groups_set()` may
+/// A `RegionRef` whose `clear()` was deferred because `one_pass` with `all_groups_set()` may
 /// overwrite every slot `0..=num_mem` on match. Dropping while still deferred clears it, so no
 /// early return, mismatch, error, or fallback path can ever expose stale spans.
-struct DeferredRegion<'a> {
-    region: Option<&'a mut Region>,
+struct DeferredRegion<'a, 'r> {
+    region: Option<&'a mut RegionRef<'r>>,
     needs_clear: bool,
 }
 
-impl<'a> DeferredRegion<'a> {
+impl<'a, 'r> DeferredRegion<'a, 'r> {
     #[inline(always)]
-    fn new(region: &'a mut Region) -> Self {
+    fn new(region: &'a mut RegionRef<'r>) -> Self {
         Self {
             region: Some(region),
             needs_clear: true,
@@ -711,12 +711,12 @@ impl<'a> DeferredRegion<'a> {
     }
 }
 
-impl<'a> SearchRegion<'a> for DeferredRegion<'a> {
+impl<'a, 'r> SearchRegion<'a, 'r> for DeferredRegion<'a, 'r> {
     const DEFERRED: bool = true;
 
     /// Ensures the region is cleared to `ONIG_REGION_NOTPOS` before returning it.
     #[inline(always)]
-    fn clear_and_get(&mut self) -> Option<&mut Region> {
+    fn clear_and_get(&mut self) -> Option<&mut RegionRef<'r>> {
         if self.needs_clear {
             self.clear_slow();
             self.needs_clear = false;
@@ -727,7 +727,7 @@ impl<'a> SearchRegion<'a> for DeferredRegion<'a> {
     /// Returns the region without clearing (caller must overwrite all `0..=num_mem` slots and call
     /// `mark_all_written`).
     #[inline(always)]
-    fn get_unchecked(&mut self) -> Option<&mut Region> {
+    fn get_unchecked(&mut self) -> Option<&mut RegionRef<'r>> {
         self.region.as_deref_mut()
     }
 
@@ -738,7 +738,7 @@ impl<'a> SearchRegion<'a> for DeferredRegion<'a> {
 
     /// Ensures the region is cleared and moves it out for a handoff (`general_search` or retry).
     #[inline(always)]
-    fn into_cleared(mut self) -> Option<&'a mut Region> {
+    fn into_cleared(mut self) -> Option<&'a mut RegionRef<'r>> {
         if self.needs_clear {
             self.clear_slow();
             self.needs_clear = false;
@@ -747,7 +747,7 @@ impl<'a> SearchRegion<'a> for DeferredRegion<'a> {
     }
 }
 
-impl Drop for DeferredRegion<'_> {
+impl Drop for DeferredRegion<'_, '_> {
     #[inline(always)]
     fn drop(&mut self) {
         if self.needs_clear {
@@ -766,7 +766,7 @@ pub fn onig_search_with_param(
     str: &[u8],
     start: usize,
     range: usize,
-    mut region: Option<&mut Region>,
+    region: Option<&mut Region>,
     option: OnigOptionType,
     mp: &mut MatchParam,
 ) -> Result<Option<usize>, i32> {
@@ -776,14 +776,70 @@ pub fn onig_search_with_param(
     if option & ONIG_OPTION_POSIX_REGION != 0 {
         return Err(ONIGERR_INVALID_ARGUMENT);
     }
-    if let Some(r) = region {
+    let mut region_ref;
+    let region = if let Some(r) = region {
         if reg.num_mem >= DEFER_CLEAR_MIN_GROUPS {
             if let Some(res) = try_search_deferred(reg, str, start, range, r, option, mp) {
                 return res;
             }
         }
         r.resize_clear(reg.num_mem as usize + 1)?;
-        region = Some(r);
+        region_ref = RegionRef::from_region(r);
+        Some(&mut region_ref)
+    } else {
+        None
+    };
+    if start > str.len() || range > str.len() {
+        return Ok(None);
+    }
+    if option & CHECKS != 0 && !reg.enc.is_valid_mbc_string(str, 0, str.len()) {
+        return Err(ONIGERR_INVALID_WIDE_CHAR_VALUE);
+    }
+    search_body(reg, str, start, range, ClearedRegion(region), option, mp)
+}
+
+/// Fast path for [`Regex::search_in`](crate::Regex::search_in) with an inline, pre-cleared
+/// [`RegionRef`], `ONIG_OPTION_NONE`, `range == str.len()`, and `mp.adjust(reg)` already run.
+#[inline]
+pub(crate) fn onig_search_inline(
+    reg: &Regex,
+    str: &[u8],
+    start: usize,
+    region: &mut RegionRef<'_>,
+    mp: &mut MatchParam,
+) -> Result<Option<usize>, i32> {
+    if start > str.len() {
+        return Ok(None);
+    }
+    search_body(
+        reg,
+        str,
+        start,
+        str.len(),
+        ClearedRegion(Some(region)),
+        ONIG_OPTION_NONE,
+        mp,
+    )
+}
+
+/// Retry entry point used by `search_body` when a cold short search warms up `one_pass` and
+/// retries with an already-allocated [`RegionRef`].
+#[cold]
+#[inline(never)]
+fn onig_search_retry(
+    reg: &Regex,
+    str: &[u8],
+    start: usize,
+    range: usize,
+    region: Option<&mut RegionRef<'_>>,
+    option: OnigOptionType,
+    mp: &mut MatchParam,
+) -> Result<Option<usize>, i32> {
+    mp.adjust(reg)?;
+
+    const CHECKS: OnigOptionType = ONIG_OPTION_POSIX_REGION | ONIG_OPTION_CHECK_VALIDITY_OF_STRING;
+    if option & ONIG_OPTION_POSIX_REGION != 0 {
+        return Err(ONIGERR_INVALID_ARGUMENT);
     }
     if start > str.len() || range > str.len() {
         return Ok(None);
@@ -819,7 +875,8 @@ fn try_search_deferred(
     if let Err(e) = region.ensure_len(reg.num_mem as usize + 1) {
         return Some(Err(e));
     }
-    let region = DeferredRegion::new(region);
+    let mut region_ref = RegionRef::from_region(region);
+    let region = DeferredRegion::new(&mut region_ref);
     Some(search_body(
         reg,
         str,
@@ -839,7 +896,7 @@ fn search_other_literal(
     str: &[u8],
     start: usize,
     range: usize,
-    region: Option<&mut Region>,
+    region: Option<&mut RegionRef<'_>>,
 ) -> Option<Result<Option<usize>, i32>> {
     match reg.literal {
         Literal::BeginBuf => {
@@ -926,7 +983,7 @@ fn anchored_start_ok(reg: &Regex, str: &[u8], start: usize, exact_c: bool) -> bo
 
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn search_body<'a, R: SearchRegion<'a>>(
+fn search_body<'a, 'r: 'a, R: SearchRegion<'a, 'r>>(
     reg: &Regex,
     str: &[u8],
     start: usize,
@@ -1384,15 +1441,11 @@ fn search_body<'a, R: SearchRegion<'a>>(
                     || way.mode() < Mode::ALL
                     || reg.known_from().is_some()
                 {
-                    return onig_search_with_param(
-                        reg,
-                        str,
-                        orig_start,
-                        orig_range,
-                        region.into_cleared(),
-                        option,
-                        mp,
-                    );
+                    let mut region = region.into_cleared();
+                    if let Some(r) = region.as_deref_mut() {
+                        r.clear();
+                    }
+                    return onig_search_retry(reg, str, orig_start, orig_range, region, option, mp);
                 }
             }
         }
@@ -1520,7 +1573,7 @@ fn find_near(reg: &Regex, str: &[u8], start: usize) -> usize {
 /// A search from `start` to the end, for `OnePass::is_to_end`: what `apply_anchor` and `first_places`
 /// make of it, but for `None` where that is not as simple as this.
 #[inline(never)]
-fn light_to_end<'a, R: SearchRegion<'a>>(
+fn light_to_end<'a, 'r, R: SearchRegion<'a, 'r>>(
     reg: &Regex,
     str: &[u8],
     start: usize,
@@ -1624,7 +1677,7 @@ const NEAR: usize = 32;
 #[allow(clippy::too_many_arguments)]
 // a frame for each of its callers is too much without optimization
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn light_first<'a, R: SearchRegion<'a>>(
+fn light_first<'a, 'r, R: SearchRegion<'a, 'r>>(
     reg: &Regex,
     str: &[u8],
     area: &Area,
@@ -1649,10 +1702,15 @@ fn light_first<'a, R: SearchRegion<'a>>(
         way
     };
     let n = reg.num_mem as usize + 1;
-    if !has_room_for(&mut mp.mem, n) {
-        return Err(0);
-    }
-    let mut light = Light::new(reg, str, &mut mp.mem[..n], &mut mp.light, bounds);
+    let mem: &mut [[usize; 2]] = if n <= INLINE_MEM {
+        &mut mp.inline_mem[..n]
+    } else {
+        if !has_room_for(&mut mp.mem, n) {
+            return Err(0);
+        }
+        &mut mp.mem[..n]
+    };
+    let mut light = Light::new(reg, str, mem, &mut mp.light, bounds);
     let run = light.attempt(way);
     let first = at.map(|s| run(&mut light, s, None));
     let (mut r, mut s) = match (first, at) {
@@ -1696,23 +1754,23 @@ fn light_first<'a, R: SearchRegion<'a>>(
     let keep = light.keep;
     if R::DEFERRED && way.all_groups_set() {
         if let Some(region) = region.get_unchecked() {
-            put_match_all(region, &mp.mem[..n], keep, s, r);
+            put_match_all(region, mem, keep, s, r);
         }
         region.mark_all_written();
     } else if let Some(region) = region.clear_and_get() {
-        let mem = if is_longest && n > 1 {
+        let out_mem = if is_longest && n > 1 {
             mp.light.best_mem(n)
         } else {
-            &mp.mem[..n]
+            &*mem
         };
-        put_match(region, mem, keep, s, r);
+        put_match(region, out_mem, keep, s, r);
     }
     Ok(Ok(Some(s)))
 }
 
 /// A match of the light matcher at `s`, of `r` bytes.
 #[inline(always)]
-fn put_match(region: &mut Region, mem: &[[usize; 2]], keep: usize, s: usize, r: isize) {
+fn put_match(region: &mut RegionRef<'_>, mem: &[[usize; 2]], keep: usize, s: usize, r: isize) {
     region.beg[0] = if keep == INVALID { s } else { keep } as isize;
     region.end[0] = s as isize + r;
     if mem.len() > 1 {
@@ -1723,7 +1781,7 @@ fn put_match(region: &mut Region, mem: &[[usize; 2]], keep: usize, s: usize, r: 
 /// A match of the light matcher at `s`, of `r` bytes, when `all_groups_set()` guarantees every
 /// group `1..=num_mem` was set in `mem`.
 #[inline(always)]
-fn put_match_all(region: &mut Region, mem: &[[usize; 2]], keep: usize, s: usize, r: isize) {
+fn put_match_all(region: &mut RegionRef<'_>, mem: &[[usize; 2]], keep: usize, s: usize, r: isize) {
     debug_assert_eq!(keep, INVALID);
     region.beg[0] = if keep == INVALID { s } else { keep } as isize;
     region.end[0] = s as isize + r;
@@ -1749,7 +1807,7 @@ fn general_search(
     reg: &Regex,
     str: &[u8],
     area: &Area,
-    region: Option<&mut Region>,
+    region: Option<&mut RegionRef<'_>>,
     option: OnigOptionType,
     mp: &mut MatchParam,
     is_plain: bool,
@@ -1759,9 +1817,8 @@ fn general_search(
     let exact_c = mp.guess.is_disabled();
     let use_teddy = !exact_c;
     let num_regs = reg.num_mem as usize + 1;
-    let mut local_mem = [[INVALID; 2]; 1];
-    let mem: &mut [[usize; 2]] = if reg.num_mem == 0 {
-        &mut local_mem
+    let mem: &mut [[usize; 2]] = if num_regs <= INLINE_MEM {
+        &mut mp.inline_mem[..num_regs]
     } else {
         if !has_room_for(&mut mp.mem, num_regs) {
             return search_without_memory(reg, str, area, region, use_teddy);
@@ -1773,7 +1830,7 @@ fn general_search(
         reg,
         str,
         options: option | reg.options,
-        region,
+        region: region.map(RegionRef::reborrow),
         start: area.from,
         stack: &mut mp.stack,
         callout_data: &mut mp.callout_data,
@@ -1838,7 +1895,7 @@ fn general_search(
         other => {
             // Without FIND_NOT_EMPTY a failed search leaves the region as `match_at` did.
             if reg.options & ONIG_OPTION_FIND_NOT_EMPTY != 0 {
-                if let Some(region) = msa.region {
+                if let Some(mut region) = msa.region {
                     region.clear();
                 }
             }
@@ -1855,7 +1912,7 @@ fn search_without_memory(
     reg: &Regex,
     str: &[u8],
     area: &Area,
-    region: Option<&mut Region>,
+    region: Option<&mut RegionRef<'_>>,
     use_teddy: bool,
 ) -> Result<Option<usize>, i32> {
     let is_attempted = str.is_empty() || {

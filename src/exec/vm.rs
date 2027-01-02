@@ -3,7 +3,7 @@
 use super::callout::{CalloutData, Callouts, ONIG_CALLOUT_FAIL, ONIG_CALLOUT_SUCCESS};
 use super::one_pass::{peek_body_run, peek_run, rounds_far, PeekRun};
 use super::stack::*;
-use super::{fill, Region};
+use super::{fill, RegionRef};
 use crate::compile::{
     CheckPositionType, Follow, Lazy, Next, Op, Regex, StackPopLevel, TextSegmentBoundaryType,
     OTHER_ROOM,
@@ -28,7 +28,7 @@ pub(super) struct MatchArg<'a> {
     pub(super) reg: &'a Regex,
     pub(super) str: &'a [u8],
     pub(super) options: OnigOptionType,
-    pub(super) region: Option<&'a mut Region>,
+    pub(super) region: Option<RegionRef<'a>>,
     /// The search start position, for `\G`.
     pub(super) start: usize,
     pub(super) stack: &'a mut Stack,
@@ -910,7 +910,7 @@ fn run<const UTF8: bool>(msa: &mut MatchArg<'_>) -> isize {
                             msa.now.best_len = n;
                         }
 
-                        if let Some(region) = msa.region.as_deref_mut() {
+                        if let Some(region) = msa.region.as_mut() {
                             msa.now.keep = msa.now.keep.min(s);
                             region.beg[0] = msa.now.keep as isize;
                             region.end[0] = s as isize;
@@ -3302,7 +3302,7 @@ fn exec_callout_retract(msa: &mut MatchArg<'_>, id: i32, num: i32) -> i32 {
 #[inline(never)]
 fn put_groups(msa: &mut MatchArg<'_>) {
     let (reg, stack) = (msa.reg, &*msa.stack);
-    let Some(region) = msa.region.as_deref_mut() else {
+    let Some(region) = msa.region.as_mut() else {
         return;
     };
     let n = reg.num_mem as usize + 1;
