@@ -1507,6 +1507,43 @@ fn kept_small_stack_never_fails_where_fresh_c_succeeds() {
     }
 }
 
+/// What a called group has counted is kept in entries that C does not have. They must not bring a
+/// search to the stack limit before C comes to it, and the limit must still hold.
+#[test]
+fn counts_in_called_groups_do_not_reach_the_stack_limit_before_c() {
+    for pattern in [
+        r"(?<x>(?:a|b){3})\g<x>*",
+        r"(?<x>(?:a|b){3}(?:a|b){2})\g<x>*",
+        r"(?<x>(?:a|b){2,3}?)\g<x>*",
+        r"(?<y>(?:a|b){2}){0}(?<x>(?:\g<y>|c){2})\g<x>*",
+    ] {
+        let re = Regex::new(pattern.as_bytes(), ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        for stack in [50, 400, 1_000] {
+            for n in 0..400 {
+                let subject = vec![b'a'; n];
+                let [light, full] = [false, true].map(|is_full| {
+                    let mut scratch = Scratch::new();
+                    scratch.set_match_stack_limit(stack);
+                    if is_full {
+                        scratch.force_full();
+                    }
+                    search(&re, &mut scratch, &subject, 0)
+                });
+                if !matches!(full, Err(c) if is_limit(c)) {
+                    assert_eq!(light, full, "{pattern}, {n} bytes, limit {stack}");
+                }
+            }
+            let mut scratch = Scratch::new();
+            scratch.set_match_stack_limit(stack);
+            assert_eq!(
+                search(&re, &mut scratch, &[b'a'; 20_000], 0),
+                Err(ONIGERR_MATCH_STACK_LIMIT_OVER),
+                "{pattern}, limit {stack}"
+            );
+        }
+    }
+}
+
 /// Regression for resetting `before = usize::MAX` on every `Mode::KNOWN` backtrack so forward
 /// backtrack targets `to.0 >= known.from` are checked in `known` and push `FAILED`.
 #[test]
