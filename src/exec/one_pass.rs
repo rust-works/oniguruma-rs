@@ -1876,24 +1876,27 @@ fn run<
                                 i += 1;
                                 continue;
                             }
-                            let PeekRun {
-                                e,
-                                times,
-                                last,
-                                can_back,
-                            } = peek_run(enc, ml, str, s, *c);
-                            if times != 0 {
-                                if !can_back || times >= 1 << (u32::BITS - KIND_BITS) {
-                                    return LEFT;
+                            match peek_next_step(reg, ops, i, enc, ml, str, s, *c) {
+                                PeekStep::Fail => break 'fail,
+                                PeekStep::Left => return LEFT,
+                                PeekStep::Go { next_s, skipped } => {
+                                    others += skipped;
+                                    s = next_s;
+                                    i += 1;
                                 }
-                                let kind = PEEK | (times as u32 - 1) << KIND_BITS;
-                                back!(kind, (i + 1) as u32, s as u32, last as u32, times);
+                                PeekStep::GoPush {
+                                    next_s,
+                                    kind,
+                                    b,
+                                    c: hi,
+                                    skipped,
+                                } => {
+                                    back!(kind, (i + 1) as u32, b, hi, 0);
+                                    others += skipped;
+                                    s = next_s;
+                                    i += 1;
+                                }
                             }
-                            if e < end {
-                                break 'fail;
-                            }
-                            s = e;
-                            i += 1;
                         }
                         Op::RepeatOne {
                             addr, lower, upper, ..
@@ -3186,6 +3189,123 @@ fn last_byte(c: u8, str: &[u8]) -> Option<usize> {
         crate::simd::rfind_byte(c, str)
     } else {
         str.iter().rposition(|&d| d == c)
+    }
+}
+
+/// Decision for `Op::AnyChar(Ml)StarPeekNext` in `Mode::ALL` (and `Mode::KNOWN` before `from`).
+enum PeekStep {
+    Fail,
+    Left,
+    Go {
+        next_s: usize,
+        skipped: u64,
+    },
+    GoPush {
+        next_s: usize,
+        kind: u32,
+        b: u32,
+        c: u32,
+        skipped: u64,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn peek_next_step(
+    reg: &Regex,
+    ops: &[Op],
+    i: usize,
+    enc: Encoding,
+    ml: bool,
+    str: &[u8],
+    s: usize,
+    c: u8,
+) -> PeekStep {
+    let end = str.len();
+    let PeekRun {
+        e,
+        times,
+        last,
+        can_back,
+    } = peek_run(enc, ml, str, s, c);
+    if times == 0 {
+        return if e < end {
+            PeekStep::Fail
+        } else {
+            PeekStep::Go {
+                next_s: e,
+                skipped: 0,
+            }
+        };
+    }
+    let sure_end_match = reg.options & ONIG_OPTION_FIND_LONGEST == 0
+        && (matches!(
+            ops.get(i + 1..),
+            Some([Op::Str1 { c: d, next }, Op::End, ..])
+                if *d == c && *next == Next::default()
+        ) || matches!(
+            ops.get(i + 1..),
+            Some([
+                Op::MemEnd { next: mn, .. },
+                Op::Str1 { c: d, next },
+                Op::End,
+                ..
+            ]) if *d == c && *next == Next::default() && *mn == Next::default()
+        ));
+    if sure_end_match {
+        return PeekStep::Go {
+            next_s: last,
+            skipped: 1,
+        };
+    }
+    if times == 1 {
+        return if e < end {
+            PeekStep::Go {
+                next_s: last,
+                skipped: 1,
+            }
+        } else {
+            PeekStep::GoPush {
+                next_s: e,
+                kind: ALT,
+                b: last as u32,
+                c: 0,
+                skipped: 0,
+            }
+        };
+    }
+    if !can_back || times >= 1 << (u32::BITS - KIND_BITS) {
+        return PeekStep::Left;
+    }
+    if e < end {
+        let Some(prev_off) = last_byte(c, &str[s..last]) else {
+            return PeekStep::Left;
+        };
+        let left = times - 1;
+        return if left == 1 {
+            PeekStep::GoPush {
+                next_s: last,
+                kind: ALT,
+                b: (s + prev_off) as u32,
+                c: 0,
+                skipped: 1,
+            }
+        } else {
+            PeekStep::GoPush {
+                next_s: last,
+                kind: PEEK | (left as u32 - 1) << KIND_BITS,
+                b: s as u32,
+                c: (s + prev_off) as u32,
+                skipped: 1,
+            }
+        };
+    }
+    PeekStep::GoPush {
+        next_s: e,
+        kind: PEEK | (times as u32 - 1) << KIND_BITS,
+        b: s as u32,
+        c: last as u32,
+        skipped: 0,
     }
 }
 

@@ -61,7 +61,7 @@ impl Regex {
     }
 }
 
-/// Whether a program is only a string.
+/// Whether a program is only a string, a single character at the end, or a bare buffer anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Literal {
     No,
@@ -70,6 +70,16 @@ pub enum Literal {
     AtEnd,
     /// It ends with `\Z`, and has no newline.
     AtLastLine,
+    /// A single `takes_one` character followed by `\z`.
+    CharAtEnd,
+    /// A single `takes_one` character followed by `\Z`.
+    CharAtLastLine,
+    /// Only `\A` (or `^` under Perl_NG).
+    BeginBuf,
+    /// Only `\z`.
+    EndBuf,
+    /// Only `\Z` (or `$` under Perl_NG).
+    SemiEndBuf,
 }
 
 /// `regex_t` (`struct re_pattern_buffer`) with `extp`, as the compiler builds it.
@@ -314,38 +324,95 @@ impl Program {
     /// For `literal`.
     fn only_literal(&self) -> Literal {
         let (string, anchor, kind) = match self.code() {
+            [Op::BeginBuf, Op::End] => {
+                return if self.num_mem == 0
+                    && self.anchor == ANCR_BEGIN_BUF
+                    && self.sub_anchor == 0
+                    && self.options
+                        & (NOT_FIRST_MATCH | ONIG_OPTION_NOTBOL | ONIG_OPTION_NOT_BEGIN_STRING)
+                        == 0
+                {
+                    Literal::BeginBuf
+                } else {
+                    Literal::No
+                };
+            }
+            [Op::EndBuf, Op::End] => {
+                return if self.num_mem == 0
+                    && self.anchor == ANCR_END_BUF
+                    && self.sub_anchor == 0
+                    && self.options
+                        & (NOT_FIRST_MATCH | ONIG_OPTION_NOTEOL | ONIG_OPTION_NOT_END_STRING)
+                        == 0
+                {
+                    Literal::EndBuf
+                } else {
+                    Literal::No
+                };
+            }
+            [Op::SemiEndBuf, Op::End] => {
+                return if self.num_mem == 0
+                    && self.anchor == ANCR_SEMI_END_BUF
+                    && self.sub_anchor == 0
+                    && self.options
+                        & (NOT_FIRST_MATCH | ONIG_OPTION_NOTEOL | ONIG_OPTION_NOT_END_STRING)
+                        == 0
+                {
+                    Literal::SemiEndBuf
+                } else {
+                    Literal::No
+                };
+            }
             [string, Op::End] => (string, 0, Literal::Anywhere),
             [string, Op::EndBuf, Op::End] => (string, ANCR_END_BUF, Literal::AtEnd),
-            [string, Op::SemiEndBuf, Op::End] if !self.exact.contains(&b'\n') => {
-                (string, ANCR_SEMI_END_BUF, Literal::AtLastLine)
-            }
+            [string, Op::SemiEndBuf, Op::End] => (string, ANCR_SEMI_END_BUF, Literal::AtLastLine),
             _ => return Literal::No,
         };
         let n = match string {
-            Op::Str1 { .. } => 1,
-            Op::Str2 { .. } => 2,
-            Op::Str { s, .. } => s.len(),
-            _ => return Literal::No,
+            Op::Str1 { .. } => Some(1),
+            Op::Str2 { .. } => Some(2),
+            Op::Str { s, .. } => Some(s.len()),
+            _ => None,
         };
-        let is_all = self.optimize == OptimizeType::StrFast
-            && self.exact.len() == n
-            && self.dist_min == 0
-            && self.dist_max == 0
-            && self.anchor == anchor
-            && (anchor == 0 || self.anc_dist_min as usize == n && self.anc_dist_max as usize == n)
-            && self.sub_anchor == 0
-            && self.options & NOT_FIRST_MATCH == 0
-            && (anchor == 0
-                || self.options & (ONIG_OPTION_NOTEOL | ONIG_OPTION_NOT_END_STRING) == 0);
-        if is_all {
-            // the parser refuses it; C could find it before the last place for it
-            debug_assert!(
-                !matches!(self.exact.first(), Some(0x80..=0xbf)) || self.enc != Encoding::Utf8
-            );
-            kind
-        } else {
-            Literal::No
+        if let Some(n) = n {
+            if kind == Literal::AtLastLine && self.exact.contains(&b'\n') {
+                return Literal::No;
+            }
+            let is_all = self.optimize == OptimizeType::StrFast
+                && self.exact.len() == n
+                && self.dist_min == 0
+                && self.dist_max == 0
+                && self.anchor == anchor
+                && (anchor == 0
+                    || self.anc_dist_min as usize == n && self.anc_dist_max as usize == n)
+                && self.sub_anchor == 0
+                && self.options & NOT_FIRST_MATCH == 0
+                && (anchor == 0
+                    || self.options & (ONIG_OPTION_NOTEOL | ONIG_OPTION_NOT_END_STRING) == 0);
+            if is_all {
+                // the parser refuses it; C could find it before the last place for it
+                debug_assert!(
+                    !matches!(self.exact.first(), Some(0x80..=0xbf)) || self.enc != Encoding::Utf8
+                );
+                return kind;
+            }
+            return Literal::No;
         }
+        if anchor != 0
+            && fuse::takes_one(string)
+            && self.num_mem == 0
+            && self.anchor == anchor
+            && self.sub_anchor == 0
+            && self.options & (NOT_FIRST_MATCH | ONIG_OPTION_NOTEOL | ONIG_OPTION_NOT_END_STRING)
+                == 0
+        {
+            return if anchor == ANCR_END_BUF {
+                Literal::CharAtEnd
+            } else {
+                Literal::CharAtLastLine
+            };
+        }
+        Literal::No
     }
 
     #[inline(always)]

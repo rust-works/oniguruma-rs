@@ -183,11 +183,6 @@ impl Stack {
         self.kept
     }
 
-    /// Whether there is the stack of a search before, which none after that takes the place of.
-    pub(super) fn has_kept(&self) -> bool {
-        self.kept.is_some()
-    }
-
     /// `STACK_INIT`.
     #[inline]
     pub(super) fn match_start(&mut self) {
