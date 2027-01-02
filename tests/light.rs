@@ -2674,6 +2674,36 @@ fn known_mode_per_attempt_linear_and_bounded() {
             Ok(None)
         );
     }
+
+    // 5. Long texts (250 KB - 1 MB, > MOST_KNOWN_COST_BYTES states but <= MOST_KNOWN_BITS):
+    //    `per_attempt` linear scans must still return the true mismatch instead of falling back
+    //    to `-17`, while changing-group misses past `2M / span` still stay bounded via `cost_base`.
+    if !cfg!(miri) {
+        let mut s = Scratch::new();
+        let re_xa = compile(r"(x)(?:a|aa)+\1", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let mut sub_xa = vec![b'a'; 300_000];
+        sub_xa[0] = b'x';
+        assert_eq!(search(&re_xa, &mut s, &sub_xa, 0), Ok(None));
+
+        let re_xab = compile(r"(x)(?:ab|a|b)*\1c", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let mut sub_xab = Vec::with_capacity(300_002);
+        sub_xab.push(b'x');
+        for _ in 0..150_000 {
+            sub_xab.extend_from_slice(b"ab");
+        }
+        sub_xab.push(b'c');
+        assert_eq!(search(&re_xab, &mut s, &sub_xab, 0), Ok(None));
+
+        let sub_1m = vec![b'a'; 1_000_000];
+        assert_eq!(search(&re_a, &mut s, &sub_1m, 0), Ok(None));
+
+        // Changing groups starting past 250 KB (outside `0..MOST_KNOWN_COST_BYTES`) must still
+        // record exponential costs via `cost_base` and return `-17` quickly instead of O(N^2).
+        let mut late_diff = vec![b'z'; 250_000];
+        late_diff.extend_from_slice(&make_distinct(8_000));
+        let got = search(&re_pair, &mut s, &late_diff, 0);
+        assert_eq!(got, Err(ONIGERR_RETRY_LIMIT_IN_MATCH_OVER));
+    }
 }
 
 /// Slim Teddy multi-literal & `(?i)` prefilter parity with full matcher across valid, malformed,

@@ -407,9 +407,10 @@ const MOST_KNOWN_COST_BYTES: usize = 1 << 21;
 /// Maximum number of referenced fixed prefix groups cached inline for cross-attempt reuse in
 /// `Known::per_attempt` mode.
 const MAX_CACHED_GROUPS: usize = 4;
-/// Actual `per_attempt` retry budget before a proven `c_retries > retry_limit` attempt stops with
-/// `ONIGERR_RETRY_LIMIT_IN_MATCH_OVER` (caps quadratic `per_attempt` misses to ~2 ms while still
-/// allowing short/moderate searches to find a true match past a failing start).
+/// Minimum actual `per_attempt` retry budget before a proven `c_retries > retry_limit` attempt
+/// stops with `ONIGERR_RETRY_LIMIT_IN_MATCH_OVER`. Scales with `16 * str.len()` so linear
+/// `Mode::KNOWN` scans over long texts (up to `MOST_KNOWN_BITS`) still finish with the true
+/// answer, while capping quadratic changing-group misses to O(N) work.
 const PER_ATTEMPT_WORK_BUDGET: u64 = 200_000;
 /// A lazy loop that goes on without going round comes to an operation with what has failed once in so
 /// many bytes, at the same places from wherever it starts. Else each attempt would go through the text
@@ -458,6 +459,9 @@ struct Known {
     used: (usize, usize),
     /// The entries of `costs` that may be non-zero: `cost_used.0..cost_used.1`.
     cost_used: (usize, usize),
+    /// Base state index (`start * span`) mapped to `costs[0]` for the current `per_attempt`
+    /// generation, so the 2 MiB cost window tracks costs even on long texts past `2M / span`.
+    cost_base: usize,
     /// Maximum position `s` covered by `bits` (`str.len() + max_enc_len - 1`, covering
     /// `s > str.len()` after a truncated UTF-8 character). Positions beyond `max_s` are ignored
     /// as defense-in-depth against stale words in `bits`.
@@ -490,20 +494,15 @@ impl Known {
         let Some(bits) = max_s.checked_add(1).and_then(|n| n.checked_mul(span)) else {
             return Ok(false);
         };
-        if bits
-            > if per_attempt {
-                MOST_KNOWN_COST_BYTES
-            } else {
-                MOST_KNOWN_BITS
-            }
-        {
+        if bits > MOST_KNOWN_BITS {
             return Ok(false);
         }
         let words = bits.div_ceil(64);
         if self.bits.len() < words && !lengthen(&mut self.bits, words) {
             return Err(ONIGERR_MEMORY);
         }
-        if per_attempt && self.costs.len() < bits && !lengthen(&mut self.costs, bits) {
+        let cost_len = bits.min(MOST_KNOWN_COST_BYTES);
+        if per_attempt && self.costs.len() < cost_len && !lengthen(&mut self.costs, cost_len) {
             return Err(ONIGERR_MEMORY);
         }
         if back.len() < MOST_BACK_KNOWN && !lengthen(back, MOST_BACK_KNOWN) {
@@ -552,6 +551,7 @@ impl Known {
         if let Some(costs) = self.costs.get_mut(cfrom..cto) {
             costs.fill(0);
         }
+        self.cost_base = 0;
     }
 
     /// Whether every fixed prefix group read by `code[from..]` has the exact same captured bytes
@@ -627,7 +627,10 @@ impl Known {
             return 0;
         }
         let idx = s * self.span + (i - self.from);
-        self.costs.get(idx).map_or(0, |&e| decode_cost(e))
+        let Some(cidx) = idx.checked_sub(self.cost_base) else {
+            return 0;
+        };
+        self.costs.get(cidx).map_or(0, |&e| decode_cost(e))
     }
 
     #[inline(always)]
@@ -654,11 +657,13 @@ impl Known {
             *w |= 1u64 << (idx & 63);
             self.used = (self.used.0.min(word), self.used.1.max(word + 1));
         }
-        if let Some(c) = self.costs.get_mut(idx) {
-            let enc = encode_cost(cost);
-            if enc > *c {
-                *c = enc;
-                self.cost_used = (self.cost_used.0.min(idx), self.cost_used.1.max(idx + 1));
+        if let Some(cidx) = idx.checked_sub(self.cost_base) {
+            if let Some(c) = self.costs.get_mut(cidx) {
+                let enc = encode_cost(cost);
+                if enc > *c {
+                    *c = enc;
+                    self.cost_used = (self.cost_used.0.min(cidx), self.cost_used.1.max(cidx + 1));
+                }
             }
         }
     }
@@ -1125,7 +1130,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                 if c_retries > retry_limit
                     && (search_limited
                         || light.per_attempt_work.saturating_add(others)
-                            > retry_limit.min(PER_ATTEMPT_WORK_BUDGET))
+                            > retry_limit.min(
+                                PER_ATTEMPT_WORK_BUDGET.max(16u64.saturating_mul(str.len() as u64)),
+                            ))
                 {
                     return retry_err();
                 }
@@ -1222,6 +1229,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             let allow_reuse = reg.options & ONIG_OPTION_FIND_LONGEST == 0;
                             if !allow_reuse || !known.same_groups(str, mem) {
                                 known.forget();
+                                known.cost_base = start.saturating_mul(known.span);
                                 if allow_reuse {
                                     known.save_groups(str, mem);
                                 }
