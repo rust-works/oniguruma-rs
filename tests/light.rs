@@ -2704,6 +2704,37 @@ fn known_mode_per_attempt_linear_and_bounded() {
         let got = search(&re_pair, &mut s, &late_diff, 0);
         assert_eq!(got, Err(ONIGERR_RETRY_LIMIT_IN_MATCH_OVER));
     }
+
+    // 6. Strict lower-bound check for `Known::costs` (`decode_cost`): C returns no match (not a
+    //    limit error) on both cases, so an inflated cost bound (2x or 4x) would falsely trigger
+    //    `-17`/`-18`. Warm each regex first so `Mode::KNOWN` runs.
+    let cost_cases: &[(&str, &[u8], u64, u64)] = &[
+        // Catches 4x too-high `decode_cost`.
+        (r"(?i:(a))\1?{0,3}x", b"aaaaaaaaaaaaaaaaaaaac", 50, 500),
+        // Catches 2x too-high `decode_cost`.
+        (r"(.)a*(?:(?:a|ab|b)\1?*?|\1)+?\z", b"aaaaaax", 3_000, 3_000),
+    ];
+    for &(pat, sub, rm, rs) in cost_cases {
+        let re = compile(pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let mut light = Scratch::new();
+        light.set_retry_limit_in_match(rm);
+        light.set_retry_limit_in_search(rs);
+        let mut full = Scratch::new();
+        full.force_full();
+        full.set_retry_limit_in_match(rm);
+        full.set_retry_limit_in_search(rs);
+        // Repeat enough times to warm `one_pass` and exercise `Mode::KNOWN`.
+        for _ in 0..4 {
+            let got = search(&re, &mut light, sub, 0);
+            let want = search(&re, &mut full, sub, 0);
+            assert_eq!(want, Ok(None), "expected C mismatch for {pat}");
+            assert_eq!(
+                got,
+                Ok(None),
+                "false limit error for {pat} (rm={rm}, rs={rs})"
+            );
+        }
+    }
 }
 
 /// Slim Teddy multi-literal & `(?i)` prefilter parity with full matcher across valid, malformed,
