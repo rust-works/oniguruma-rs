@@ -1415,24 +1415,95 @@ fn anchored_some_with_missing_exact_does_not_hit_retry_limit() {
 
 /// Even when `match_at` runs with a small kept stack (`160` or shrunk to `50`) on a reused
 /// `Scratch`, it must never fail `-15` where a fresh C search (`alloca` doubling `160 -> 320`)
-/// succeeds.
+/// succeeds; `force_full()` reproduces C's exact kept-stack `-15` for differential tests.
 #[test]
 fn kept_small_stack_never_fails_where_fresh_c_succeeds() {
+    use oniguruma_rs::compile::onig_new;
+    use oniguruma_rs::enc::Encoding;
+    use oniguruma_rs::exec::{onig_search_with_param, MatchParam, Region};
+    use oniguruma_rs::syntax::ONIG_SYNTAX_PERL_NG;
+    use oniguruma_rs::types::{ONIGERR_MATCH_STACK_LIMIT_OVER, ONIG_OPTION_NOTBOL};
+
     let pat = format!("{}.*", "a?".repeat(322));
-    let re = compile(&pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
-    let primer = compile("a", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let re = onig_new(
+        pat.as_bytes(),
+        ONIG_OPTION_CAPTURE_GROUP,
+        Encoding::Utf8,
+        &ONIG_SYNTAX_PERL_NG,
+        0,
+    )
+    .unwrap();
+    let primer = onig_new(
+        b"a",
+        ONIG_OPTION_CAPTURE_GROUP,
+        Encoding::Utf8,
+        &ONIG_SYNTAX_PERL_NG,
+        0,
+    )
+    .unwrap();
     let mut sub = vec![b'a'; 322];
     sub.extend_from_slice("あ".repeat(40).as_bytes());
 
     for limit in [50u32, 200] {
-        let mut scratch = Scratch::new();
-        scratch.force_full();
-        // Leave a kept-160 stack on `scratch`.
-        assert!(search(&primer, &mut scratch, b"a", 0).unwrap().is_some());
-        scratch.set_match_stack_limit(limit);
+        // Normal `MatchParam`: `ONIG_OPTION_NOTBOL` routes directly to `match_at` (bypassing
+        // `one_pass`), and ADR-0006's kept-stack relaxation allows doubling `160 -> 320`.
+        let mut mp = MatchParam::new();
+        let mut region = Region::new();
+        assert!(onig_search_with_param(
+            &primer,
+            b"a",
+            0,
+            1,
+            Some(&mut region),
+            ONIG_OPTION_NOTBOL,
+            &mut mp,
+        )
+        .unwrap()
+        .is_some());
+        assert_eq!(mp.kept(), Some((160, 2)));
+        mp.match_stack_limit = limit;
         // At start = 54, C needs 268 + 40 = 308 entries <= 320, so a fresh C search succeeds.
-        let found = search(&re, &mut scratch, &sub, 54).unwrap();
-        assert_eq!(found.unwrap()[0], Some((54, 442)));
+        let found = onig_search_with_param(
+            &re,
+            &sub,
+            54,
+            sub.len(),
+            Some(&mut region),
+            ONIG_OPTION_NOTBOL,
+            &mut mp,
+        )
+        .unwrap();
+        assert_eq!(found, Some(54));
+        assert_eq!((region.beg[0], region.end[0]), (54, 442));
+
+        // With `force_full()`, C's exact kept-stack rules apply, returning `-15`.
+        let mut exact = MatchParam::new();
+        exact.force_full();
+        assert!(onig_search_with_param(
+            &primer,
+            b"a",
+            0,
+            1,
+            Some(&mut region),
+            ONIG_OPTION_NOTBOL,
+            &mut exact,
+        )
+        .unwrap()
+        .is_some());
+        assert_eq!(exact.kept(), Some((160, 2)));
+        exact.match_stack_limit = limit;
+        assert_eq!(
+            onig_search_with_param(
+                &re,
+                &sub,
+                54,
+                sub.len(),
+                Some(&mut region),
+                ONIG_OPTION_NOTBOL,
+                &mut exact,
+            ),
+            Err(ONIGERR_MATCH_STACK_LIMIT_OVER)
+        );
     }
 }
 
@@ -2802,7 +2873,8 @@ fn review_findings_teddy_limits_and_handoff() {
         );
     }
 
-    // 5. `Mode::KNOWN` must enforce `match_stack_limit` so large inputs stay bounded.
+    // 5. `Mode::KNOWN` must enforce `match_stack_limit` exactly (counting non-`FAILED` entries,
+    //    not amortized by `len / 2`), so large inputs stay bounded and `n_failed` tracks unwinds.
     {
         let re = compile(
             r"(?:(?:b|b)*q|b*(?:a|a)*[cd])[xz]",
@@ -2817,5 +2889,24 @@ fn review_findings_teddy_limits_and_handoff() {
             search(&re, &mut light, sub.as_bytes(), 0),
             Err(ONIGERR_MATCH_STACK_LIMIT_OVER)
         );
+
+        // Just past the limit (400): previously an amortized `len/2` check could skip past cap
+        // when `FAILED` marks inflated `back.len()`, letting the attempt finish without `-15`.
+        let sub_over = format!("{}{}cy", "b".repeat(8), "a".repeat(250));
+        let mut over = Scratch::new();
+        over.set_retry_limit_in_match(10_000_000);
+        over.set_match_stack_limit(400);
+        assert_eq!(
+            search(&re, &mut over, sub_over.as_bytes(), 0),
+            Err(ONIGERR_MATCH_STACK_LIMIT_OVER)
+        );
+
+        // Below the limit after unwinding branch 1's `FAILED` marks: must still return mismatch
+        // (verifying `n_failed` is decremented accurately on unwind without drifting).
+        let sub_under = format!("{}{}cy", "b".repeat(8), "a".repeat(120));
+        let mut under = Scratch::new();
+        under.set_retry_limit_in_match(10_000_000);
+        under.set_match_stack_limit(400);
+        assert_eq!(search(&re, &mut under, sub_under.as_bytes(), 0), Ok(None));
     }
 }

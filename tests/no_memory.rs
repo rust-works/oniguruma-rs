@@ -429,11 +429,11 @@ fn the_stack_that_is_left_is_not_the_one_that_was_refused() {
             }
             assert_eq!(r, Err(ONIGERR_MEMORY), "{what}");
             let size = mp.kept().map(|kept| kept.0);
-            // Under ADR-0006, `short` (`ptr_num <= ALLOCA_PTR_NUM_LIMIT`) always gets at least
-            // fresh C's 320-entry `alloca` doubling even from a kept-160 stack, whereas `long`
-            // (which exceeds `ALLOCA_PTR_NUM_LIMIT`) checks `match_stack_limit` at 160.
+            // With `force_full()`, what C finds next with that size: only the stack that is no
+            // allocation (`size.is_none()` with `ptr_num <= ALLOCA_PTR_NUM_LIMIT`) grows past the
+            // limit.
             mp.match_stack_limit = 200;
-            let found = if size > Some(160) || core::ptr::eq(reg, short) {
+            let found = if size > Some(160) || size.is_none() && core::ptr::eq(reg, short) {
                 Ok(Some(0))
             } else {
                 Err(ONIGERR_MATCH_STACK_LIMIT_OVER)

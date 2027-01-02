@@ -117,6 +117,7 @@ fn main() {
     let shared = std::env::args().any(|a| a == "shared");
     let show_state = std::env::args().any(|a| a == "state");
     let primed = std::env::args().any(|a| a == "primed");
+    let full = std::env::args().any(|a| a == "full");
     let mut mp = MatchParam::new();
     for (n, line) in stdin.lock().lines().enumerate() {
         let line = line.unwrap();
@@ -137,6 +138,9 @@ fn main() {
             mp.retry_limit_in_match = num(3);
             mp.retry_limit_in_search = num(4);
             mp.match_stack_limit = num(5) as u32;
+            if full {
+                mp.force_full();
+            }
         };
         // a pattern with as many groups, that makes attempts and so leaves a stack for them
         let primer = primed.then(|| {

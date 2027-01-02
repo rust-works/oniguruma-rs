@@ -137,16 +137,22 @@ fn next_fill(n: usize) -> usize {
 
 impl Stack {
     /// `MATCH_ARG_INIT`, and what `STACK_INIT` does the first time.
-    pub(super) fn search_start(&mut self, ptr_num: usize, is_handoff: bool) {
+    pub(super) fn search_start(&mut self, ptr_num: usize, is_handoff: bool, exact_c: bool) {
         match self.kept {
             Some((n, kept_ptr_num)) if kept_ptr_num == ptr_num => {
                 self.kept = None;
                 self.saved = true;
-                // Under ADR-0006, a kept stack must never be stricter than a fresh C search
-                // (which doubles an `alloca` stack from 160 to 320 without checking
-                // `match_stack_limit`).
-                self.is_alloca = ptr_num <= ALLOCA_PTR_NUM_LIMIT && n < 2 * INIT_MATCH_STACK_SIZE;
-                self.cap = n.max(INIT_MATCH_STACK_SIZE);
+                if exact_c {
+                    self.is_alloca = false;
+                    self.cap = n;
+                } else {
+                    // Under ADR-0006, a kept stack must never be stricter than a fresh C search
+                    // (which doubles an `alloca` stack from 160 to 320 without checking
+                    // `match_stack_limit`).
+                    self.is_alloca =
+                        ptr_num <= ALLOCA_PTR_NUM_LIMIT && n < 2 * INIT_MATCH_STACK_SIZE;
+                    self.cap = n.max(INIT_MATCH_STACK_SIZE);
+                }
             }
             _ => {
                 self.saved = false;
@@ -288,7 +294,7 @@ mod tests {
     fn more_entries_than_there_can_be_are_an_error() {
         for (limit, error) in [(0, ONIGERR_MEMORY), (1000, ONIGERR_MATCH_STACK_LIMIT_OVER)] {
             let mut stack = Stack::default();
-            stack.search_start(0, false);
+            stack.search_start(0, false, false);
             stack.match_start();
             assert_eq!(stack.grow(1, limit), Ok(()));
             stack.top = 1;
@@ -302,7 +308,7 @@ mod tests {
         for limit in [0, 7, 100, 161, 5000] {
             for ptr_num in [0, ALLOCA_PTR_NUM_LIMIT + 1] {
                 let mut stack = Stack::default();
-                stack.search_start(ptr_num, false);
+                stack.search_start(ptr_num, false, false);
                 stack.match_start();
                 assert_eq!(stack.lim, 0);
                 // C's stack of the same history, which has all its entries from the start
