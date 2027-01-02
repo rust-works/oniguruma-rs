@@ -454,7 +454,9 @@ def compare_results(lines, c_out, rs_out, extra, c_exe):
             if fa is None or len(fa) != len(pb):
                 diffs.append((idx, a, b))
                 continue
-            ok = all(fx == '-15' for cx, px, fx in zip(ca, pb, fa) if cx != px and px == '-15')
+            # Where C hit a limit too, which of them the port names does not matter.
+            ok = all(fx == '-15' for cx, px, fx in zip(ca, pb, fa)
+                     if px == '-15' and cx not in LIMIT_ERRORS)
             if not ok:
                 diffs.append((idx, a, b))
 

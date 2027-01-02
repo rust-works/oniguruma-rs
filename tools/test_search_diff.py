@@ -6,6 +6,7 @@ errors, and wrong answers when C hits a limit) are always reported as difference
 """
 import os
 import unittest
+from unittest import mock
 
 from parse_diff import build
 import search_diff as sd
@@ -85,6 +86,20 @@ class CompareResultsTests(unittest.TestCase):
         _, diffs, verified, capped = sd.compare_results([line], c_out, rs_bad, [], self.c_exe)
         self.assertEqual(len(diffs), 1)
         self.assertEqual((verified, capped), (0, 0))
+
+    def test_kept_stack_excuses_only_what_a_fresh_c_search_confirms(self):
+        # Two starts: at the first both hit a limit, at the second only C succeeds.
+        line = 'utf8 256 0 85 0 321 0 61 61\n'
+        c_out = ['R -17/-17/ -17 0=0,1;/0/ 0=0,1;']
+        rs_out = ['R -15/-15/ -15 -15/-15/ -15']
+        for fresh, count in (
+            ('R -17/-17/ -17 -15/-15/ -15', 0),
+            ('R -15/-15/ -15 0=0,1;/0/ 0=0,1;', 1),
+            ('R -17/-17/ -17 -17/-17/ -17', 1),
+        ):
+            with mock.patch.object(sd, 'run_parallel', return_value=[fresh]):
+                _, diffs, _, _ = sd.compare_results([line], c_out, rs_out, ['shared'], self.c_exe)
+            self.assertEqual(len(diffs), count, fresh)
 
 
 if __name__ == '__main__':
