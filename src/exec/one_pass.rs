@@ -208,18 +208,6 @@ const RESTORE: u32 = 15;
 const KIND_BITS: u32 = 8;
 const KIND: u32 = (1 << KIND_BITS) - 1;
 
-/// Counts non-memoization `Back` entries against `cap`. Returns `None` if the stack limit is
-/// reached, or `Some(next_check)` with the next `n_back` threshold (amortized O(1) per push).
-#[cold]
-#[inline(never)]
-fn check_stack_limit(back: &[Back], cap: usize) -> Option<usize> {
-    let real = back.iter().filter(|e| e.kind != FAILED).count();
-    if real >= cap {
-        return None;
-    }
-    Some(back.len().saturating_add((cap - real).max(back.len() / 2)))
-}
-
 /// `CutToMark`: voids what can be gone back to since mark `id` was set, and that. Returns where
 /// that was. C's stack stays as high as it is.
 #[inline]
@@ -772,7 +760,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
         let mut marks = [0; MOST_REPEATS];
         let mut counts = [0u32; MOST_REPEATS];
         let mut n_back = 0;
-        let mut next_stack_check = bounds.stack_limit;
+        let mut n_failed = 0usize;
         let mut longest = ONIG_MISMATCH as isize;
         let mut keep = start;
         let mut calls = Calls {
@@ -797,11 +785,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                 if MODE == Mode::ALL && n_back >= bounds.stack_limit {
                     return ONIGERR_MATCH_STACK_LIMIT_OVER as isize;
                 }
-                if MODE == Mode::KNOWN && n_back >= next_stack_check {
-                    match check_stack_limit(&back[..n_back], bounds.stack_limit) {
-                        Some(next) => next_stack_check = next,
-                        None => return ONIGERR_MATCH_STACK_LIMIT_OVER as isize,
-                    }
+                if MODE == Mode::KNOWN && $kind != FAILED && n_back - n_failed >= bounds.stack_limit
+                {
+                    return ONIGERR_MATCH_STACK_LIMIT_OVER as isize;
                 }
                 if n_back == back.len() && !grow_back(back) {
                     return ONIGERR_MEMORY as isize;
@@ -813,6 +799,9 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     c: $c,
                 };
                 n_back += 1;
+                if MODE == Mode::KNOWN && $kind == FAILED {
+                    n_failed += 1;
+                }
             }};
         }
         // After a loop at `i`, which goes on at `$exit` from each of the `$n` places from `$lo` on.
@@ -2318,6 +2307,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     if let (Mode::KNOWN, None, true) = (MODE, found, n_back < prev) {
                         let e = back[n_back];
                         if e.kind == FAILED {
+                            n_failed -= 1;
+                            debug_assert!(n_failed <= n_back);
                             known.mark_failed(e.a, e.b);
                             continue;
                         }

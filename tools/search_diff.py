@@ -280,6 +280,24 @@ def split_outcomes(line):
     return out
 
 
+def split_states(line):
+    """Extracts the per-call '#state' annotation (or '') for each call in a search_dump 'R ...' line."""
+    toks = line.split()
+    if not toks or toks[0] != 'R':
+        return None
+    out = []
+    i = 1
+    while i + 1 < len(toks):
+        parts = toks[i].split('/')
+        if len(parts) < 2:
+            return None
+        for item in (parts[0], parts[1], toks[i + 1]):
+            m = STATE_RE.search(item)
+            out.append(m.group(0) if m else '')
+        i += 2
+    return out
+
+
 def rewrite_limits(line, ca):
     parts = line.split()
     retm, rets, stack = int(parts[3]), int(parts[4]), int(parts[5])
@@ -311,26 +329,45 @@ def run_parallel(program, lines, timeout, args=(), batch=200):
 
 
 def compare_results(lines, c_out, rs_out, extra, c_exe):
-    """ADR-0006 differential oracle:
-    - When neither C nor port hits a limit (-15, -17, -18), require exact equality (ignoring
-      kept-stack '#state' annotations).
-    - When C hits a limit and port succeeds, re-run C with unlimited retries/stack and require
-      port's answer to equal unlimited C (unless even unlimited C hits a limit/hangs).
-    - When port hits -15 in --shared mode where C succeeded only via cross-search kept-stack
-      carryover, verify that a fresh C search with the same limits also hits -15.
+    """Differential oracle:
+    - With 'full' in extra (`force_full`), require exact line equality with C including all
+      kept-stack '#state' annotations (no ADR-0006 limit or state relaxation).
+    - Otherwise (ADR-0006):
+      * When neither C nor port hits a limit (-15, -17, -18), require exact outcome equality;
+        when 'state' is also in extra, fail if C left '#-' (no kept stack) while port leaked a
+        kept stack.
+      * When C hits a limit and port succeeds, re-run C with unlimited retries/stack and require
+        port's answer to equal unlimited C (unless even unlimited C hits a limit/hangs).
+      * When port hits -15 in --shared mode where C succeeded only via cross-search kept-stack
+        carryover, verify that a fresh C search with the same limits also hits -15.
     Returns (crashes, diffs, relaxed_verified, relaxed_capped).
     """
     crashes, diffs = [], []
     need_unlim = []
     need_fresh = []
-    reuses_mp = 'shared' in extra or 'state' not in extra
+    full_mode = 'full' in extra
+    check_state = 'state' in extra
+    reuses_mp = 'shared' in extra or not check_state
 
     for idx, (line, a, b) in enumerate(zip(lines, c_out, rs_out)):
         if a.startswith('CRASH'):
             crashes.append((idx, a, b))
             continue
+        if full_mode:
+            if a != b:
+                diffs.append((idx, a, b))
+            continue
         sa, sb = strip_state(a), strip_state(b)
         if sa == sb:
+            if check_state and a != b:
+                st_a, st_b = split_states(a), split_states(b)
+                ca = split_outcomes(sa)
+                if (st_a is None or st_b is None or ca is None
+                        or len(st_a) != len(st_b) or len(st_a) != len(ca)):
+                    diffs.append((idx, a, b))
+                elif any(cx not in LIMIT_ERRORS and xa == '#-' and xb != '#-'
+                         for cx, xa, xb in zip(ca, st_a, st_b)):
+                    diffs.append((idx, a, b))
             continue
         if b.startswith('CRASH') or sa == 'E' or sb == 'E':
             diffs.append((idx, a, b))
@@ -339,10 +376,19 @@ def compare_results(lines, c_out, rs_out, extra, c_exe):
         if ca is None or pb is None or len(ca) != len(pb):
             diffs.append((idx, a, b))
             continue
+        st_a = split_states(a) if check_state else None
+        st_b = split_states(b) if check_state else None
+        if check_state and (st_a is None or st_b is None or len(st_a) != len(ca) or len(st_b) != len(pb)):
+            diffs.append((idx, a, b))
+            continue
         hard = False
         unlim = False
         fresh = False
-        for cx, px in zip(ca, pb):
+        for k, (cx, px) in enumerate(zip(ca, pb)):
+            if check_state and cx not in LIMIT_ERRORS and px not in LIMIT_ERRORS:
+                if st_a[k] == '#-' and st_b[k] != '#-':
+                    hard = True
+                    break
             if cx == px:
                 continue
             if cx in LIMIT_ERRORS:
@@ -423,8 +469,11 @@ def main():
     ap.add_argument('--shared', action='store_true',
                     help='one match parameter for all the cases, mostly with small stack limits')
     ap.add_argument('--state', action='store_true',
-                    help='use a fresh match parameter per start offset and pre-warm patterns '
-                    '(kept-stack #state annotations are ignored under ADR-0006)')
+                    help='use a fresh match parameter per start offset, pre-warm patterns, and '
+                    'check kept-stack #state (exact with --full; no leaked stack without --full)')
+    ap.add_argument('--full', action='store_true',
+                    help='force the full VM (bypass one_pass) and require exact outcome and '
+                    '#state equality with C')
     ap.add_argument('--primed', action='store_true',
                     help='without --shared: each parameter has the stack of a search before, for as '
                     'many groups')
@@ -449,10 +498,13 @@ def main():
         extra.append('state')
     if args.primed:
         extra.append('primed')
+    if args.full:
+        extra.append('full')
     lines = ['%s %d %d %d %d %d %d %s %s\n' % (c[:7] + (c[7].hex() or '-', c[8].hex() or '-'))
              for c in all_cases]
     c_exe = os.path.join(OUT, 'search_dump')
-    c = run(c_exe, lines, 120, extra)
+    c_extra = [x for x in extra if x != 'full']
+    c = run(c_exe, lines, 120, c_extra)
     rs = run(port('search_dump'), lines, 300, extra)
 
     refused, searches, matches, errors = 0, 0, 0, {}

@@ -21,3 +21,8 @@ for name in near wild full lazy hand round; do
     echo "== $name, state"
     python3 "tools/${name}_diff.py" --count "$count" --seed "$seed" --state
 done
+# exact kept-stack parity of the full VM against C
+echo "== full, full + state"
+python3 tools/full_diff.py --count "$((count / 2))" --seed "$seed" --full --state
+echo "== full, full + shared + state"
+python3 tools/full_diff.py --count "$((count / 4))" --seed "$seed" --full --shared --state

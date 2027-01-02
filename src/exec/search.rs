@@ -460,7 +460,13 @@ struct LowHigh {
     high: usize,
 }
 
-fn forward_search(reg: &Regex, str: &[u8], start: usize, range: usize) -> Option<LowHigh> {
+fn forward_search(
+    reg: &Regex,
+    str: &[u8],
+    start: usize,
+    range: usize,
+    use_teddy: bool,
+) -> Option<LowHigh> {
     let enc = reg.enc;
     let end = str.len();
     let dist_min = reg.dist_min as usize;
@@ -488,7 +494,11 @@ fn forward_search(reg: &Regex, str: &[u8], start: usize, range: usize) -> Option
             OptimizeType::StrFastStepForward => {
                 sunday_quick_search_step_forward(reg, &reg.exact, str, p, range)
             }
-            OptimizeType::Map => match reg.teddy.as_deref() {
+            OptimizeType::Map => match if use_teddy {
+                reg.teddy.as_deref()
+            } else {
+                None
+            } {
                 Some(teddy) => teddy_search(reg, teddy, str, p, range),
                 None => map_search(reg, str, p, range),
             },
@@ -932,7 +942,7 @@ fn search_body<'a, R: SearchRegion<'a>>(
             if ((str.len() - start) as i64) < i64::from(reg.threshold_len) {
                 return Ok(None);
             }
-            let Some(p) = find_start(reg, str, start, range) else {
+            let Some(p) = find_start(reg, str, start, range, true) else {
                 return Ok(None);
             };
             area.places = Some(LowHigh { low: p, high: p });
@@ -1043,7 +1053,7 @@ fn search_body<'a, R: SearchRegion<'a>>(
                     None => return Ok(None),
                 }
             } else {
-                match forward_search(reg, str, start, str.len()) {
+                match forward_search(reg, str, start, str.len(), true) {
                     Some(places) => places,
                     None => return Ok(None),
                 }
@@ -1139,6 +1149,7 @@ fn search_body<'a, R: SearchRegion<'a>>(
         data_range,
         places: None,
     };
+    let use_teddy = !mp.guess.is_disabled();
     // Where something is needed that is not there, C makes no attempt either.
     if has_optimize {
         // what `find_near` has found is the first from here as well
@@ -1150,12 +1161,12 @@ fn search_body<'a, R: SearchRegion<'a>>(
             looked = Some(starts_of(reg, str, start, near));
             debug_assert!(
                 looked.map(|p| (p.low, p.high))
-                    == first_places(reg, str, start, range).map(|p| (p.low, p.high)),
+                    == first_places(reg, str, start, range, use_teddy).map(|p| (p.low, p.high)),
                 "from {start}"
             );
         }
         area.places = match looked {
-            None => first_places(reg, str, start, range),
+            None => first_places(reg, str, start, range, use_teddy),
             looked => looked,
         };
         if area.places.is_none() {
@@ -1266,7 +1277,7 @@ fn search_by_attempts(
     }
     let mut places = None;
     if range > start {
-        places = first_places(reg, str, start, range);
+        places = first_places(reg, str, start, range, false);
         if places.is_none() {
             return Ok(None);
         }
@@ -1399,7 +1410,7 @@ fn light_to_end<'a, R: SearchRegion<'a>>(
         data_range: end,
         places: None,
     };
-    let Some(at) = find_start(reg, str, from, range) else {
+    let Some(at) = find_start(reg, str, from, range, true) else {
         return Some(Ok(None));
     };
     area.places = Some(LowHigh { low: at, high: at });
@@ -1583,13 +1594,15 @@ fn general_search(
     // where the attempts start that are not known to fail
     left_at: usize,
 ) -> Result<Option<usize>, i32> {
+    let exact_c = mp.guess.is_disabled();
+    let use_teddy = !exact_c;
     let num_regs = reg.num_mem as usize + 1;
     let mut local_mem = [[INVALID; 2]; 1];
     let mem: &mut [[usize; 2]] = if reg.num_mem == 0 {
         &mut local_mem
     } else {
         if !has_room_for(&mut mp.mem, num_regs) {
-            return search_without_memory(reg, str, area, region);
+            return search_without_memory(reg, str, area, region, use_teddy);
         }
         &mut mp.mem[..num_regs]
     };
@@ -1613,7 +1626,7 @@ fn general_search(
         now: Now::default(),
     };
 
-    msa.stack.search_start(ptr_num(reg), left_at > 0);
+    msa.stack.search_start(ptr_num(reg), left_at > 0, exact_c);
     let found = if str.is_empty() {
         msa.start = 0;
         let r = match_at(&mut msa, 0, 0);
@@ -1635,7 +1648,7 @@ fn general_search(
         } else {
             0
         };
-        let (r, s) = search_loop(reg, str, area, next, |upper, s, _| {
+        let (r, s) = search_loop(reg, str, area, use_teddy, next, |upper, s, _| {
             if s < left_at {
                 return (ONIG_MISMATCH as isize, s);
             }
@@ -1681,10 +1694,11 @@ fn search_without_memory(
     str: &[u8],
     area: &Area,
     region: Option<&mut Region>,
+    use_teddy: bool,
 ) -> Result<Option<usize>, i32> {
     let is_attempted = str.is_empty() || {
         let attempt = |_, s, _| (ONIGERR_MEMORY as isize, s);
-        search_loop(reg, str, area, |s, _| s, attempt).0 != ONIG_MISMATCH as isize
+        search_loop(reg, str, area, use_teddy, |s, _| s, attempt).0 != ONIG_MISMATCH as isize
     };
     if let (true, Some(region)) = (reg.options & ONIG_OPTION_FIND_NOT_EMPTY != 0, region) {
         region.clear();
@@ -1949,10 +1963,14 @@ struct Area {
 
 /// The first place from `s` on that can be the start of a match, if `finds_start`.
 #[inline(always)]
-fn find_start(reg: &Regex, str: &[u8], s: usize, range: usize) -> Option<usize> {
+fn find_start(reg: &Regex, str: &[u8], s: usize, range: usize, use_teddy: bool) -> Option<usize> {
     if reg.optimize == OptimizeType::StrFast {
         find_exact(&reg.exact, reg.exact_pair, str, s, range)
-    } else if let Some(teddy) = reg.teddy.as_deref() {
+    } else if let Some(teddy) = if use_teddy {
+        reg.teddy.as_deref()
+    } else {
+        None
+    } {
         teddy_search(reg, teddy, str, s, range)
     } else {
         map_search(reg, str, s, range)
@@ -1971,7 +1989,7 @@ fn find_one_char(
 ) -> Result<Option<(usize, usize)>, ()> {
     let step = |s| one_pass::step_one(&reg.ops[0], reg.enc, str, s).map(|e| (s, e));
     let found = if reg.optimize != OptimizeType::None {
-        match find_start(reg, str, start, range) {
+        match find_start(reg, str, start, range, true) {
             Some(s) => Some(step(s).ok_or(())?),
             None => return Ok(None),
         }
@@ -2004,11 +2022,17 @@ fn search_range(reg: &Regex, str: &[u8], range: usize) -> usize {
 
 /// The first places that the optimization finds for a forward search, if any.
 #[inline(always)]
-fn first_places(reg: &Regex, str: &[u8], start: usize, range: usize) -> Option<LowHigh> {
+fn first_places(
+    reg: &Regex,
+    str: &[u8],
+    start: usize,
+    range: usize,
+    use_teddy: bool,
+) -> Option<LowHigh> {
     if reg.finds_start() {
-        find_start(reg, str, start, range).map(|p| LowHigh { low: p, high: p })
+        find_start(reg, str, start, range, use_teddy).map(|p| LowHigh { low: p, high: p })
     } else {
-        forward_search(reg, str, start, search_range(reg, str, range))
+        forward_search(reg, str, start, search_range(reg, str, range), use_teddy)
     }
 }
 
@@ -2017,7 +2041,7 @@ fn first_places(reg: &Regex, str: &[u8], start: usize, range: usize) -> Option<L
 fn is_attempted(reg: &Regex, str: &[u8], start: usize, range: usize) -> bool {
     reg.optimize == OptimizeType::None
         || (str.len() - start) as i64 >= i64::from(reg.threshold_len)
-            && first_places(reg, str, start, range).is_some_and(|places| {
+            && first_places(reg, str, start, range, true).is_some_and(|places| {
                 reg.dist_max == INFINITE_LEN || (places.low..=places.high).contains(&start)
             })
 }
@@ -2056,7 +2080,7 @@ fn light_more_starts(
                 }
             }
         }
-        match find_start(reg, str, s, range) {
+        match find_start(reg, str, s, range, true) {
             Some(p) => s = p,
             None => return (MISMATCH, 0),
         }
@@ -2099,7 +2123,7 @@ fn light_search(
             Some(first) => next_start(first, reg.enc, str, s, limit),
             None => s,
         };
-        return search_loop(reg, str, area, next, |_, s, _| {
+        return search_loop(reg, str, area, true, next, |_, s, _| {
             let mut r = match first.take() {
                 Some(r) => r,
                 None => run(light, s, None),
@@ -2135,7 +2159,7 @@ fn light_search(
         MANY
     };
     let mut before = usize::MAX;
-    search_loop(reg, str, area, next, |_, s, until| {
+    search_loop(reg, str, area, true, next, |_, s, until| {
         more.at.set(s);
         more.until.set(until);
         let mut r = match first.take() {
@@ -2168,6 +2192,7 @@ fn search_loop(
     reg: &Regex,
     str: &[u8],
     area: &Area,
+    use_teddy: bool,
     // The first place from one on where an attempt is of use, or none before a limit. They are the
     // starts of characters. Asked after an attempt has failed, in a forward search.
     mut next: impl FnMut(usize, usize) -> usize,
@@ -2220,7 +2245,11 @@ fn search_loop(
                     let is_there = if reg.optimize == OptimizeType::StrFast {
                         str.get(s..)
                             .is_some_and(|t| simd::starts_with(t, &reg.exact))
-                    } else if let Some(teddy) = reg.teddy.as_deref() {
+                    } else if let Some(teddy) = if use_teddy {
+                        reg.teddy.as_deref()
+                    } else {
+                        None
+                    } {
                         if reg.is_of_line() {
                             s = next(s, range);
                             if s >= range {
@@ -2241,7 +2270,7 @@ fn search_loop(
                         bitset_at(&reg.map_set, u32::from(str[s]))
                     };
                     if !is_there {
-                        s = match find_start(reg, str, s, range) {
+                        s = match find_start(reg, str, s, range, use_teddy) {
                             Some(p) => p,
                             None => return MISMATCH,
                         };
@@ -2270,7 +2299,8 @@ fn search_loop(
                     // goes on from there as it would from here if `s..to` is valid UTF-8 (so
                     // `next` skipped no byte that `left_adjust_char_head` could land on) and, when
                     // `dist_min != 0`, the bytes covering `dist_min` are ASCII.
-                    let is_weak = (reg.optimize == OptimizeType::Map && reg.teddy.is_none())
+                    let is_weak = (reg.optimize == OptimizeType::Map
+                        && (!use_teddy || reg.teddy.is_none()))
                         || reg.exact.len() == 1;
                     // Not before the first attempt: that leaves its stack for the next search.
                     if !is_first && s < range && (is_weak || reg.is_of_line()) {
@@ -2303,7 +2333,7 @@ fn search_loop(
                     if s >= range {
                         return MISMATCH;
                     }
-                    match forward_search(reg, str, s, sch_range) {
+                    match forward_search(reg, str, s, sch_range, use_teddy) {
                         Some(next) => LowHigh { low, high } = next,
                         None => return MISMATCH,
                     }

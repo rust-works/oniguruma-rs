@@ -264,7 +264,8 @@ impl MatchParam {
         self.stack.kept()
     }
 
-    /// Forces searches on this parameter to use the general matcher (`match_at`), bypassing
+    /// Forces searches on this parameter to use the general matcher (`match_at`), C's exact start
+    /// search (`map_search`, bypassing Slim Teddy), and C's exact kept-stack rules, bypassing
     /// `one_pass` and first-byte skipping. For differential tests.
     #[doc(hidden)]
     pub fn force_full(&mut self) {

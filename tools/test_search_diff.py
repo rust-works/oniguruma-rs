@@ -26,18 +26,39 @@ class CompareResultsTests(unittest.TestCase):
         self.assertEqual(len(diffs), 1)
         self.assertEqual((verified, capped), (0, 0))
 
-    def test_state_strips_annotations_but_catches_real_diffs(self):
+    def test_state_catches_leaked_stack_and_outcome_diffs(self):
         line = 'utf8 256 0 100000 0 0 0 61 61\n'
-        # Same outcomes, differing '#state': allowed under ADR-0006.
-        c_same = ['R -1#320,2/-1#320,2/ -1#320,2']
-        rs_same = ['R -1#-/-1#-/ -1#-']
-        _, diffs, _, _ = sd.compare_results([line], c_same, rs_same, ['state'], self.c_exe)
+        # Same outcomes, C grew stack (#320,2) while one_pass avoided it (#-): allowed under ADR-0006.
+        c_grew = ['R -1#320,2/-1#320,2/ -1#320,2']
+        rs_light = ['R -1#-/-1#-/ -1#-']
+        _, diffs, _, _ = sd.compare_results([line], c_grew, rs_light, ['state'], self.c_exe)
         self.assertEqual(diffs, [])
+
+        # C left no kept stack (#-) while port leaked one (#160,2): MUST fail.
+        c_none = ['R -1#-/-1#-/ -1#-']
+        rs_leaked = ['R -1#160,2/-1#160,2/ -1#160,2']
+        _, diffs, _, _ = sd.compare_results([line], c_none, rs_leaked, ['state'], self.c_exe)
+        self.assertEqual(len(diffs), 1)
 
         # Differing outcomes with '#state': MUST be flagged as a difference.
         c_diff = ['R 319=319,320;#320,2/319#320,2/ 319=319,320;#320,2']
         rs_diff = ['R -15#-/-15#-/ -15#-']
         _, diffs, _, _ = sd.compare_results([line], c_diff, rs_diff, ['state'], self.c_exe)
+        self.assertEqual(len(diffs), 1)
+
+    def test_full_state_requires_exact_kept_stack_parity(self):
+        line = 'utf8 256 0 100000 0 0 0 61 61\n'
+        c_out = ['R -1#320,2/-1#320,2/ -1#320,2']
+        # Exact match passes.
+        _, diffs, _, _ = sd.compare_results([line], c_out, list(c_out), ['state', 'full'], self.c_exe)
+        self.assertEqual(diffs, [])
+        # Differing kept cap (#320,2 vs #160,2) MUST fail in --full --state.
+        rs_cap = ['R -1#160,2/-1#160,2/ -1#160,2']
+        _, diffs, _, _ = sd.compare_results([line], c_out, rs_cap, ['state', 'full'], self.c_exe)
+        self.assertEqual(len(diffs), 1)
+        # Missing kept stack (#320,2 vs #-) MUST fail in --full --state.
+        rs_none = ['R -1#-/-1#-/ -1#-']
+        _, diffs, _, _ = sd.compare_results([line], c_out, rs_none, ['state', 'full'], self.c_exe)
         self.assertEqual(len(diffs), 1)
 
     def test_port_limit_error_where_c_succeeds_is_diff(self):

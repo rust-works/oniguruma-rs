@@ -50,8 +50,9 @@ On Linux, with gcc:
 - `tools/cases_diff.py`: the cases of `tools/cases/`, which no generator makes or too seldom. Each is there for a guard whose loss
   nothing else noticed, or for a place that nothing else reached. A case that is found by hand goes there.
 - `--primed` with any of those: each match parameter has the stack of a search before. A light matcher is tried in some places only then.
-- `--state` with any of those: also what a search leaves in the match parameter for the next one, the size of the stack that is kept.
-  A search that answers without an attempt where C makes one, or makes one where C does not, differs in nothing else.
+- `--state` with any of those: uses a fresh match parameter per start offset, pre-warms patterns, and checks that the port never
+  leaks a kept stack where C left none. With `--full --state` (`force_full`), checks exact kept-stack `#cap,ptr_num` equality of
+  `vm::run` and `Stack` against C (without ADR-0006 relaxation).
 - `PORT_TARGET=i686-unknown-linux-musl` before any of those: the port with addresses of 32 bits, against the same C. An operation is 60
   bytes there and not 64, and only what is on 32 bits shows a step that counts on the latter. CI runs the case files and some of the
   generators so.
