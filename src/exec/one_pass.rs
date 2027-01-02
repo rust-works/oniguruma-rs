@@ -367,9 +367,11 @@ pub(super) fn rounds_far(bs: &BitSet, is_not: bool, c: u8, d: u8, rest: &[u8]) -
     crate::simd::find(&stop, rest).unwrap_or(rest.len())
 }
 
-/// How many of those there is room for, or as many as C's stack has: that is 160 at first, and what a
-/// search before has made of it later.
-const MIN_BACK: usize = 160;
+/// Initial heap capacity for `Work::back`, allocated lazily on the first `Mode::ALL` push.
+/// Small enough to keep first-search warm-up cheap while covering typical backtracking depth.
+const MIN_BACK: usize = 16;
+/// Growth step once `Work::back` outgrows `MIN_BACK` (matches C's initial stack of 160 entries).
+const GROW_BACK: usize = 160;
 
 /// Maximum number of `(op, pos)` bits in `Known::bits` (16M bits = 2 MiB max).
 const MOST_KNOWN_BITS: usize = 1 << 24;
@@ -467,7 +469,11 @@ impl Known {
 #[cold]
 #[inline(never)]
 fn grow_back(back: &mut Vec<Back>) -> bool {
-    let add = back.len().max(MIN_BACK);
+    let add = if back.is_empty() {
+        MIN_BACK
+    } else {
+        back.len().max(GROW_BACK)
+    };
     if back.try_reserve(add).is_err() {
         return false;
     }
@@ -596,14 +602,10 @@ impl<'a> Light<'a> {
         })
     }
 
-    /// The same for `Mode::ALL`, and makes room for it.
+    /// The same for `Mode::ALL`, and makes room for `best_mem` under `ONIG_OPTION_FIND_LONGEST`.
     #[inline(never)]
     fn attempt_with_all(&mut self, way: OnePass) -> Attempt {
         let enc = self.reg.enc;
-        if self.work.back.len() < MIN_BACK && !lengthen(&mut self.work.back, MIN_BACK) {
-            // `match_at` needs less, or has the error that C has
-            return |_, _, _| LEFT;
-        }
         if self.reg.options & ONIG_OPTION_FIND_LONGEST != 0 {
             let n = self.reg.num_mem as usize + 1;
             if n > 1 && self.work.best_mem.len() < n && !lengthen(&mut self.work.best_mem, n) {
@@ -790,7 +792,12 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     return ONIGERR_MATCH_STACK_LIMIT_OVER as isize;
                 }
                 if n_back == back.len() && !grow_back(back) {
-                    return ONIGERR_MEMORY as isize;
+                    // Initial allocation failure falls back to `match_at` (which uses stack space).
+                    return if back.is_empty() {
+                        LEFT
+                    } else {
+                        ONIGERR_MEMORY as isize
+                    };
                 }
                 back[n_back] = Back {
                     kind: $kind,
