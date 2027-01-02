@@ -194,6 +194,7 @@ impl Program {
                         | Op::PushOrJumpExact1 { .. }
                         | Op::PushIfPeekNext { .. }
                         | Op::Repeat { .. }
+                        | Op::RepeatNg { .. }
                         | Op::AnyCharStar { .. }
                         | Op::AnyCharMlStar { .. }
                 ))
@@ -349,6 +350,20 @@ impl Program {
                         }
                     }
                 }
+                Op::RepeatNg { id, addr } => {
+                    if let Some(op) = self.repeat_one_ng(i, id, addr) {
+                        let known = match &op {
+                            Op::RepeatOneNg { follow, .. } => (!(follow.at_end
+                                && follow.set == [!0; BITSET_REAL_SIZE]))
+                                .then_some(*follow),
+                            _ => None,
+                        };
+                        self.ops[i] = op;
+                        if !seconds_full {
+                            self.attach_second(i, addr, 1, known, &mut seconds_full);
+                        }
+                    }
+                }
                 Op::AnyCharStar { .. } => {
                     let known = self.first_at(i, 1);
                     self.ops[i] = Op::AnyCharStar {
@@ -460,6 +475,7 @@ impl Program {
         if let Op::PushLoop { follow, .. }
         | Op::PushOrJumpLoop { follow, .. }
         | Op::RepeatOne { follow, .. }
+        | Op::RepeatOneNg { follow, .. }
         | Op::AnyCharStar { follow }
         | Op::AnyCharMlStar { follow } = &mut self.ops[i]
         {
@@ -493,7 +509,10 @@ impl Program {
         for _ in 0..12 {
             at = match *self.ops.get(at)? {
                 Op::MemEnd { next, .. } | Op::MemEndPush { next, .. } => next.target(at, len)?,
-                Op::MemStartPush { .. } | Op::EmptyCheckStart { .. } | Op::Mark { .. } => at + 1,
+                Op::MemStartPush { .. }
+                | Op::EmptyCheckStart { .. }
+                | Op::Mark { .. }
+                | Op::SaveVal { .. } => at + 1,
                 Op::Jump { addr } => target(at, addr, len)?,
                 _ => break,
             };
@@ -615,7 +634,7 @@ impl Program {
                 first
             }
             // what they push is no way back, and tells nothing once it is off again
-            Op::Mark { .. } => {
+            Op::Mark { .. } | Op::SaveVal { .. } => {
                 let mut first = self.first_of(at + 1, left, any)?;
                 first.room += 1;
                 first
@@ -631,7 +650,8 @@ impl Program {
             // the count, and where it can be 0 a way back
             Op::Repeat { id, addr }
             | Op::RepeatNg { id, addr }
-            | Op::RepeatOne { id, addr, .. } => {
+            | Op::RepeatOne { id, addr, .. }
+            | Op::RepeatOneNg { id, addr, .. } => {
                 let range = self.repeat_range.get(usize::try_from(id).ok()?)?;
                 let body = self.first_of(at + 1, left, any)?;
                 let mut first = if range.lower == 0 {
@@ -757,6 +777,25 @@ impl Program {
             return None;
         }
         Some(Op::RepeatOne {
+            id,
+            addr,
+            lower: lower.try_into().ok()?,
+            upper: upper.try_into().ok()?,
+            follow: self.follow(i, addr),
+        })
+    }
+
+    /// What to make of the `RepeatNg` at `i`.
+    fn repeat_one_ng(&self, i: usize, id: i32, addr: i32) -> Option<Op> {
+        let [body, Op::RepeatIncNg { id: end }] = self.ops.get(i + 1..i + 3)? else {
+            return None;
+        };
+        let range = self.repeat_range.get(usize::try_from(id).ok()?)?;
+        let (lower, upper) = (range.lower, range.upper);
+        if !takes_one(body) || *end != id || addr != 3 || lower > upper || upper == 0 {
+            return None;
+        }
+        Some(Op::RepeatOneNg {
             id,
             addr,
             lower: lower.try_into().ok()?,
@@ -1171,9 +1210,24 @@ impl Program {
                 Op::RepeatOne {
                     id,
                     addr,
+                    lower,
+                    upper,
                     ref follow,
-                    ..
-                } => inside(i, addr) && i + 1 < len && repeat(id) && group(follow.mem_end),
+                }
+                | Op::RepeatOneNg {
+                    id,
+                    addr,
+                    lower,
+                    upper,
+                    ref follow,
+                } => {
+                    inside(i, addr)
+                        && i + 1 < len
+                        && repeat(id)
+                        && lower <= upper
+                        && upper > 0
+                        && group(follow.mem_end)
+                }
                 Op::RepeatInc { id } | Op::RepeatIncNg { id } => repeat(id),
                 Op::CalloutName { num, .. } => callout(num),
                 Op::Call { addr } => addr < len,

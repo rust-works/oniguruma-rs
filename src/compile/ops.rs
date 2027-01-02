@@ -460,6 +460,15 @@ pub enum Op {
         id: i32,
         addr: i32,
     },
+    /// `RepeatNg` of an operation that takes one character, the `RepeatIncNg` after it, and
+    /// leaving the loop. `lower` and `upper` are those of the `RepeatRange`.
+    RepeatOneNg {
+        id: i32,
+        addr: i32,
+        lower: u32,
+        upper: u32,
+        follow: Follow,
+    },
     RepeatInc {
         id: i32,
     },

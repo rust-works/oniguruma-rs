@@ -359,6 +359,7 @@ impl Starts {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct Look {
     /// Active `EmptyCheckStart { mem }` ids (`mem < 64`) passed without consuming a byte.
     empty_checks: u64,
@@ -371,6 +372,8 @@ struct Look {
     has_ways: bool,
     /// Whether that is so for a loop.
     is_loop_by_character: bool,
+    /// Whether `starts` crossed `Op::CutToMark { restore_pos: false, .. }`.
+    crossed_cut: bool,
 }
 
 /// First-byte source for a greedy loop in `is_loop_decided`, deferred until after `cannot_fail`.
@@ -409,6 +412,7 @@ impl Look {
             has_group: false,
             has_ways: false,
             is_loop_by_character: false,
+            crossed_cut: false,
         }
     }
 
@@ -618,6 +622,7 @@ impl Program {
             | Op::Repeat { .. }
             | Op::RepeatOne { .. }
             | Op::RepeatNg { .. }
+            | Op::RepeatOneNg { .. }
             | Op::RepeatInc { .. }
             | Op::RepeatIncNg { .. }
             | Op::EmptyCheckStart { .. }
@@ -871,8 +876,9 @@ impl Program {
         let mut light_room = 1u16;
         let mut lack = self.lacks_else;
         let mut nested = false;
-        let mut can_one_pass = self.options & ONIG_OPTION_FIND_LONGEST == 0;
+        let mut can_one_pass = self.options & ONIG_OPTION_FIND_LONGEST == 0 && self.num_call == 0;
         let mut has_table = false;
+        let mut has_keep = false;
         let mut has_ways_static = false;
         let mut first_choice = len;
         let mut last_choice = 0usize;
@@ -937,36 +943,30 @@ impl Program {
                 }
                 Op::Backref1 | Op::Backref2 | Op::BackrefN { .. } | Op::BackrefNIc { .. } => {
                     debug_assert!(!Self::is_op_counted(op));
-                    has_ways_static = true;
                     lack = true;
                 }
                 Op::Mark { id, .. } => {
                     debug_assert!(Self::is_op_counted(op));
                     let fused = OnePass::fused_lookahead(ops, i).is_some()
                         || OnePass::fused_lookbehind(ops, i).is_some();
-                    if !fused {
-                        has_ways_static = true;
-                        if !usize::try_from(*id).is_ok_and(|id| id < MOST_REPEATS) {
-                            can_one_pass = false;
-                        }
+                    if !fused && !usize::try_from(*id).is_ok_and(|id| id < MOST_REPEATS) {
+                        can_one_pass = false;
                     }
                 }
                 Op::CutToMark { id, .. } => {
                     debug_assert!(Self::is_op_counted(op));
                     let fused = (i >= 2 && OnePass::fused_lookahead(ops, i - 2).is_some())
                         || (i >= 3 && OnePass::fused_lookbehind(ops, i - 3).is_some());
-                    if !fused {
-                        has_ways_static = true;
-                        if !usize::try_from(*id).is_ok_and(|id| id < MOST_REPEATS) {
-                            can_one_pass = false;
-                        }
+                    if !fused && !usize::try_from(*id).is_ok_and(|id| id < MOST_REPEATS) {
+                        can_one_pass = false;
                     }
                 }
                 Op::PushLoop { follow, .. }
                 | Op::PushOrJumpLoop { follow, .. }
                 | Op::AnyCharStar { follow }
                 | Op::AnyCharMlStar { follow }
-                | Op::RepeatOne { follow, .. } => {
+                | Op::RepeatOne { follow, .. }
+                | Op::RepeatOneNg { follow, .. } => {
                     debug_assert!(Self::is_op_counted(op));
                     light_room = light_room.max(follow.room);
                     note_choice!(i);
@@ -985,10 +985,19 @@ impl Program {
                     has_ways_static = true;
                     note_choice!(i);
                 }
-                Op::Push { .. } | Op::Repeat { .. } | Op::RepeatInc { .. } => {
+                Op::Push { .. } | Op::Repeat { .. } => {
                     debug_assert!(Self::is_op_counted(op));
                     has_ways_static = true;
                     note_choice!(i);
+                }
+                Op::RepeatInc { id } => {
+                    debug_assert!(Self::is_op_counted(op));
+                    if !(i >= 2
+                        && matches!(ops[i - 2], Op::RepeatOne { id: rid, .. } if rid == *id))
+                    {
+                        has_ways_static = true;
+                        note_choice!(i);
+                    }
                 }
                 Op::PushTable { .. } => {
                     debug_assert!(Self::is_op_counted(op));
@@ -1019,10 +1028,17 @@ impl Program {
                     lack = true;
                     can_one_pass = false;
                 }
+                Op::RepeatIncNg { id } => {
+                    debug_assert!(Self::is_op_counted(op));
+                    if !(i >= 2
+                        && matches!(ops[i - 2], Op::RepeatOneNg { id: rid, .. } if rid == *id))
+                    {
+                        can_one_pass = false;
+                    }
+                }
                 Op::AnyCharStarPeekNext { .. }
                 | Op::AnyCharMlStarPeekNext { .. }
                 | Op::RepeatNg { .. }
-                | Op::RepeatIncNg { .. }
                 | Op::EmptyCheckStart { .. }
                 | Op::EmptyCheckEnd { .. } => {
                     debug_assert!(Self::is_op_counted(op));
@@ -1030,7 +1046,7 @@ impl Program {
                 }
                 op if is_keep(op) && self.options & ONIG_OPTION_FIND_LONGEST == 0 => {
                     debug_assert!(Self::is_op_counted(op));
-                    can_one_pass = false;
+                    has_keep = true;
                 }
                 _ => return None,
             }
@@ -1038,16 +1054,21 @@ impl Program {
 
         if can_one_pass {
             if first_choice == len {
-                let mode = if has_ways_static {
-                    Mode::SOME
-                } else {
-                    Mode::NONE
-                };
-                return Some((OnePass::of(2, mode, 0), lack, false));
-            }
-            if let Some(one) =
-                self.decide_choices(first_choice, last_choice, has_ways_static, has_table)
-            {
+                if !(has_ways_static && has_keep) {
+                    let mode = if has_ways_static {
+                        Mode::SOME
+                    } else {
+                        Mode::NONE
+                    };
+                    return Some((OnePass::of(2, mode, 0), lack, false));
+                }
+            } else if let Some(one) = self.decide_choices(
+                first_choice,
+                last_choice,
+                has_ways_static,
+                has_table,
+                has_keep,
+            ) {
                 return Some((one, lack, false));
             }
         }
@@ -1071,6 +1092,7 @@ impl Program {
         last_choice: usize,
         mut has_ways: bool,
         has_table: bool,
+        has_keep: bool,
     ) -> Option<OnePass> {
         let mut room = 0u32;
         let mut has_loop_by_character = false;
@@ -1091,6 +1113,12 @@ impl Program {
                     let body = ops.get(i + 1)?;
                     look.start_again();
                     self.is_loop_decided(i, addr, LoopFirst::Body(body), &mut look)
+                }
+                Op::RepeatOneNg {
+                    addr, lower, upper, ..
+                } => {
+                    look.start_again();
+                    self.is_lazy_loop_decided(i, addr, lower, upper, &mut look)
                 }
                 Op::PushOrJumpLoop { addr, c, .. } => {
                     look.start_again();
@@ -1156,6 +1184,9 @@ impl Program {
                     })
                 }
                 Op::RepeatInc { id } => {
+                    if i >= 2 && matches!(ops[i - 2], Op::RepeatOne { id: rid, .. } if rid == id) {
+                        continue;
+                    }
                     let r = usize::try_from(id)
                         .ok()
                         .and_then(|id| self.repeat_range.get(id))?;
@@ -1175,6 +1206,9 @@ impl Program {
             has_ways |= look.has_ways;
         }
         let mode = if has_ways || has_table && has_loop_by_character {
+            if has_keep {
+                return None;
+            }
             Mode::SOME
         } else {
             Mode::NONE
@@ -1317,7 +1351,8 @@ impl Program {
                 | Op::PushPopLoop { addr }
                 | Op::PushOrJumpLoop { addr, .. }
                 | Op::PushIfPeekNextLoop { addr, .. }
-                | Op::RepeatOne { addr, .. } => {
+                | Op::RepeatOne { addr, .. }
+                | Op::RepeatOneNg { addr, .. } => {
                     let Some(to) = target(i, addr, len) else {
                         return false;
                     };
@@ -1496,6 +1531,7 @@ impl Program {
                 | Op::Repeat { .. }
                 | Op::RepeatInc { .. }
                 | Op::RepeatNg { .. }
+                | Op::RepeatOneNg { .. }
                 | Op::RepeatIncNg { .. }
                 | Op::Mark { .. }
                 | Op::CutToMark { .. }
@@ -1753,6 +1789,45 @@ impl Program {
         is_decided
     }
 
+    /// For a bounded lazy loop at `i` over a single character (`RepeatOneNg`): whether `lower ==
+    /// upper` or no character can start both the body and what follows, so it takes characters
+    /// until the body stops without backtracking.
+    fn is_lazy_loop_decided(
+        &self,
+        i: usize,
+        addr: i32,
+        lower: u32,
+        upper: u32,
+        look: &mut Look,
+    ) -> bool {
+        let Some(exit) = target(i, addr, self.ops.len()) else {
+            return false;
+        };
+        if lower == upper {
+            return true;
+        }
+        let Some(body) = self.ops.get(i + 1) else {
+            return false;
+        };
+        let set = first_bytes(body).unwrap_or([!0; BITSET_REAL_SIZE]);
+        look.is_loop_by_character = !matches!(body, Op::Str1 { .. });
+        let first = Start {
+            set,
+            at_end: false,
+            op: self.char_op(body),
+            has_group: false,
+            at: None,
+        };
+        let mut by_byte = true;
+        look.crossed_cut = false;
+        let is_decided = self.starts(exit, look, &mut |b| {
+            by_byte &= !have_byte_in_common(&first, b);
+            are_apart(&first, b)
+        });
+        look.is_loop_by_character &= !by_byte;
+        is_decided && !look.crossed_cut
+    }
+
     /// `op` for `Start::op`.
     fn char_op<'a>(&self, op: &'a Op) -> Option<&'a Op> {
         (self.enc == Encoding::Utf8).then_some(op)
@@ -1807,6 +1882,7 @@ impl Program {
             | Op::MemStartPush { .. }
             | Op::AnyCharStar { .. }
             | Op::AnyCharMlStar { .. } => self.cannot_fail(at + 1, left),
+            ref op if is_keep(op) => self.cannot_fail(at + 1, left),
             Op::MemEnd { next, .. } | Op::MemEndPush { next, .. } => next
                 .target(at, len)
                 .is_some_and(|to| self.cannot_fail(to, left)),
@@ -1814,7 +1890,8 @@ impl Program {
             | Op::PushLoop { addr, .. }
             | Op::PushOrJumpLoop { addr, .. }
             | Op::PushPopLoop { addr }
-            | Op::RepeatOne { addr, lower: 0, .. } => {
+            | Op::RepeatOne { addr, lower: 0, .. }
+            | Op::RepeatOneNg { addr, lower: 0, .. } => {
                 target(at, addr, len).is_some_and(|to| self.cannot_fail(to, left))
             }
             Op::Push { addr }
@@ -1906,10 +1983,14 @@ impl Program {
                 | Op::BeginLine
                 | Op::BeginBuf
                 | Op::BackrefCheck { .. }
-                | Op::CutToMark {
-                    restore_pos: false, ..
-                }
                 | Op::MemStart { .. } => {
+                    at += 1;
+                    continue;
+                }
+                Op::CutToMark {
+                    restore_pos: false, ..
+                } => {
+                    look.crossed_cut = true;
                     at += 1;
                     continue;
                 }
@@ -2033,7 +2114,8 @@ impl Program {
                 }
                 Op::Repeat { id, addr }
                 | Op::RepeatOne { id, addr, .. }
-                | Op::RepeatNg { id, addr } => {
+                | Op::RepeatNg { id, addr }
+                | Op::RepeatOneNg { id, addr, .. } => {
                     look.push(2);
                     let range = usize::try_from(id)
                         .ok()
@@ -2435,9 +2517,23 @@ mod tests {
             r"(?=a)a",
             r"(?<=a)b",
             r"(?<=a)(?<=a)(?<=a)(?<=a)(?<=a)b",
+            r"\w+(?= \d+)",
+            r"(?<=the )\w+",
+            r"foo\Kbar",
+            r"[a-z]+\K[0-9]+",
+            r"(?:\Ka|b)",
+            r"[a-z]{1,5}?9",
+            r"a{3}?b",
+            r"(\w)\1",
+            r"(?i)(\w)\1",
         ] {
             let re = regex(pattern);
             assert_eq!(re.how(), "NONE", "{pattern}");
+        }
+        // `\K` with backtracking choices or overlapping lazy repeats stay in `Mode::ALL`.
+        for pattern in [r"(?:\Kaa|ab)", r"\w+\K\d+", r"\w{2,8}?9", r".{1,20}?needle"] {
+            let re = regex(pattern);
+            assert_eq!(re.how(), "ALL", "{pattern}");
         }
     }
 

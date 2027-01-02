@@ -2910,3 +2910,32 @@ fn review_findings_teddy_limits_and_handoff() {
         assert_eq!(search(&re, &mut under, sub_under.as_bytes(), 0), Ok(None));
     }
 }
+
+/// Lazy bounded loops inside atomic groups or condition tests must not be promoted past
+/// `CutToMark` into greedy `Mode::NONE`/`Mode::SOME`, and `fused_lookbehind` must reject
+/// `s > end` after a truncated UTF-8 character.
+#[test]
+fn lazy_loop_cut_to_mark_and_fused_lookbehind_past_end() {
+    for (pat, sub, want) in [
+        (r"^(?>a{1,5}?)b", b"aab".as_slice(), None),
+        (r"(?>a{1,5}?)b", b"aab".as_slice(), Some((1, 3))),
+        (r"^(?>a{0,5}?)b", b"ab".as_slice(), None),
+        (r"^(?>a{1,5}?b?)c", b"aac".as_slice(), None),
+        (r"^(?(a{1,5}?)b|c)", b"aab".as_slice(), None),
+        (r"[^x](?<=\x00)", b"\xe0".as_slice(), None),
+        (r"[^x](?<=\x00)", b"\xc3".as_slice(), None),
+    ] {
+        let re = compile(pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let mut light = Scratch::new();
+        let mut full = Scratch::new();
+        full.force_full();
+        // Run enough searches to ensure `one_pass` is warmed up and exercised.
+        for _ in 0..4 {
+            let got = search(&re, &mut light, sub, 0);
+            let exp = search(&re, &mut full, sub, 0);
+            assert_eq!(got, exp, "light vs full for {pat} on {sub:?}");
+            let got_span = got.unwrap().map(|_| light.span(0).unwrap());
+            assert_eq!(got_span, want, "expected span for {pat} on {sub:?}");
+        }
+    }
+}

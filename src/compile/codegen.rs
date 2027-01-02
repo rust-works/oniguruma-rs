@@ -821,9 +821,7 @@ impl Compiler<'_, '_> {
         let id = self.re.num_repeat;
         self.re.num_repeat += 1;
         let addr = mod_tlen.wrapping_add(2);
-        if greedy {
-            self.codegen_flags |= HAS_SPECIALIZABLE;
-        }
+        self.codegen_flags |= HAS_SPECIALIZABLE;
         self.add_op(|| {
             if greedy {
                 Op::Repeat { id, addr }
