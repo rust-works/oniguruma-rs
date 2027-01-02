@@ -2452,29 +2452,49 @@ fn known_mode_memoizes_forward_choice_dags() {
 }
 
 /// Regression for unbounded `Op::RepeatOne` (`upper == i32::MAX`) in `Mode::KNOWN`:
-/// 1. Matches `i32::MAX` (as stored by `codegen`), keeping nested `(?:[ae]{2,})+z` linear.
+/// 1. `compute_known_from` admits unbounded `RepeatOne` (and its dead paired `RepeatInc`), keeping
+///    nested `(?:[ae]{2,})+z` linear even when `'z'` is present (not bypassed by `exact_search`).
 /// 2. Uses slot `i + 1` for the post-`lower` continuation so failing entry `(i, s)` due to
 ///    `n < lower` cannot poison a later match that reaches `s` after consuming `lower` chars.
 #[test]
 fn known_mode_repeat_one_unbounded_no_aliasing() {
-    // Nested unbounded `RepeatOne` must finish in linear time without hitting retry limit.
-    let nested = compile("(?:[ae]{2,})+z", ONIG_OPTION_CAPTURE_GROUP).unwrap();
-    let long_miss = format!("{}x", "a".repeat(300));
+    // Nested unbounded `RepeatOne` (`{11,}`, strictly above `QUANTIFIER_EXPAND_LIMIT_SIZE = 10`)
+    // with `'z'` present so `exact_search` cannot skip the attempt: must finish in linear time
+    // without hitting `retry_limit_in_match`.
+    let nested = compile("(?:[ae]{11,})+z", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let lengths: &[usize] = if cfg!(miri) {
+        &[60]
+    } else {
+        &[300, 1_000, 2_000, 4_000, 8_000]
+    };
     let mut light = Scratch::new();
     light.set_retry_limit_in_match(10_000);
-    for _ in 0..3 {
-        assert_eq!(
-            search(&nested, &mut light, long_miss.as_bytes(), 0),
-            Ok(None)
-        );
+    for &n in lengths {
+        let long_miss = format!("{}xz", "a".repeat(n));
+        for _ in 0..3 {
+            assert_eq!(
+                search(&nested, &mut light, long_miss.as_bytes(), 0),
+                Ok(None),
+                "n={n}"
+            );
+        }
+    }
+    // Bounded `RepeatOne` stays outside `known.from` and agrees with the full matcher.
+    let bounded = compile("(?:[ae]{11,20})+z", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    for sub in [
+        &b"aaaaaaaaaaaaz"[..],
+        b"aaaaaaaaaaaaaaaaaaaaaxz",
+        b"aeaeaeaeaeaez",
+    ] {
+        agree(&bounded, "(?:[ae]{11,20})+z", sub, 10_000, 0);
     }
 
-    // Entry at `s = 25` has only 2 `'a'`s (`< 5`), failing `RepeatOne` at `(i, 25)`.
-    // Backtracking to the empty branch consumes 5 `'a'`s from `s = 20` to `s = 25` and must then
-    // match the remaining 2 `'a'`s + `'b'` via slot `(i + 1, 25)`.
-    let alias_pat = "(?:c+)+z|c+(?:aaaaa(?:x|)|)[ae]{5,}b";
+    // Entry at `s = 31` has only 2 `'a'`s (`< 11`), failing `RepeatOne` at `(i, 31)`.
+    // Backtracking to the empty branch consumes 11 `'a'`s from `s = 20` to `s = 31` and must then
+    // match the remaining 2 `'a'`s + `'b'` via slot `(i + 1, 31)`.
+    let alias_pat = "(?:c+)+z|c+(?:aaaaaaaaaaa(?:x|)|)[ae]{11,}b";
     let re = compile(alias_pat, ONIG_OPTION_CAPTURE_GROUP).unwrap();
-    let subject = format!("{}aaaaaaab{}", "c".repeat(20), "d".repeat(260));
+    let subject = format!("{}aaaaaaaaaaaaab{}z", "c".repeat(20), "d".repeat(260));
     let mut light = Scratch::new();
     light.set_retry_limit_in_match(100_000);
     let mut full = Scratch::new();
@@ -2488,9 +2508,171 @@ fn known_mode_repeat_one_unbounded_no_aliasing() {
                 .ok()
                 .and_then(|o| o.as_ref())
                 .and_then(|v| v[0]),
-            Some((0, 28))
+            Some((0, 34))
         );
         assert_eq!(got, want);
+    }
+}
+
+/// Regression for quadratic time in `Mode::KNOWN` with `per_attempt` fixed-prefix backreferences
+/// (reusing `Known::bits` across identical captured group bytes, and bounding changing-group misses
+/// via strict power-of-two C-retry lower bounds), plus dirty-only `Known::start` clearing across
+/// shrinking/growing subjects.
+#[test]
+fn known_mode_per_attempt_linear_and_bounded() {
+    use oniguruma_rs::types::ONIGERR_RETRY_LIMIT_IN_MATCH_OVER;
+
+    // 1. Identical fixed group text across attempts: `(a)(?:\1|\1\1)+[bc]` must scale linearly and
+    //    return the true mismatch without hitting a limit.
+    let re_a = compile(r"(a)(?:\1|\1\1)+[bc]", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let re_dot = compile(r"(.)(?:\1|\1\1)+[bc]", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let lens: &[usize] = if cfg!(miri) {
+        &[60]
+    } else {
+        &[1_000, 2_000, 4_000, 8_000]
+    };
+    let mut scratch = Scratch::new();
+    for &n in lens {
+        let sub_a = vec![b'a'; n];
+        assert_eq!(search(&re_a, &mut scratch, &sub_a, 0), Ok(None), "a n={n}");
+        assert_eq!(
+            search(&re_dot, &mut scratch, &sub_a, 0),
+            Ok(None),
+            "dot n={n}"
+        );
+        let sub_ab = format!("{}c", "ab".repeat(n / 2));
+        assert_eq!(
+            search(&re_dot, &mut scratch, sub_ab.as_bytes(), 0),
+            Ok(None),
+            "ab n={n}"
+        );
+    }
+
+    // 2. Changing fixed group text on every attempt: `(..)(?:.|..)+\1[xy]` on distinct 2-byte
+    //    pairs + `'x'` must remain bounded (returning `-17`, matching C's limit error, in ms).
+    let re_pair = compile(r"(..)(?:.|..)+\1[xy]", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let make_distinct = |n: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(n + 1);
+        let alpha: Vec<u8> = (0x21u8..=0x7d)
+            .filter(|&b| b != b'x' && b != b'y')
+            .collect();
+        let mut k = 0usize;
+        while out.len() + 2 <= n {
+            out.push(alpha[(k / alpha.len()) % alpha.len()]);
+            out.push(alpha[k % alpha.len()]);
+            k += 1;
+        }
+        out.push(b'x');
+        out
+    };
+    if !cfg!(miri) {
+        for &n in &[1_000usize, 2_000, 4_000, 8_000] {
+            let sub = make_distinct(n);
+            for rm in [5_000u64, 10_000_000] {
+                let mut s = Scratch::new();
+                s.set_retry_limit_in_match(rm);
+                let got = search(&re_pair, &mut s, &sub, 0);
+                assert!(
+                    got == Ok(None) || got == Err(ONIGERR_RETRY_LIMIT_IN_MATCH_OVER),
+                    "pair n={n} rm={rm}: {got:?}"
+                );
+            }
+        }
+    }
+
+    // 3. Correctness when fixed group text changes, matches after a failing attempt, uses
+    //    multiple fixed groups, case-insensitive backrefs, or low limits (never hit a limit where
+    //    C succeeds).
+    let cases: &[(&str, u32, &[u8])] = &[
+        (
+            r"(.)(?:\1|\1\1)+[bc]",
+            ONIG_OPTION_CAPTURE_GROUP,
+            b"aaaaaab",
+        ),
+        (
+            r"(.)(?:\1|\1\1)+[bc]",
+            ONIG_OPTION_CAPTURE_GROUP,
+            b"aaaaaaaaaaaabbbbbbc",
+        ),
+        (
+            r"(.)(?:a|aa|b)+\1x",
+            ONIG_OPTION_CAPTURE_GROUP,
+            b"abaaaaaaaaaaaaaabx",
+        ),
+        (
+            r"(.)(.)(?:\1|\2)+x",
+            ONIG_OPTION_CAPTURE_GROUP,
+            b"abaaaaaabaabbx",
+        ),
+        (
+            r"(.)(?:\1|\1\1)+[bc]",
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_IGNORECASE,
+            b"aAaAaAb",
+        ),
+        (
+            r"(.)(?:\1|\1\1)+[bc]",
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_IGNORECASE,
+            b"aAaAaABbbbC",
+        ),
+        (
+            r"(..)(?:.|..)+\1[xy]",
+            ONIG_OPTION_CAPTURE_GROUP,
+            b"abcdefghiabx",
+        ),
+        (
+            r"(..)(?:.|..)+\1[xy]",
+            ONIG_OPTION_CAPTURE_GROUP,
+            b"abcdefghijx",
+        ),
+        (
+            r"(.)(?:a|aa)+\1[xy]",
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_FIND_LONGEST,
+            b"baaaaaaaabxaaaaabx",
+        ),
+        // Truncated UTF-8 in fixed group must never panic or falsely reuse across attempts.
+        (
+            r"([^a])(?:b|bb)+\1x",
+            ONIG_OPTION_CAPTURE_GROUP,
+            b"\xc3bbbbbb\xc3x",
+        ),
+        (
+            r"([^a])(?:b|bb)+\1x",
+            ONIG_OPTION_CAPTURE_GROUP,
+            b"bbbbb\xf0",
+        ),
+    ];
+    for &(pat, opt, sub) in cases {
+        let re = compile(pat, opt).unwrap();
+        for rm in [0, 1, 2, 5, 10, 25, 50, 100, 500, 10_000] {
+            agree(&re, pat, sub, rm, 0);
+        }
+    }
+
+    // 4. Dirty-only `Known::start` clearing across shrinking and growing subjects on a shared
+    //    `Scratch` (long miss -> short hit -> long hit -> short miss).
+    let re_dirty = compile(r"(?:b+)+x|a", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let long_miss = format!("{}y", "b".repeat(4_000));
+    let short_hit = format!("{}x", "b".repeat(40));
+    let long_hit = format!("{}a", "b".repeat(4_000));
+    let short_miss = format!("{}y", "b".repeat(40));
+    let mut shared = Scratch::new();
+    for _ in 0..3 {
+        assert_eq!(
+            search(&re_dirty, &mut shared, long_miss.as_bytes(), 0),
+            Ok(None)
+        );
+        assert_eq!(
+            search(&re_dirty, &mut shared, short_hit.as_bytes(), 0),
+            Ok(Some(vec![Some((0, 41))]))
+        );
+        assert_eq!(
+            search(&re_dirty, &mut shared, long_hit.as_bytes(), 0),
+            Ok(Some(vec![Some((4_000, 4_001))]))
+        );
+        assert_eq!(
+            search(&re_dirty, &mut shared, short_miss.as_bytes(), 0),
+            Ok(None)
+        );
     }
 }
 

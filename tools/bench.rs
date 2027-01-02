@@ -7,14 +7,17 @@ use std::time::Instant;
 use oniguruma_rs::{Regex, Scratch};
 
 /// jq's loop over all the matches of one subject.
-fn scan(re: &Regex, s: &[u8], scratch: &mut Scratch) -> i64 {
+fn scan(re: &Regex, s: &[u8], scratch: &mut Scratch, err: &mut i32) -> i64 {
     let mut n = 0;
     let mut start = 0;
     while start <= s.len() {
         match re.search_in(scratch, s, start) {
             Ok(true) => {}
             Ok(false) => break,
-            Err(e) => return n - 1_000_000 * i64::from(e.code),
+            Err(e) => {
+                *err = e.code;
+                return n - 1_000_000 * i64::from(e.code);
+            }
         }
         let (b, e) = scratch.span(0).unwrap();
         n += 1 + e as i64;
@@ -40,15 +43,17 @@ fn main() {
     let t0 = Instant::now();
     let mut passes = 0u64;
     let mut n;
+    let mut err;
     loop {
+        err = 0;
         n = match mode {
             "c" => Regex::new(black_box(pattern), options)
                 .unwrap()
                 .captures_len() as i64,
-            "w" => scan(&re, black_box(&data), &mut scratch),
+            "w" => scan(&re, black_box(&data), &mut scratch, &mut err),
             _ => lines
                 .iter()
-                .map(|l| scan(&re, black_box(l), &mut scratch))
+                .map(|l| scan(&re, black_box(l), &mut scratch, &mut err))
                 .sum(),
         };
         passes += 1;
@@ -62,7 +67,7 @@ fn main() {
         }
     }
     println!(
-        "{:.1} {n}",
+        "{:.1} {n} {err}",
         t0.elapsed().as_secs_f64() * 1e9 / passes as f64
     );
 }

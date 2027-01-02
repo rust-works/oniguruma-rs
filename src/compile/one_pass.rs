@@ -1482,13 +1482,16 @@ impl Program {
                         }
                     }
                 }
-                Op::MemEnd { num, .. } | Op::MemEndPush { num, .. } => {
+                Op::MemEnd { num, next } | Op::MemEndPush { num, next } => {
                     if let Some(bit) = (num as usize).checked_sub(1).filter(|&b| b < 64) {
                         if straight && (straight_started >> bit) & 1 != 0 {
                             straight_fixed |= 1u64 << bit;
                         } else {
                             mutated_after_straight |= 1u64 << bit;
                         }
+                    }
+                    if next.steps() != 1 {
+                        straight = false;
                     }
                 }
                 Op::Str1 { next, .. }
@@ -1536,7 +1539,6 @@ impl Program {
                 Op::MemStart { .. }
                 | Op::Pop
                 | Op::Repeat { .. }
-                | Op::RepeatInc { .. }
                 | Op::RepeatNg { .. }
                 | Op::RepeatOneNg { .. }
                 | Op::RepeatIncNg { .. }
@@ -1547,10 +1549,32 @@ impl Program {
                 | Op::EmptyCheckStart { .. }
                 | Op::EmptyCheckEnd { .. }
                 | Op::SaveVal { .. } => false,
+                // Unbounded `RepeatOne` (`{lower,}`) is self-contained: it never reads or writes
+                // `counts`, jumps directly to `i + 3`, and memoizes `(i, s)` for entry and
+                // `(i + 1, s)` for the unbounded post-`lower` tail. Its dead paired `RepeatInc`
+                // at `i + 2` is never executed. Bounded `RepeatOne` is excluded because its
+                // remaining upper bound depends on iteration count.
+                Op::RepeatOne { upper, .. } => *upper == i32::MAX as u32,
+                Op::RepeatInc { id } => {
+                    i >= 2
+                        && matches!(
+                            ops[i - 2],
+                            Op::RepeatOne {
+                                id: rid,
+                                upper,
+                                ..
+                            } if rid == *id && upper == i32::MAX as u32
+                        )
+                }
                 Op::Backref1 => group_is_fixed(1),
                 Op::Backref2 => group_is_fixed(2),
                 Op::BackrefN { n } | Op::BackrefNIc { n } => group_is_fixed(*n),
                 Op::BackrefCheck { ns } => ns.iter().all(|&n| group_is_fixed(n)),
+                // Keep straight-line fixed-group captures strictly before `from` so every
+                // referenced fixed group is finalized before `Mode::KNOWN` enters `from..len`.
+                Op::MemEnd { num, .. } | Op::MemEndPush { num, .. } if group_is_fixed(*num) => {
+                    false
+                }
                 _ => true,
             };
             if !ok {
@@ -2623,5 +2647,67 @@ mod tests {
                 assert!(re.one_pass(1).is_some() && re.first_of_attempts().is_some());
             }
         }
+    }
+
+    /// Unbounded `Op::RepeatOne` (`{lower,}`, `upper == i32::MAX`) and its dead paired
+    /// `Op::RepeatInc` are admitted into `known_from()`, while bounded `Op::RepeatOne` is
+    /// excluded. Fixed straight-line prefix groups stay strictly before `from`.
+    #[test]
+    fn known_from_admits_unbounded_repeat_one_and_fixes_prefix_groups() {
+        // `QUANTIFIER_EXPAND_LIMIT_SIZE == 10`, so single-op `[ae]{11,}` emits `Op::RepeatOne`
+        // with `upper == i32::MAX`.
+        for pat in [
+            "(?:[ae]{11,})+z",
+            "(?:c+)+z|c+(?:aaaaaaaaaaa(?:x|)|)[ae]{11,}b",
+        ] {
+            let re = regex(pat);
+            let repeat_idx = re
+                .ops
+                .iter()
+                .position(|op| {
+                    matches!(
+                        op,
+                        Op::RepeatOne { upper, .. } if *upper == i32::MAX as u32
+                    )
+                })
+                .unwrap_or_else(|| panic!("expected unbounded RepeatOne in {pat}: {:?}", re.ops));
+            let (from, per_attempt) = re
+                .known_from()
+                .unwrap_or_else(|| panic!("expected known_from() for {pat}"));
+            assert!(!per_attempt, "{pat}");
+            assert!(
+                from <= repeat_idx,
+                "{pat}: known.from={from} skipped RepeatOne at {repeat_idx}"
+            );
+        }
+
+        // Bounded RepeatOne (`{11,20}`) is count-dependent and must remain outside `known_from`.
+        let bounded = regex("(?:[ae]{11,20})+z");
+        assert!(bounded
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::RepeatOne { upper: 20, .. })));
+        assert_eq!(bounded.known_from(), None);
+
+        // Straight-line fixed prefix groups must finish strictly before `known.from`.
+        let backref = regex(r"(a)(?:\1|\1\1)+[bc]");
+        let mem_end_idx = backref
+            .ops
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    Op::MemEnd { num: 1, .. } | Op::MemEndPush { num: 1, .. }
+                )
+            })
+            .expect("expected MemEnd for group 1");
+        let (from, per_attempt) = backref
+            .known_from()
+            .expect("expected per_attempt known_from");
+        assert!(per_attempt);
+        assert!(
+            from > mem_end_idx,
+            "known.from={from} must be strictly after group 1 MemEnd at {mem_end_idx}"
+        );
     }
 }

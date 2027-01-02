@@ -402,6 +402,15 @@ const MAX_BACK_FILL_STEP: usize = 16384;
 
 /// Maximum number of `(op, pos)` bits in `Known::bits` (16M bits = 2 MiB max).
 const MOST_KNOWN_BITS: usize = 1 << 24;
+/// Maximum number of 1-byte retry-cost entries in `Known::costs` (2 MiB max).
+const MOST_KNOWN_COST_BYTES: usize = 1 << 21;
+/// Maximum number of referenced fixed prefix groups cached inline for cross-attempt reuse in
+/// `Known::per_attempt` mode.
+const MAX_CACHED_GROUPS: usize = 4;
+/// Actual `per_attempt` retry budget before a proven `c_retries > retry_limit` attempt stops with
+/// `ONIGERR_RETRY_LIMIT_IN_MATCH_OVER` (caps quadratic `per_attempt` misses to ~2 ms while still
+/// allowing short/moderate searches to find a true match past a failing start).
+const PER_ATTEMPT_WORK_BUDGET: u64 = 200_000;
 /// A lazy loop that goes on without going round comes to an operation with what has failed once in so
 /// many bytes, at the same places from wherever it starts. Else each attempt would go through the text
 /// that the one before it has gone through. A power of two.
@@ -409,28 +418,59 @@ const LAZY_MARKS: usize = 16;
 /// `MIN_BACK` with the `FAILED` entries.
 const MOST_BACK_KNOWN: usize = 1024;
 
+/// Encodes `c` as `floor(log2(c)) + 1` (or `0` for `0`), so `decode_cost(encode_cost(c)) <= c`.
+#[inline(always)]
+fn encode_cost(c: u64) -> u8 {
+    if c == 0 {
+        0
+    } else {
+        (64 - c.leading_zeros()) as u8
+    }
+}
+
+/// Decodes an encoded retry-cost lower bound (`0` or `2^(e - 1)`).
+#[inline(always)]
+fn decode_cost(e: u8) -> u64 {
+    if e == 0 {
+        0
+    } else {
+        1u64 << (e - 1)
+    }
+}
+
 /// Exact 1-bit-per-`(op, pos)` failed-state set for `Mode::KNOWN`.
 ///
 /// For any memoizable suffix `code[from..]`, recording each failed `(i, s)` guarantees linear
 /// `O(|ops| * |str|)` work with zero hash collisions and no simulated C retry/stack accounting.
 #[derive(Debug, Clone, Default)]
 struct Known {
-    /// Bitset of failed `(i - from, s)` pairs for the current search (or current attempt when
-    /// `per_attempt` is true).
+    /// Bitset of failed `(i - from, s)` pairs for the current search (or current fixed-group text
+    /// when `per_attempt` is true).
     bits: Vec<u64>,
+    /// Per-state 1-byte power-of-two lower bound on C's backtracks inside `(i, s)`, populated when
+    /// `track_costs` is true (`per_attempt` mode).
+    costs: Vec<u8>,
     /// Operations before this index are not memoized.
     from: usize,
     /// Number of operations in `from..code.len()`.
     span: usize,
-    /// The words of `bits` that are not 0, when `per_attempt`: from the first number up to the second.
+    /// The words of `bits` that may be non-zero: `used.0..used.1`.
     used: (usize, usize),
+    /// The entries of `costs` that may be non-zero: `cost_used.0..cost_used.1`.
+    cost_used: (usize, usize),
     /// Maximum position `s` covered by `bits` (`str.len() + max_enc_len - 1`, covering
     /// `s > str.len()` after a truncated UTF-8 character). Positions beyond `max_s` are ignored
     /// as defense-in-depth against stale words in `bits`.
     max_s: usize,
-    /// True when `code[from..]` reads a capture group fixed before `from`, so failed states depend
-    /// on the attempt's `start` and `bits` must be cleared per attempt.
+    /// True when `code[from..]` reads a capture group fixed before `from`.
     per_attempt: bool,
+    /// Bitmask of 1-based fixed group numbers (`1..=64`, bit `g - 1`) read in `code[from..]`.
+    ref_groups: u64,
+    /// Whether `last_groups` holds the spans from the attempt that populated `bits`.
+    has_groups: bool,
+    /// Captured `[beg, end]` spans (in the current search's `str`) for each group in `ref_groups`
+    /// (in ascending bit order) from the attempt that populated `bits`.
+    last_groups: [[usize; 2]; MAX_CACHED_GROUPS],
 }
 
 impl Known {
@@ -450,33 +490,124 @@ impl Known {
         let Some(bits) = max_s.checked_add(1).and_then(|n| n.checked_mul(span)) else {
             return Ok(false);
         };
-        if bits > MOST_KNOWN_BITS {
+        if bits
+            > if per_attempt {
+                MOST_KNOWN_COST_BYTES
+            } else {
+                MOST_KNOWN_BITS
+            }
+        {
             return Ok(false);
         }
         let words = bits.div_ceil(64);
         if self.bits.len() < words && !lengthen(&mut self.bits, words) {
             return Err(ONIGERR_MEMORY);
         }
+        if per_attempt && self.costs.len() < bits && !lengthen(&mut self.costs, bits) {
+            return Err(ONIGERR_MEMORY);
+        }
         if back.len() < MOST_BACK_KNOWN && !lengthen(back, MOST_BACK_KNOWN) {
             return Err(ONIGERR_MEMORY);
         }
-        self.bits[..words].fill(0);
+        self.forget();
+        let mut ref_groups = 0u64;
+        if per_attempt {
+            for op in &reg.code()[from..] {
+                match op {
+                    Op::Backref1 => ref_groups |= 1,
+                    Op::Backref2 => ref_groups |= 1 << 1,
+                    Op::BackrefN { n } | Op::BackrefNIc { n } => {
+                        if let Some(b) = (*n as usize).checked_sub(1).filter(|&b| b < 64) {
+                            ref_groups |= 1u64 << b;
+                        }
+                    }
+                    Op::BackrefCheck { ns } => {
+                        for &n in ns.iter() {
+                            if let Some(b) = (n as usize).checked_sub(1).filter(|&b| b < 64) {
+                                ref_groups |= 1u64 << b;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         self.from = from;
         self.span = span;
-        self.used = (usize::MAX, 0);
         self.max_s = max_s;
         self.per_attempt = per_attempt;
+        self.ref_groups = ref_groups;
+        self.has_groups = false;
         Ok(true)
     }
 
-    /// Before an attempt, when `per_attempt`. Only what was marked is cleared, as the whole of it is as
-    /// long as the text, and there can be an attempt at each place.
+    /// Clears only the words of `bits` (and `costs`) that were written since the last clear.
     #[inline(always)]
     fn forget(&mut self) {
         let (from, to) = core::mem::replace(&mut self.used, (usize::MAX, 0));
         if let Some(words) = self.bits.get_mut(from..to) {
             words.fill(0);
         }
+        let (cfrom, cto) = core::mem::replace(&mut self.cost_used, (usize::MAX, 0));
+        if let Some(costs) = self.costs.get_mut(cfrom..cto) {
+            costs.fill(0);
+        }
+    }
+
+    /// Whether every fixed prefix group read by `code[from..]` has the exact same captured bytes
+    /// (or unset state) as the attempt that populated `bits`.
+    #[inline]
+    fn same_groups(&self, str: &[u8], mem: &[[usize; 2]]) -> bool {
+        if !self.has_groups || self.ref_groups.count_ones() as usize > MAX_CACHED_GROUPS {
+            return false;
+        }
+        let end = str.len();
+        let mut mask = self.ref_groups;
+        let mut slot = 0;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let [b1, e1] = self.last_groups[slot];
+            let [b2, e2] = mem[bit + 1];
+            slot += 1;
+            if b1 == INVALID || e1 == INVALID {
+                if b2 != INVALID && e2 != INVALID {
+                    return false;
+                }
+            } else {
+                if b2 == INVALID || e2 == INVALID || e1 > end || e2 > end || e1 < b1 || e2 < b2 {
+                    return false;
+                }
+                if str[b1..e1] != str[b2..e2] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Saves the current spans of every fixed prefix group read by `code[from..]`.
+    #[inline]
+    fn save_groups(&mut self, str: &[u8], mem: &[[usize; 2]]) {
+        if self.ref_groups.count_ones() as usize > MAX_CACHED_GROUPS {
+            self.has_groups = false;
+            return;
+        }
+        let end = str.len();
+        let mut mask = self.ref_groups;
+        let mut slot = 0;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let span = mem[bit + 1];
+            if span[0] != INVALID && span[1] != INVALID && (span[1] > end || span[1] < span[0]) {
+                self.has_groups = false;
+                return;
+            }
+            self.last_groups[slot] = span;
+            slot += 1;
+        }
+        self.has_groups = true;
     }
 
     #[inline(always)]
@@ -491,15 +622,43 @@ impl Known {
     }
 
     #[inline(always)]
+    fn failed_cost(&self, i: usize, s: usize) -> u64 {
+        if s > self.max_s {
+            return 0;
+        }
+        let idx = s * self.span + (i - self.from);
+        self.costs.get(idx).map_or(0, |&e| decode_cost(e))
+    }
+
+    #[inline(always)]
     fn mark_failed(&mut self, i: usize, s: usize) {
         if s > self.max_s {
             return;
         }
         let idx = s * self.span + (i - self.from);
-        if let Some(w) = self.bits.get_mut(idx >> 6) {
+        let word = idx >> 6;
+        if let Some(w) = self.bits.get_mut(word) {
             *w |= 1u64 << (idx & 63);
-            if self.per_attempt {
-                self.used = (self.used.0.min(idx >> 6), self.used.1.max((idx >> 6) + 1));
+            self.used = (self.used.0.min(word), self.used.1.max(word + 1));
+        }
+    }
+
+    #[inline(always)]
+    fn mark_failed_cost(&mut self, i: usize, s: usize, cost: u64) {
+        if s > self.max_s {
+            return;
+        }
+        let idx = s * self.span + (i - self.from);
+        let word = idx >> 6;
+        if let Some(w) = self.bits.get_mut(word) {
+            *w |= 1u64 << (idx & 63);
+            self.used = (self.used.0.min(word), self.used.1.max(word + 1));
+        }
+        if let Some(c) = self.costs.get_mut(idx) {
+            let enc = encode_cost(cost);
+            if enc > *c {
+                *c = enc;
+                self.cost_used = (self.cost_used.0.min(idx), self.cost_used.1.max(idx + 1));
             }
         }
     }
@@ -562,6 +721,9 @@ pub(super) struct Light<'a> {
     passed: usize,
     /// Actual backtracks accumulated across attempts in this search (for `retry_limit_in_search`).
     search_retries: u64,
+    /// Actual `ALT` backtracks accumulated across `Mode::KNOWN` `per_attempt` attempts in this
+    /// search, used to cap quadratic work on changing fixed-group captures.
+    per_attempt_work: u64,
     /// Whether an attempt hit `OFTEN` and could not switch to `Mode::KNOWN`.
     pub(super) left_often: bool,
     /// `OnePass::all_groups_set`: skip clearing `mem[1..]` before each `Mode::NONE` attempt.
@@ -621,6 +783,7 @@ impl<'a> Light<'a> {
             most: -1,
             passed: 0,
             search_retries: 0,
+            per_attempt_work: 0,
             keep: INVALID,
             left_often: false,
             all_groups_set: false,
@@ -823,10 +986,6 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                 ONIGERR_RETRY_LIMIT_IN_MATCH_OVER as isize
             }
         };
-        if MODE == Mode::KNOWN && known.per_attempt {
-            known.forget();
-        }
-
         let mut s = start;
         let mut i = 0;
         let mut others = 0u64;
@@ -848,10 +1007,13 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
             last: usize::MAX,
             depth: 0,
         };
-        // for `KNOWN`: the operation before, and how often what is before `known.from` was gone back to,
-        // or it led to what is known to fail
+        // for `KNOWN`: the operation before, how often what is before `known.from` was gone back to
+        // (or led to what is known to fail), whether `per_attempt` groups have been synced, and
+        // the strict lower bound on C's retries in this `per_attempt` attempt.
         let mut before = 0;
         let mut prefix_returns = 0u64;
+        let mut groups_synced = MODE != Mode::KNOWN || !known.per_attempt;
+        let mut c_retries = 0u64;
 
         macro_rules! other_way {
             ($to:expr) => {
@@ -947,6 +1109,39 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
             };
         }
 
+        macro_rules! push_failed {
+            ($op_i:expr, $pos:expr) => {
+                back!(
+                    FAILED,
+                    ($op_i) as u32,
+                    ($pos) as u32,
+                    c_retries.min(u32::MAX as u64) as u32,
+                    0
+                );
+            };
+        }
+        macro_rules! check_c_retries {
+            () => {
+                if c_retries > retry_limit
+                    && (search_limited
+                        || light.per_attempt_work.saturating_add(others)
+                            > retry_limit.min(PER_ATTEMPT_WORK_BUDGET))
+                {
+                    return retry_err();
+                }
+            };
+        }
+        macro_rules! hit_failed {
+            ($op_i:expr, $pos:expr) => {{
+                let failed = known.is_failed($op_i, $pos);
+                if failed && known.per_attempt {
+                    c_retries = c_retries.saturating_add(known.failed_cost($op_i, $pos));
+                    check_c_retries!();
+                }
+                failed
+            }};
+        }
+
         // A lazy loop has gone on through the text at once: no further than the retry limit lets it go.
         macro_rules! lazy_limit {
             () => {
@@ -1022,6 +1217,16 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         return LEFT;
                     };
                     if MODE == Mode::KNOWN && i >= known.from {
+                        if !groups_synced {
+                            groups_synced = true;
+                            let allow_reuse = reg.options & ONIG_OPTION_FIND_LONGEST == 0;
+                            if !allow_reuse || !known.same_groups(str, mem) {
+                                known.forget();
+                                if allow_reuse {
+                                    known.save_groups(str, mem);
+                                }
+                            }
+                        }
                         // Memoize backward jumps, post-backtrack targets, and forward choice
                         // points so forward DAGs (such as `a?` repeated hundreds of times)
                         // remain strictly O(|ops| * |str|). `PushLazy` self-loops (`i == before`)
@@ -1042,10 +1247,10 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             || (i != before && matches!(op, Op::PushLazy { .. }));
                         before = i;
                         if should_memo {
-                            if known.is_failed(i, s) {
+                            if hit_failed!(i, s) {
                                 break 'fail;
                             }
-                            back!(FAILED, i as u32, s as u32, 0, 0);
+                            push_failed!(i, s);
                         }
                     }
                     match op {
@@ -1519,11 +1724,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 let mut hit = false;
                                 if let Some(body) = ops.get(i + 1) {
                                     while let Some(next) = step_one(body, enc, str, s) {
-                                        if known.is_failed(i, s) {
+                                        if hit_failed!(i, s) {
                                             hit = true;
                                             break;
                                         }
-                                        back!(FAILED, i as u32, s as u32, 0, 0);
+                                        push_failed!(i, s);
                                         back!(ALT, exit as u32, s as u32, 0, 1);
                                         s = next;
                                     }
@@ -1550,11 +1755,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             if MODE == Mode::KNOWN && i >= known.from {
                                 let mut hit = false;
                                 while s < end && byte(str, s) == *c {
-                                    if known.is_failed(i, s) {
+                                    if hit_failed!(i, s) {
                                         hit = true;
                                         break;
                                     }
-                                    back!(FAILED, i as u32, s as u32, 0, 0);
+                                    push_failed!(i, s);
                                     back!(ALT, exit as u32, s as u32, 0, 1);
                                     s += 1;
                                 }
@@ -1577,11 +1782,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     if next > end {
                                         break;
                                     }
-                                    if known.is_failed(i, s) {
+                                    if hit_failed!(i, s) {
                                         hit = true;
                                         break;
                                     }
-                                    back!(FAILED, i as u32, s as u32, 0, 0);
+                                    push_failed!(i, s);
                                     back!(ALT, (i + 1) as u32, s as u32, 0, 1);
                                     s = next;
                                 }
@@ -1605,11 +1810,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     if next > end {
                                         break;
                                     }
-                                    if known.is_failed(i, s) {
+                                    if hit_failed!(i, s) {
                                         hit = true;
                                         break;
                                     }
-                                    back!(FAILED, i as u32, s as u32, 0, 0);
+                                    push_failed!(i, s);
                                     back!(ALT, (i + 1) as u32, s as u32, 0, 1);
                                     s = next;
                                 }
@@ -1629,10 +1834,10 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             let ml = matches!(op, Op::AnyCharMlStarPeekNext { .. });
                             if MODE == Mode::KNOWN && i >= known.from {
                                 while s < end {
-                                    if known.is_failed(i, s) {
+                                    if hit_failed!(i, s) {
                                         break 'fail;
                                     }
-                                    back!(FAILED, i as u32, s as u32, 0, 0);
+                                    push_failed!(i, s);
                                     if byte(str, s) == *c {
                                         back!(ALT, (i + 1) as u32, s as u32, 0, 1);
                                     }
@@ -1679,11 +1884,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     // Use slot `i + 1` (the fused body op, never jumped to directly)
                                     // so the post-`lower` continuation does not alias entry `(i, s)`.
                                     while let Some(next) = step_one(body, enc, str, s) {
-                                        if known.is_failed(i + 1, s) {
+                                        if hit_failed!(i + 1, s) {
                                             hit = true;
                                             break;
                                         }
-                                        back!(FAILED, (i + 1) as u32, s as u32, 0, 0);
+                                        push_failed!(i + 1, s);
                                         back!(ALT, exit as u32, s as u32, 0, 1);
                                         s = next;
                                     }
@@ -1843,10 +2048,10 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             let exit = i.wrapping_add_signed(*addr as isize);
                             if MODE == Mode::KNOWN && i >= known.from {
                                 loop {
-                                    if known.is_failed(i, s) {
+                                    if hit_failed!(i, s) {
                                         break 'fail;
                                     }
-                                    back!(FAILED, i as u32, s as u32, 0, 0);
+                                    push_failed!(i, s);
                                     if s < end && byte(str, s) == *c {
                                         back!(ALT, exit as u32, s as u32, 0, 1);
                                     }
@@ -2565,7 +2770,16 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         if e.kind == FAILED {
                             n_failed -= 1;
                             debug_assert!(n_failed <= n_back);
-                            known.mark_failed(e.a as usize, e.b as usize);
+                            if known.per_attempt {
+                                let delta = if e.c < u32::MAX {
+                                    c_retries.saturating_sub(u64::from(e.c))
+                                } else {
+                                    0
+                                };
+                                known.mark_failed_cost(e.a as usize, e.b as usize, delta);
+                            } else {
+                                known.mark_failed(e.a as usize, e.b as usize);
+                            }
                             continue;
                         }
                     }
@@ -2583,12 +2797,15 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     if prefix_returns > retry_limit {
                         return retry_err();
                     }
-                    if known.per_attempt
-                        && bounds.retry_limit_in_search != 0
-                        && light.search_retries.saturating_add(others)
-                            > bounds.retry_limit_in_search
-                    {
-                        return ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER as isize;
+                    if known.per_attempt {
+                        c_retries = c_retries.saturating_add(1);
+                        check_c_retries!();
+                        if bounds.retry_limit_in_search != 0
+                            && light.search_retries.saturating_add(others)
+                                > bounds.retry_limit_in_search
+                        {
+                            return ONIGERR_RETRY_LIMIT_IN_SEARCH_OVER as isize;
+                        }
                     }
                     before = usize::MAX;
                 } else {
@@ -2630,9 +2847,12 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
         };
 
         if MODE == Mode::KNOWN {
+            if known.per_attempt {
+                light.per_attempt_work = light.per_attempt_work.saturating_add(others);
+            }
             if bounds.retry_limit_in_search != 0 {
                 let retries = if known.per_attempt {
-                    others
+                    c_retries.max(others)
                 } else {
                     prefix_returns
                 };

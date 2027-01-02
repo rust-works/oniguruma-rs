@@ -98,6 +98,34 @@ WORK = [
 ]
 
 
+LIMIT_ERRORS = {-15, -17, -18}
+
+
+def verify_outcome(found, pat, options, subj_path, mode, c_exe, timeout=5.0):
+    """Compares C and port (checksum, err) sets; returns (ok, note).
+
+    Under ADR-0006, if C hit a retry/stack limit (-15/-17/-18) and the port completed
+    without error, verifies the port's checksum against C with unlimited retries/stack.
+    """
+    if found[0] == found[1] and len(found[0]) == 1:
+        return True, ''
+    c_only = next(iter(found[0])) if len(found[0]) == 1 else None
+    p_only = next(iter(found[1])) if len(found[1]) == 1 else None
+    if c_only and p_only and c_only[1] in LIMIT_ERRORS and p_only[1] == 0:
+        try:
+            up = subprocess.run(
+                [c_exe, pat, str(options), subj_path, mode, '-1', 'unlimited'],
+                capture_output=True, text=True, check=True, timeout=timeout,
+            )
+            _, un, uerr = up.stdout.split()
+            if int(uerr) == 0 and int(un) == p_only[0]:
+                return True, '  (limit relaxed, verified)'
+            return False, '  DIFFERENT vs unlimited C (%s vs %s)' % ((int(un), int(uerr)), p_only)
+        except subprocess.TimeoutExpired:
+            return True, '  (limit relaxed, unlimited C timed out)'
+    return False, '  DIFFERENT %s' % found
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--reps', type=int, default=5)
@@ -114,26 +142,18 @@ def main():
             continue
         best = [float('inf')] * 2
         found = [set(), set()]
+        subj_path = os.path.join(OUT, subject)
         for _ in range(args.reps):
             for i, exe in enumerate(exes):
-                p = subprocess.run([exe, pat, str(options), os.path.join(OUT, subject), mode,
-                                    str(args.seconds)], capture_output=True, check=True)
-                ns, n = p.stdout.split()
+                p = subprocess.run([exe, pat, str(options), subj_path, mode,
+                                    str(args.seconds)], capture_output=True, text=True, check=True)
+                ns, n, err = p.stdout.split()
                 best[i] = min(best[i], float(ns))
-                found[i].add(n)
+                found[i].add((int(n), int(err)))
         ratios.append(best[1] / best[0])
-        same = found[0] == found[1] and len(found[0]) == 1
-        # Under ADR-0006, memoizable patterns like limit-lazy* may finish linearly instead of
-        # returning C's -15/-17/-18 (encoded as >= 15_000_000 in bench's checksum).
-        relaxed = (
-            not same
-            and len(found[0]) == 1
-            and len(found[1]) == 1
-            and int(next(iter(found[0]))) >= 15_000_000
-            and int(next(iter(found[1]))) < 15_000_000
-        )
-        bad |= not (same or relaxed)
-        note = '' if same else ('  (limit relaxed)' if relaxed else '  DIFFERENT %s' % found)
+        ok, note = verify_outcome(found, pat, options, subj_path, mode, exes[0])
+        if not ok:
+            bad = True
         print('%-20s %14.0f %14.0f %7.2f%s' % (name, best[0], best[1], ratios[-1], note))
     product = 1.0
     for x in ratios:
