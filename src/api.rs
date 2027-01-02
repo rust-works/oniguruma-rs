@@ -10,7 +10,10 @@ use crate::enc::Encoding;
 use crate::error::{
     format_error_message, onig_is_error_code_needs_param, write_error_display, ERROR_PAR_INLINE_LEN,
 };
-use crate::exec::{onig_name_to_backref_number, onig_search_with_param, MatchParam, Region};
+use crate::exec::{
+    fill, onig_name_to_backref_number_beg, onig_search_inline, onig_search_with_param, MatchParam,
+    Region, RegionRef,
+};
 use crate::syntax::ONIG_SYNTAX_PERL_NG;
 use crate::types::*;
 
@@ -171,7 +174,7 @@ impl Regex {
         name: &[u8],
         scratch: Option<&Scratch>,
     ) -> Result<usize, Error> {
-        onig_name_to_backref_number(&self.re, name, scratch.map(|s| &s.region))
+        onig_name_to_backref_number_beg(&self.re, name, scratch.map(Scratch::beg_slice))
             .map(|n| n as usize)
             .map_err(Error::from_code)
     }
@@ -227,12 +230,46 @@ impl Regex {
         subject: &[u8],
         start: usize,
     ) -> Result<bool, Error> {
+        let n = self.re.num_mem as usize + 1;
+        if n <= INLINE_REGS {
+            if let ScratchRegion::Inline { len, beg, end } = &mut scratch.region {
+                let res = scratch.param.adjust(&self.re).and_then(|()| {
+                    *len = n;
+                    const NONE: isize = ONIG_REGION_NOTPOS as isize;
+                    if n == 1 {
+                        beg[0] = NONE;
+                        end[0] = NONE;
+                    } else {
+                        fill(&mut beg[..n], NONE);
+                        fill(&mut end[..n], NONE);
+                    }
+                    let mut region = RegionRef {
+                        beg: &mut beg[..n],
+                        end: &mut end[..n],
+                    };
+                    onig_search_inline(&self.re, subject, start, &mut region, &mut scratch.param)
+                });
+                return res.map(|at| at.is_some()).map_err(Error::from_code);
+            }
+        }
+        self.search_in_heap(scratch, subject, start)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn search_in_heap(
+        &self,
+        scratch: &mut Scratch,
+        subject: &[u8],
+        start: usize,
+    ) -> Result<bool, Error> {
+        let region = scratch.region.as_heap_mut();
         onig_search_with_param(
             &self.re,
             subject,
             start,
             subject.len(),
-            Some(&mut scratch.region),
+            Some(region),
             ONIG_OPTION_NONE,
             &mut scratch.param,
         )
@@ -272,6 +309,73 @@ impl Regex {
     }
 }
 
+/// Number of capture spans (whole match + up to 7 groups) stored inline in [`Scratch`] without
+/// heap allocation. Matches `DEFER_CLEAR_MIN_GROUPS` so larger patterns spill to `Region` and use
+/// deferred clearing.
+const INLINE_REGS: usize = 8;
+
+#[derive(Debug, Clone)]
+enum ScratchRegion {
+    Inline {
+        len: usize,
+        beg: [isize; INLINE_REGS],
+        end: [isize; INLINE_REGS],
+    },
+    Heap(Region),
+}
+
+impl Default for ScratchRegion {
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            beg: [0; INLINE_REGS],
+            end: [0; INLINE_REGS],
+        }
+    }
+}
+
+impl ScratchRegion {
+    fn as_heap_mut(&mut self) -> &mut Region {
+        if let Self::Inline { .. } = self {
+            *self = Self::Heap(Region::new());
+        }
+        match self {
+            Self::Heap(r) => r,
+            Self::Inline { .. } => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn beg_slice(&self) -> &[isize] {
+        match self {
+            Self::Inline { len, beg, .. } => &beg[..*len],
+            Self::Heap(r) => &r.beg,
+        }
+    }
+
+    #[inline(always)]
+    fn num_regs(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(r) => r.num_regs(),
+        }
+    }
+
+    #[inline(always)]
+    fn span(&self, i: usize) -> Span {
+        let (b, e) = match self {
+            Self::Inline { len, beg, end } => {
+                if i >= *len {
+                    return None;
+                }
+                (beg[i], end[i])
+            }
+            Self::Heap(r) => (*r.beg.get(i)?, *r.end.get(i)?),
+        };
+        Some((usize::try_from(b).ok()?, usize::try_from(e).ok()?))
+    }
+}
+
 /// The spans, limits and match stack of a search, kept for the next one. It can serve any number
 /// of patterns in turn.
 ///
@@ -281,7 +385,7 @@ impl Regex {
 /// previous search.
 #[derive(Debug, Clone, Default)]
 pub struct Scratch {
-    region: Region,
+    region: ScratchRegion,
     param: MatchParam,
 }
 
@@ -289,6 +393,10 @@ impl Scratch {
     /// An empty one, with the default limits.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn beg_slice(&self) -> &[isize] {
+        self.region.beg_slice()
     }
 
     /// The match-stack limit of each search, in stack entries; 0, the default, is unlimited.
@@ -315,11 +423,13 @@ impl Scratch {
     }
 
     /// The number of spans of the last [`Regex::search_in`]: the whole match and each group.
+    #[inline(always)]
     pub fn len(&self) -> usize {
         self.region.num_regs()
     }
 
     /// Whether there has been no search yet.
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -329,10 +439,9 @@ impl Scratch {
     ///
     /// The end can be past the end of the subject when that ends inside a character: see
     /// [`Regex::search`].
+    #[inline(always)]
     pub fn span(&self, i: usize) -> Span {
-        let b = *self.region.beg.get(i)?;
-        let e = *self.region.end.get(i)?;
-        Some((usize::try_from(b).ok()?, usize::try_from(e).ok()?))
+        self.region.span(i)
     }
 }
 

@@ -17,6 +17,7 @@ mod vm;
 
 use alloc::vec::Vec;
 
+pub(crate) use search::onig_search_inline;
 pub use search::onig_search_with_param;
 
 use crate::compile::Regex;
@@ -26,7 +27,7 @@ use stack::Stack;
 
 /// `x.fill(v)`, without a call where there are few: there mostly are.
 #[inline(always)]
-fn fill<T: Copy>(x: &mut [T], v: T) {
+pub(crate) fn fill<T: Copy>(x: &mut [T], v: T) {
     match x {
         [] => {}
         [a] => *a = v,
@@ -132,6 +133,42 @@ impl Region {
     }
 }
 
+/// Mutable view into a region's `beg` and `end` span slices, allowing [`Scratch`](crate::Scratch)
+/// to store small capture span arrays inline without heap allocation while [`Region`] keeps its
+/// `Vec<isize>` fields unchanged.
+pub(crate) struct RegionRef<'a> {
+    pub(crate) beg: &'a mut [isize],
+    pub(crate) end: &'a mut [isize],
+}
+
+impl<'a> RegionRef<'a> {
+    #[inline(always)]
+    pub(crate) fn from_region(r: &'a mut Region) -> Self {
+        Self {
+            beg: &mut r.beg,
+            end: &mut r.end,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn reborrow(&mut self) -> RegionRef<'_> {
+        RegionRef {
+            beg: &mut *self.beg,
+            end: &mut *self.end,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        const NONE: isize = ONIG_REGION_NOTPOS as isize;
+        fill(self.beg, NONE);
+        fill(self.end, NONE);
+    }
+}
+
+/// Inline group-capture buffer capacity in [`MatchParam`] (whole match + up to 7 groups).
+pub(crate) const INLINE_MEM: usize = 8;
+
 /// `OnigMatchParam`, with the buffers a match works in.
 #[derive(Debug, Clone)]
 pub struct MatchParam {
@@ -143,7 +180,9 @@ pub struct MatchParam {
     pub retry_limit_in_search: u64,
     pub(crate) callout_data: Vec<CalloutData>,
     pub(crate) stack: Stack,
-    /// `mem_start_stk` and `mem_end_stk`.
+    /// Inline `mem_start_stk` and `mem_end_stk` for patterns with fewer than `INLINE_MEM` entries.
+    pub(crate) inline_mem: [[usize; 2]; INLINE_MEM],
+    /// Heap `mem_start_stk` and `mem_end_stk` when `num_mem + 1 > INLINE_MEM`.
     pub(crate) mem: Vec<[usize; 2]>,
     /// For `one_pass`.
     pub(crate) light: one_pass::Work,
@@ -245,6 +284,7 @@ impl Default for MatchParam {
             retry_limit_in_search: DEFAULT_RETRY_LIMIT_IN_SEARCH,
             callout_data: Vec::new(),
             stack: Stack::default(),
+            inline_mem: [[0; 2]; INLINE_MEM],
             mem: Vec::new(),
             light: one_pass::Work::default(),
             guess: Guess::default(),
@@ -292,15 +332,22 @@ pub fn onig_name_to_backref_number(
     name: &[u8],
     region: Option<&Region>,
 ) -> Result<i32, i32> {
+    onig_name_to_backref_number_beg(reg, name, region.map(|r| r.beg.as_slice()))
+}
+
+pub(crate) fn onig_name_to_backref_number_beg(
+    reg: &Regex,
+    name: &[u8],
+    beg: Option<&[isize]>,
+) -> Result<i32, i32> {
     let nums = reg.extra.names.onig_name_to_group_numbers(name)?;
     match nums {
         [] => Err(ONIGERR_PARSER_BUG),
         [n] => Ok(*n),
         [.., last] => {
-            if let Some(region) = region {
+            if let Some(beg) = beg {
                 for &n in nums.iter().rev() {
-                    if region
-                        .beg
+                    if beg
                         .get(n as usize)
                         .is_some_and(|&b| b != ONIG_REGION_NOTPOS as isize)
                     {
