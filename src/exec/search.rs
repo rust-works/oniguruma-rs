@@ -875,6 +875,9 @@ fn search_body<'a, R: SearchRegion<'a>>(
     } else {
         None
     };
+    // Defer `look_for_first` in speculative pre-checks on the short search that just paid for
+    // `look_for_one_pass` so both one-time analyses do not pile up on search #3.
+    let can_look_first = !was_cold || str.len() > SHORT;
     // Where only the one at the start of the text can match, and there is a stack from a search
     // before, a search that fails leaves nothing. The attempt can then as well be made as looking
     // whether what it needs is there, unless it could go back and try more. Not if what is needed
@@ -886,7 +889,9 @@ fn search_body<'a, R: SearchRegion<'a>>(
         {
             return Ok(None);
         }
-        if can_start_at(reg, mp, &str[start..]) == Some(false) {
+        let check_first = reg.has_looked_for_first()
+            || (can_look_first && way.is_none_or(|way| way.mode() >= Mode::ALL));
+        if check_first && can_start_at(reg, mp, &str[start..]) == Some(false) {
             return Ok(None);
         }
         if let Some(way) = way.filter(|way| way.mode() < Mode::ALL) {
@@ -1004,6 +1009,7 @@ fn search_body<'a, R: SearchRegion<'a>>(
             && reg.dist_max != INFINITE_LEN
             && reg.options & ONIG_OPTION_FIND_LONGEST == 0
             && (str.len() - start) as i64 >= i64::from(reg.threshold_len)
+            && can_look_first
             && can_start_at(reg, mp, &str[start..]) == Some(true)
             && mp.guess.is_good()
         {
@@ -2059,7 +2065,9 @@ fn light_more_starts(
     const MISMATCH: isize = ONIG_MISMATCH as isize;
 
     let (reg, str) = light.subject();
-    let starts = if can_skip {
+    let starts = if can_skip
+        && !(reg.optimize == OptimizeType::StrFast && reg.exact.len() >= 2 && reg.anchor == 0)
+    {
         reg.first_of_attempts()
     } else {
         None
@@ -2109,7 +2117,12 @@ fn light_search(
     can_skip: bool,
 ) -> (isize, usize) {
     let (reg, str) = light.subject();
-    let starts = if can_skip {
+    let starts = if can_skip
+        && !(reg.finds_start()
+            && reg.optimize == OptimizeType::StrFast
+            && reg.exact.len() >= 2
+            && reg.anchor == 0)
+    {
         reg.first_of_attempts()
     } else {
         None
