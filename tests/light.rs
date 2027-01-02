@@ -3360,3 +3360,437 @@ fn lazy_loop_cut_to_mark_and_fused_lookbehind_past_end() {
         }
     }
 }
+
+/// `Literal::CharAtEnd` and `Literal::CharAtLastLine` fast paths must agree with `force_full()`
+/// across ASCII, trailing newlines, UTF-8, malformed UTF-8 near the end, subranges, backward
+/// searches, and option flags.
+#[test]
+fn char_at_end_fast_path_agrees_with_full_matcher() {
+    use oniguruma_rs::compile::onig_new;
+    use oniguruma_rs::enc::Encoding;
+    use oniguruma_rs::exec::{onig_search_with_param, MatchParam, Region};
+    use oniguruma_rs::syntax::ONIG_SYNTAX_PERL_NG;
+    use oniguruma_rs::types::{
+        ONIG_OPTION_FIND_NOT_EMPTY, ONIG_OPTION_MATCH_WHOLE_STRING, ONIG_OPTION_NONE,
+        ONIG_OPTION_NOTEOL, ONIG_OPTION_NOT_END_STRING,
+    };
+
+    let patterns = [
+        r"\w\Z",
+        r"\w\z",
+        r"\s\Z",
+        r"\s\z",
+        r"[a-z]\Z",
+        r"(?i)a\Z",
+        r".\Z",
+        r"(?m).\Z",
+        r"\W\Z",
+        r"[あ-お]\Z",
+        r"[^a]\Z",
+        r"[^a]\z",
+    ];
+    let subjects: &[&[u8]] = &[
+        b"",
+        b"a",
+        b"\n",
+        b" ",
+        b"a\n",
+        b" \n",
+        b"ab",
+        b"ab\n",
+        b"a\n\n",
+        b"firstName",
+        b"firstName\n",
+        "café".as_bytes(),
+        "café\n".as_bytes(),
+        "日本語".as_bytes(),
+        "日本語\n".as_bytes(),
+        "éa".as_bytes(),
+        "éa\n".as_bytes(),
+        b"\xc3a",
+        b"\xc3a\n",
+        b"\xf0abc",
+        b"\xf0abcd",
+        b"\xf0\x80\x80a",
+        b"\xf0\x80\x80abcd",
+        b"\xf0abc\n",
+        b"\xc3\n",
+        b"a\n\x80",
+        b"\x80a",
+        b"\x80\n",
+    ];
+    let opts = [
+        ONIG_OPTION_NONE,
+        ONIG_OPTION_CAPTURE_GROUP,
+        ONIG_OPTION_FIND_LONGEST,
+        ONIG_OPTION_FIND_NOT_EMPTY,
+        ONIG_OPTION_MATCH_WHOLE_STRING,
+        ONIG_OPTION_NOT_END_STRING,
+        ONIG_OPTION_NOTEOL,
+    ];
+    for &pat in &patterns {
+        for &opt in &opts {
+            let re = onig_new(
+                pat.as_bytes(),
+                opt,
+                Encoding::Utf8,
+                &ONIG_SYNTAX_PERL_NG,
+                4096,
+            )
+            .unwrap();
+            let mut mp_fast = MatchParam::new();
+            let mut mp_full = MatchParam::new();
+            mp_full.force_full();
+            let mut reg_fast = Region::new();
+            let mut reg_full = Region::new();
+            for &sub in subjects {
+                for start in 0..=sub.len() {
+                    let r_fast = onig_search_with_param(
+                        &re,
+                        sub,
+                        start,
+                        sub.len(),
+                        Some(&mut reg_fast),
+                        0,
+                        &mut mp_fast,
+                    );
+                    let r_full = onig_search_with_param(
+                        &re,
+                        sub,
+                        start,
+                        sub.len(),
+                        Some(&mut reg_full),
+                        0,
+                        &mut mp_full,
+                    );
+                    assert_eq!(
+                        r_fast, r_full,
+                        "pat={pat} opt={opt} sub={sub:?} start={start}"
+                    );
+                    if r_fast.is_ok_and(|x| x.is_some()) {
+                        assert_eq!(
+                            (&reg_fast.beg, &reg_fast.end),
+                            (&reg_full.beg, &reg_full.end),
+                            "region pat={pat} opt={opt} sub={sub:?} start={start}"
+                        );
+                    }
+                }
+                // Subrange and backward searches.
+                if sub.len() >= 2 {
+                    let mid = sub.len() - 1;
+                    for (start, range) in [(0, mid), (sub.len(), 0), (mid, 0)] {
+                        let r_fast = onig_search_with_param(
+                            &re,
+                            sub,
+                            start,
+                            range,
+                            Some(&mut reg_fast),
+                            0,
+                            &mut mp_fast,
+                        );
+                        let r_full = onig_search_with_param(
+                            &re,
+                            sub,
+                            start,
+                            range,
+                            Some(&mut reg_full),
+                            0,
+                            &mut mp_full,
+                        );
+                        assert_eq!(
+                            r_fast, r_full,
+                            "range pat={pat} opt={opt} sub={sub:?} {start}..{range}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Tests `PushSet` with `other`-byte skipping on unmemoizable backref loops, `PushStr1`/`PushTable`
+/// `Mode::NONE` promotion, `AnyCharStarPeekNext` direct-`last` jumps, and early `threshold_len`.
+#[test]
+fn vsc_case_optimizations_agree_with_full_matcher_and_limits() {
+    use oniguruma_rs::compile::onig_new;
+    use oniguruma_rs::enc::Encoding;
+    use oniguruma_rs::syntax::ONIG_SYNTAX_PERL_NG;
+
+    let re_opt = onig_new(
+        b"a?b?c?",
+        ONIG_OPTION_CAPTURE_GROUP,
+        Encoding::Utf8,
+        &ONIG_SYNTAX_PERL_NG,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(re_opt.how(), "NONE");
+
+    let re_alt = onig_new(
+        b"a|b|c",
+        ONIG_OPTION_CAPTURE_GROUP,
+        Encoding::Utf8,
+        &ONIG_SYNTAX_PERL_NG,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(re_alt.how(), "NONE");
+
+    let cases: &[(&str, &[&[u8]])] = &[
+        (
+            r"(a+|b)(\1|c)*d",
+            &[
+                b"aaad",
+                b"aaacd",
+                b"aaccd",
+                b"bcd",
+                b"bd",
+                b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aab aab",
+                b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa c",
+            ],
+        ),
+        (
+            r"(a*)(\1|c)*d",
+            &[b"d", b"cd", b"ad", b"aacd", b"aaaaaac", b"aaaaaa"],
+        ),
+        (
+            r"(a+?)(\1|c)*d",
+            &[b"aaad", b"aaacd", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        ),
+        (r"a?b?c?", &[b"", b"a", b"ab", b"abc", b"bc", b"c", b"xyz"]),
+        (r"a|b|c", &[b"", b"a", b"b", b"c", b"x"]),
+        (r"(?:a|b|c)d", &[b"ad", b"bd", b"cd", b"ax", b"d"]),
+        (r"(?>a|b|c)d", &[b"ad", b"bd", b"cd", b"ax"]),
+        (
+            r"^(.*)/",
+            &[
+                b"",
+                b"no_slash",
+                b"/only",
+                b"a/b",
+                b"test/usr/index.txt",
+                b"a/b/c\nd/e/f",
+                b"a/b\n",
+                "日本語/ファイル/名前".as_bytes(),
+                b"\xf0/a/\x80/b",
+            ],
+        ),
+        (
+            r"^(.*)/x",
+            &[b"a/x", b"a/y/x", b"a/x/y", b"a/y\nb/x", b"no_slash"],
+        ),
+        (
+            r"(?:a{2,5}b){3}",
+            &[b"", b"aa", b"aaaaaaaaaaaaaaaaaac", b"aabaabaab"],
+        ),
+        (r"\b\w+\b(?!,)", &[b"it english about", b"a, b, c", b"a,b"]),
+    ];
+
+    for &(pat, subs) in cases {
+        for opt in [
+            ONIG_OPTION_CAPTURE_GROUP,
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_FIND_LONGEST,
+        ] {
+            let re = compile(pat, opt).unwrap();
+            let mut light = Scratch::new();
+            let mut full = Scratch::new();
+            full.force_full();
+            for &sub in subs {
+                for _ in 0..4 {
+                    let got = search(&re, &mut light, sub, 0);
+                    let want = search(&re, &mut full, sub, 0);
+                    assert_eq!(got, want, "pat={pat} opt={opt} sub={sub:?}");
+                    if got.is_ok_and(|x| x.is_some()) {
+                        for g in 0..=re.captures_len() {
+                            assert_eq!(
+                                light.span(g),
+                                full.span(g),
+                                "group {g} pat={pat} opt={opt} sub={sub:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Low retry limits on `(a+|b)(\1|c)*d` must never hit a limit where full matcher succeeds,
+    // and must still stop promptly under a low retry limit on a long non-matching subject.
+    let re = compile(r"(a+|b)(\1|c)*d", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let long_miss = b"a".repeat(200);
+    for lim in [10u64, 50, 200, 1000] {
+        let mut light = Scratch::new();
+        light.set_retry_limit_in_match(lim);
+        let mut full = Scratch::new();
+        full.force_full();
+        full.set_retry_limit_in_match(lim);
+        // Warm up one_pass first.
+        for _ in 0..3 {
+            let _ = search(&re, &mut light, b"bd", 0);
+        }
+        let got = search(&re, &mut light, &long_miss, 0);
+        let want = search(&re, &mut full, &long_miss, 0);
+        if want.is_ok() {
+            assert_eq!(got, want, "lim={lim}");
+        } else {
+            assert_eq!(
+                got,
+                Err(ONIGERR_RETRY_LIMIT_IN_MATCH_OVER),
+                "expected retry limit on long miss for lim={lim}"
+            );
+        }
+    }
+}
+
+/// Bare buffer anchor fast paths (`Literal::BeginBuf`, `EndBuf`, `SemiEndBuf`), `CharAtEnd`
+/// 6-byte malformed UTF-8 boundary, and `is_at_begin` with `finds_start()` on a fresh `Scratch`.
+#[test]
+fn bare_anchor_literals_and_anchored_finds_start() {
+    use oniguruma_rs::compile::onig_new;
+    use oniguruma_rs::enc::Encoding;
+    use oniguruma_rs::exec::{onig_search_with_param, MatchParam, Region};
+    use oniguruma_rs::syntax::ONIG_SYNTAX_PERL_NG;
+    use oniguruma_rs::types::{
+        ONIG_OPTION_FIND_NOT_EMPTY, ONIG_OPTION_MATCH_WHOLE_STRING, ONIG_OPTION_NONE,
+        ONIG_OPTION_NOTBOL, ONIG_OPTION_NOTEOL, ONIG_OPTION_NOT_BEGIN_STRING,
+        ONIG_OPTION_NOT_END_STRING,
+    };
+
+    let subs: &[&[u8]] = &[
+        b"",
+        b"a",
+        b"\n",
+        b"a\n",
+        b"abc\n",
+        b"abc",
+        b"\n\x80",
+        b"a\n\x80",
+        b"a\xc3",
+        b"\xfcabcde",
+        b"\xfcabcde\n",
+        b"\xf8abcd",
+        b"x\xfcabcde",
+        b"id",
+        b"in",
+        b"name",
+        b"nope",
+        b"foo bar",
+        b"bar",
+    ];
+    let patterns = [
+        r"^",
+        r"$",
+        r"\A",
+        r"\z",
+        r"\Z",
+        r".\z",
+        r".\Z",
+        r"\w\z",
+        r"\w\Z",
+        r"^(id|name|url|tags)$",
+        r"\G\w",
+        r"^foo",
+        r"\A[ab]",
+    ];
+    let c_opts = [
+        ONIG_OPTION_CAPTURE_GROUP,
+        ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_FIND_NOT_EMPTY,
+        ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_MATCH_WHOLE_STRING,
+        ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_FIND_LONGEST,
+        ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_NOTBOL,
+        ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_NOTEOL,
+        ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_NOT_BEGIN_STRING,
+        ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_NOT_END_STRING,
+    ];
+    let s_opts = [
+        ONIG_OPTION_NONE,
+        ONIG_OPTION_NOTBOL,
+        ONIG_OPTION_NOTEOL,
+        ONIG_OPTION_NOT_BEGIN_STRING,
+        ONIG_OPTION_NOT_END_STRING,
+    ];
+
+    for enc in [Encoding::Utf8, Encoding::Ascii] {
+        for pat in patterns {
+            for copt in c_opts {
+                let re = onig_new(pat.as_bytes(), copt, enc, &ONIG_SYNTAX_PERL_NG, 0).unwrap();
+                for &sub in subs {
+                    let starts = [0, 1.min(sub.len()), sub.len()];
+                    let ranges = [0, sub.len().saturating_sub(1), sub.len()];
+                    for sopt in s_opts {
+                        for &start in &starts {
+                            for &range in &ranges {
+                                // Fresh MatchParam every time so `!has_kept()` is exercised.
+                                let mut mp_light = MatchParam::new();
+                                let mut mp_full = MatchParam::new();
+                                mp_full.force_full();
+                                let mut reg_l = Region::new();
+                                let mut reg_f = Region::new();
+                                let got = onig_search_with_param(
+                                    &re,
+                                    sub,
+                                    start,
+                                    range,
+                                    Some(&mut reg_l),
+                                    sopt,
+                                    &mut mp_light,
+                                );
+                                let want = onig_search_with_param(
+                                    &re,
+                                    sub,
+                                    start,
+                                    range,
+                                    Some(&mut reg_f),
+                                    sopt,
+                                    &mut mp_full,
+                                );
+                                assert_eq!(
+                                    got, want,
+                                    "enc={enc:?} pat={pat} copt={copt} sopt={sopt} start={start} range={range} sub={sub:?}"
+                                );
+                                if got.is_ok_and(|x| x.is_some()) {
+                                    assert_eq!(reg_l.beg, reg_f.beg);
+                                    assert_eq!(reg_l.end, reg_f.end);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `skipped_alts` must never fire a limit error on a matching or atomic-cut path where C succeeds,
+/// while still bounding full-failure attempts and search retries.
+#[test]
+fn skipped_alts_respects_cuts_and_matches_under_low_limits() {
+    // Atomic group cuts 200 ALTs before failing on `c` -> C returns mismatch (0 retries), not -17.
+    let atomic = compile(r"(?>(?:a|b)*)c", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let long_a = b"a".repeat(200);
+    let mut sc = Scratch::new();
+    sc.set_retry_limit_in_match(50);
+    for _ in 0..4 {
+        assert_eq!(search(&atomic, &mut sc, &long_a, 0), Ok(None));
+    }
+
+    // Partially unwound match: `(?:a|b)*` skips 200 ALTs, `d` fails (1 retry), `e` matches ->
+    // C uses 1 retry and succeeds, so port must succeed with limit 50.
+    let partial = compile(r"(?:a|b)*c(?:d|e)", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    let mut sub = b"a".repeat(200);
+    sub.extend_from_slice(b"ce");
+    let mut sc2 = Scratch::new();
+    sc2.set_retry_limit_in_match(50);
+    for _ in 0..4 {
+        assert_eq!(
+            search(&partial, &mut sc2, &sub, 0),
+            Ok(Some(vec![Some((0, sub.len()))]))
+        );
+    }
+
+    // Called group with counted loop and recursive MemEndRec + Return.
+    let rec = compile(r"(?<x>(?:a|b){2}\g<x>?)\g<x>*", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+    for s in [&b"aa"[..], b"ababab", b"aabbaabx", b"x"] {
+        agree(&rec, "rec_mem_end_rec", s, 10_000, 0);
+    }
+}

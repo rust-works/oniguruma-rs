@@ -1040,7 +1040,10 @@ impl Program {
         };
         let b1 = another_fwd(i)?;
         another_fwd(b1)?;
-        if !has_first(i + 1) || !has_first(b1 + 1) {
+        if !matches!(self.ops.get(b1 - 1), Some(Op::Jump { .. }))
+            || !has_first(i + 1)
+            || !has_first(b1 + 1)
+        {
             return None;
         }
 

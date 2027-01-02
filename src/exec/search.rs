@@ -173,6 +173,42 @@ fn find_at_end(reg: &Regex, str: &[u8], start: usize) -> Option<usize> {
     (is_there && is_head()).then_some(at)
 }
 
+/// A search from `start` to the end for a single `takes_one` character followed by `\z` or `\Z`,
+/// when the trailing bytes are ASCII (or ASCII encoding). Returns `Err(())` to fall back to the
+/// general path when non-ASCII or potentially malformed UTF-8 bytes sit near the end.
+#[inline]
+fn find_char_at_end(reg: &Regex, str: &[u8], start: usize) -> Result<Option<(usize, usize)>, ()> {
+    let end = str.len();
+    if start >= end {
+        return Ok(None);
+    }
+    let semi = reg.literal == Literal::CharAtLastLine;
+    let has_newline = semi && str[end - 1] == b'\n';
+    let last = end - usize::from(has_newline);
+    if reg.enc != Encoding::Ascii && !str[last.saturating_sub(6).max(start)..end].is_ascii() {
+        return Err(());
+    }
+    if last >= 1 {
+        let p = last - 1;
+        if p >= start {
+            if let Some(e) = one_pass::step_one(&reg.ops[0], reg.enc, str, p) {
+                if e == last {
+                    return Ok(Some((p, last)));
+                }
+            }
+        }
+    }
+    if has_newline {
+        let p = end - 1;
+        if let Some(e) = one_pass::step_one(&reg.ops[0], reg.enc, str, p) {
+            if e == end {
+                return Ok(Some((p, end)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 const WORD: usize = 8;
 
 /// The first of the bytes of `word` that is `c`.
@@ -795,6 +831,99 @@ fn try_search_deferred(
     ))
 }
 
+/// Fast path for non-string `Literal` variants (bare buffer anchors and single-char-at-end).
+/// Outlined so `search_body` stays compact while `Anywhere`/`AtEnd`/`AtLastLine` stay inline.
+#[inline(never)]
+fn search_other_literal(
+    reg: &Regex,
+    str: &[u8],
+    start: usize,
+    range: usize,
+    region: Option<&mut Region>,
+) -> Option<Result<Option<usize>, i32>> {
+    match reg.literal {
+        Literal::BeginBuf => {
+            let found = (start == 0).then_some(0);
+            debug_assert!(
+                [Ok(found), Err(ONIGERR_MEMORY)]
+                    .contains(&search_by_attempts(reg, str, start, range)),
+                "from {start}"
+            );
+            if let (Some(s), Some(region)) = (found, region) {
+                region.beg[0] = s as isize;
+                region.end[0] = s as isize;
+            }
+            Some(Ok(found))
+        }
+        Literal::EndBuf => {
+            let s = str.len();
+            debug_assert!(
+                [Ok(Some(s)), Err(ONIGERR_MEMORY)]
+                    .contains(&search_by_attempts(reg, str, start, range)),
+                "from {start}"
+            );
+            if let Some(region) = region {
+                region.beg[0] = s as isize;
+                region.end[0] = s as isize;
+            }
+            Some(Ok(Some(s)))
+        }
+        Literal::SemiEndBuf => {
+            let is_cut = str.last().is_some_and(|c| matches!(c, 0x80..=0xbf));
+            if is_cut {
+                return None;
+            }
+            let s = if start < str.len() && str.last() == Some(&b'\n') {
+                str.len() - 1
+            } else {
+                str.len()
+            };
+            debug_assert!(
+                [Ok(Some(s)), Err(ONIGERR_MEMORY)]
+                    .contains(&search_by_attempts(reg, str, start, range)),
+                "from {start}"
+            );
+            if let Some(region) = region {
+                region.beg[0] = s as isize;
+                region.end[0] = s as isize;
+            }
+            Some(Ok(Some(s)))
+        }
+        Literal::CharAtEnd | Literal::CharAtLastLine => {
+            let found = find_char_at_end(reg, str, start).ok()?;
+            debug_assert!(
+                [Ok(found.map(|(s, _)| s)), Err(ONIGERR_MEMORY)]
+                    .contains(&search_by_attempts(reg, str, start, range)),
+                "from {start}"
+            );
+            if let Some((s, e)) = found {
+                if let Some(region) = region {
+                    region.beg[0] = s as isize;
+                    region.end[0] = e as isize;
+                }
+                Some(Ok(Some(s)))
+            } else {
+                Some(Ok(None))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Checks `reg.finds_start()` (`StrFast` or `Map`/Teddy) at the single anchored start `start`.
+#[inline(always)]
+fn anchored_start_ok(reg: &Regex, str: &[u8], start: usize, exact_c: bool) -> bool {
+    if reg.optimize == OptimizeType::StrFast {
+        simd::starts_with(&str[start..], &reg.exact)
+    } else {
+        bitset_at(&reg.map_set, u32::from(str[start]))
+            && (exact_c
+                || reg.teddy.as_deref().is_none_or(|teddy| {
+                    str.len() - start >= teddy.len() && teddy.matches_at(&str[start..])
+                }))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn search_body<'a, R: SearchRegion<'a>>(
@@ -806,36 +935,47 @@ fn search_body<'a, R: SearchRegion<'a>>(
     option: OnigOptionType,
     mp: &mut MatchParam,
 ) -> Result<Option<usize>, i32> {
-    // Before what is left of a character after a newline, C looks for the string as well, and can make
-    // an attempt that fails, which leaves its stack.
-    let is_cut =
-        reg.literal == Literal::AtLastLine && str.last().is_some_and(|c| matches!(c, 0x80..=0xbf));
     if !R::DEFERRED
         && reg.literal != Literal::No
         && option == ONIG_OPTION_NONE
         && range == str.len()
-        && !is_cut
         && !mp.guess.is_disabled()
     {
-        // Where the string is, is the match: `match_at` would only compare it again. At the end,
-        // where C searches backward, there is no room for it.
-        let found = if reg.literal == Literal::Anywhere {
-            find_exact(&reg.exact, reg.exact_pair, str, start, range)
-        } else {
-            find_at_end(reg, str, start)
-        };
-        debug_assert!(
-            // which can be without memory
-            [Ok(found), Err(ONIGERR_MEMORY)].contains(&search_by_attempts(reg, str, start, range)),
-            "from {start}"
-        );
-        if let Some(s) = found {
-            if let Some(region) = region.clear_and_get() {
-                region.beg[0] = s as isize;
-                region.end[0] = (s + reg.exact.len()) as isize;
+        if matches!(
+            reg.literal,
+            Literal::Anywhere | Literal::AtEnd | Literal::AtLastLine
+        ) {
+            // Before what is left of a character after a newline, C looks for the string as well,
+            // and can make an attempt that fails, which leaves its stack.
+            let is_cut = reg.literal == Literal::AtLastLine
+                && str.last().is_some_and(|c| matches!(c, 0x80..=0xbf));
+            if !is_cut {
+                // Where the string is, is the match: `match_at` would only compare it again. At
+                // the end, where C searches backward, there is no room for it.
+                let found = if reg.literal == Literal::Anywhere {
+                    find_exact(&reg.exact, reg.exact_pair, str, start, range)
+                } else {
+                    find_at_end(reg, str, start)
+                };
+                debug_assert!(
+                    // which can be without memory
+                    [Ok(found), Err(ONIGERR_MEMORY)]
+                        .contains(&search_by_attempts(reg, str, start, range)),
+                    "from {start}"
+                );
+                if let Some(s) = found {
+                    if let Some(region) = region.clear_and_get() {
+                        region.beg[0] = s as isize;
+                        region.end[0] = (s + reg.exact.len()) as isize;
+                    }
+                }
+                return Ok(found);
             }
+        } else if let Some(res) =
+            search_other_literal(reg, str, start, range, region.clear_and_get())
+        {
+            return res;
         }
-        return Ok(found);
     }
 
     // Where a string is needed that is not there, C makes no attempt, and nothing is changed by the
@@ -861,8 +1001,18 @@ fn search_body<'a, R: SearchRegion<'a>>(
     const BEGIN: u32 = ANCR_BEGIN_BUF | ANCR_BEGIN_POSITION;
     // whether there is a place to start at, and no other
     let is_at_begin = reg.anchor & BEGIN != 0 && range > start;
-    if is_at_begin && start != 0 && reg.anchor & ANCR_BEGIN_POSITION == 0 {
-        return Ok(None);
+    if is_at_begin {
+        if start != 0 && reg.anchor & ANCR_BEGIN_POSITION == 0 {
+            return Ok(None);
+        }
+        if reg.optimize != OptimizeType::None {
+            if ((str.len() - start) as i64) < i64::from(reg.threshold_len) {
+                return Ok(None);
+            }
+            if reg.finds_start() && !anchored_start_ok(reg, str, start, mp.guess.is_disabled()) {
+                return Ok(None);
+            }
+        }
     }
 
     let orig_start = start;
@@ -878,23 +1028,15 @@ fn search_body<'a, R: SearchRegion<'a>>(
     // Defer `look_for_first` in speculative pre-checks on the short search that just paid for
     // `look_for_one_pass` so both one-time analyses do not pile up on search #3.
     let can_look_first = !was_cold || str.len() > SHORT;
-    // Where only the one at the start of the text can match, and there is a stack from a search
-    // before, a search that fails leaves nothing. The attempt can then as well be made as looking
-    // whether what it needs is there, unless it could go back and try more. Not if what is needed
-    // may not be where C looks for it: C does not find such a match, and an attempt does.
-    if let (Some(way), true) = (one_pass, is_at_begin && mp.stack.has_kept()) {
-        let way = if way.can_lack() { None } else { Some(way) };
-        if reg.optimize != OptimizeType::None
-            && ((str.len() - start) as i64) < i64::from(reg.threshold_len)
-        {
-            return Ok(None);
-        }
-        let check_first = reg.has_looked_for_first()
-            || (can_look_first && way.is_none_or(|way| way.mode() >= Mode::ALL));
-        if check_first && can_start_at(reg, mp, &str[start..]) == Some(false) {
-            return Ok(None);
-        }
-        if let Some(way) = way.filter(|way| way.mode() < Mode::ALL) {
+    // Where only the one at the start of the text can match, the attempt can as well be made
+    // directly instead of running optimization pre-checks first, unless it could go back and try
+    // more. Not if what is needed may not be where C looks for it: C does not find such a match,
+    // and an attempt does.
+    if let (Some(way), true) = (one_pass, is_at_begin) {
+        if !way.can_lack() && way.mode() < Mode::ALL {
+            if reg.has_looked_for_first() && can_start_at(reg, mp, &str[start..]) == Some(false) {
+                return Ok(None);
+            }
             let area = Area {
                 from: start,
                 start,
@@ -1274,15 +1416,24 @@ fn search_by_attempts(
     } else {
         apply_anchor(reg, str, from, range)
     };
-    // the pattern is not empty
-    let Anchored::Range(start, range) = anchored else {
-        return Ok(None);
+    let (start, range) = match anchored {
+        Anchored::Mismatch => return Ok(None),
+        Anchored::Empty => {
+            if reg.threshold_len != 0 {
+                return Ok(None);
+            }
+            (0, 0)
+        }
+        Anchored::Range(start, range) => (start, range),
     };
-    if range >= start && ((str.len() - start) as i64) < i64::from(reg.threshold_len) {
+    if !str.is_empty()
+        && range >= start
+        && ((str.len() - start) as i64) < i64::from(reg.threshold_len)
+    {
         return Ok(None);
     }
     let mut places = None;
-    if range > start {
+    if !str.is_empty() && range > start {
         places = first_places(reg, str, start, range, false);
         if places.is_none() {
             return Ok(None);
@@ -2071,7 +2222,9 @@ fn light_more_starts(
 
     let (reg, str) = light.subject();
     let starts = if can_skip
-        && !(reg.optimize == OptimizeType::StrFast && reg.exact.len() >= 2 && reg.anchor == 0)
+        && !(reg.optimize == OptimizeType::StrFast
+            && reg.exact.len() >= 2
+            && reg.anchor & !(ANCR_END_BUF | ANCR_SEMI_END_BUF) == 0)
     {
         reg.first_of_attempts()
     } else {
@@ -2126,7 +2279,7 @@ fn light_search(
         && !(reg.finds_start()
             && reg.optimize == OptimizeType::StrFast
             && reg.exact.len() >= 2
-            && reg.anchor == 0)
+            && reg.anchor & !(ANCR_END_BUF | ANCR_SEMI_END_BUF) == 0)
     {
         reg.first_of_attempts()
     } else {

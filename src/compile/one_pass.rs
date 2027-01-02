@@ -492,7 +492,10 @@ impl Program {
     #[cold]
     #[inline(never)]
     fn look_for_one_pass(&self, len: usize) -> u32 {
-        let found = if self.literal != Literal::No {
+        let found = if matches!(
+            self.literal,
+            Literal::Anywhere | Literal::AtEnd | Literal::AtLastLine
+        ) {
             Found::NO
         } else if len <= SHORT && {
             let n = self.one_pass.uses.load(Relaxed);
@@ -696,7 +699,16 @@ impl Program {
         while at < (MOST_LOOKED_AT as usize - 1)
             && matches!(
                 self.ops.get(at),
-                Some(Op::BeginLine | Op::BeginBuf | Op::MemStart { .. } | Op::MemStartPush { .. })
+                Some(
+                    Op::BeginLine
+                        | Op::BeginBuf
+                        | Op::WordBoundary { .. }
+                        | Op::NoWordBoundary { .. }
+                        | Op::WordBegin { .. }
+                        | Op::WordEnd { .. }
+                        | Op::MemStart { .. }
+                        | Op::MemStartPush { .. }
+                )
             )
         {
             at += 1;
@@ -805,7 +817,19 @@ impl Program {
             {
                 return false;
             }
-            _ => {}
+            Some(op) => {
+                if let Some(set) = first_bytes(op) {
+                    f(&Start {
+                        set,
+                        at_end: false,
+                        op: self.char_op(op),
+                        has_group: false,
+                        at: Some(to),
+                    });
+                    return true;
+                }
+            }
+            None => return false,
         }
         self.starts(to, look, &mut |y| {
             f(y);
@@ -886,6 +910,7 @@ impl Program {
         let mut can_one_pass = self.options & ONIG_OPTION_FIND_LONGEST == 0 && self.num_call == 0;
         let mut has_table = false;
         let mut has_keep = false;
+        let mut has_loop_by_char = false;
         let mut has_ways_static = false;
         let mut first_choice = len;
         let mut last_choice = 0usize;
@@ -968,12 +993,32 @@ impl Program {
                         can_one_pass = false;
                     }
                 }
-                Op::PushLoop { follow, .. }
-                | Op::PushOrJumpLoop { follow, .. }
-                | Op::AnyCharStar { follow }
-                | Op::AnyCharMlStar { follow }
-                | Op::RepeatOne { follow, .. }
-                | Op::RepeatOneNg { follow, .. } => {
+                Op::PushLoop { addr, follow } => {
+                    debug_assert!(Self::is_op_counted(op));
+                    light_room = light_room.max(follow.room);
+                    if target(i, *addr, len).is_some_and(|e| matches!(ops.get(e), Some(Op::End))) {
+                        has_loop_by_char |= !matches!(ops.get(i + 1), Some(Op::Str1 { .. }));
+                    } else {
+                        note_choice!(i);
+                    }
+                }
+                Op::PushOrJumpLoop { addr, follow, .. } => {
+                    debug_assert!(Self::is_op_counted(op));
+                    light_room = light_room.max(follow.room);
+                    if !target(i, *addr, len).is_some_and(|e| matches!(ops.get(e), Some(Op::End))) {
+                        note_choice!(i);
+                    }
+                }
+                Op::AnyCharStar { follow } | Op::AnyCharMlStar { follow } => {
+                    debug_assert!(Self::is_op_counted(op));
+                    light_room = light_room.max(follow.room);
+                    if matches!(ops.get(i + 1), Some(Op::End)) {
+                        has_loop_by_char = true;
+                    } else {
+                        note_choice!(i);
+                    }
+                }
+                Op::RepeatOne { follow, .. } | Op::RepeatOneNg { follow, .. } => {
                     debug_assert!(Self::is_op_counted(op));
                     light_room = light_room.max(follow.room);
                     note_choice!(i);
@@ -1061,12 +1106,9 @@ impl Program {
 
         if can_one_pass {
             if first_choice == len {
-                if !(has_ways_static && has_keep) {
-                    let mode = if has_ways_static {
-                        Mode::SOME
-                    } else {
-                        Mode::NONE
-                    };
+                let needs_some = has_ways_static || (has_table && has_loop_by_char);
+                if !(needs_some && has_keep) {
+                    let mode = if needs_some { Mode::SOME } else { Mode::NONE };
                     return Some((OnePass::of(2, mode, 0), lack, false));
                 }
             } else if let Some(one) = self.decide_choices(
@@ -1075,6 +1117,7 @@ impl Program {
                 has_ways_static,
                 has_table,
                 has_keep,
+                has_loop_by_char,
             ) {
                 return Some((one, lack, false));
             }
@@ -1093,6 +1136,7 @@ impl Program {
     }
 
     /// Checks whether every choice/loop op in `first_choice..=last_choice` is one-pass decided.
+    #[allow(clippy::fn_params_excessive_bools)]
     fn decide_choices(
         &self,
         first_choice: usize,
@@ -1100,9 +1144,9 @@ impl Program {
         mut has_ways: bool,
         has_table: bool,
         has_keep: bool,
+        mut has_loop_by_character: bool,
     ) -> Option<OnePass> {
         let mut room = 0u32;
-        let mut has_loop_by_character = false;
         let mut look = Look::new();
         let mut last: Option<(usize, Starts)> = None;
         let ops = self.code();
@@ -1169,14 +1213,51 @@ impl Program {
                         self.is_choice_decided_if(i + 1, exit, false, &mut look, &mut last)
                     }) || self.is_negative_look(i)
                 }
-                Op::PushStr1 { addr, .. }
-                | Op::PushSet { addr, .. }
-                | Op::PushMem { addr, .. }
-                | Op::PushTable { addr, .. } => {
+                Op::PushStr1 { addr, next, .. } => {
+                    look.start_again();
+                    if next
+                        .target(i, ops.len())
+                        .is_some_and(|to| self.cannot_fail(to, &mut Left::new(None)))
+                    {
+                        last = None;
+                        true
+                    } else {
+                        target(i, addr, ops.len()).is_some_and(|exit| {
+                            self.is_choice_decided_if(i + 1, exit, true, &mut look, &mut last)
+                        })
+                    }
+                }
+                Op::PushSet { addr, .. } | Op::PushMem { addr, .. } => {
                     look.start_again();
                     target(i, addr, ops.len()).is_some_and(|exit| {
                         self.is_choice_decided_if(i + 1, exit, true, &mut look, &mut last)
                     })
+                }
+                Op::PushTable { addr, ref table } => {
+                    look.start_again();
+                    let branches = &table.branches[..];
+                    let sure_str1 = branches.len() >= 2
+                        && branches[..branches.len() - 1].iter().all(|b| {
+                            b.target(i, ops.len()).is_some_and(|at| {
+                                matches!(
+                                    ops.get(at + 1),
+                                    Some(Op::Str1 { next, .. })
+                                        if next
+                                            .target(at + 1, ops.len())
+                                            .is_some_and(|to| {
+                                                self.cannot_fail(to, &mut Left::new(None))
+                                            })
+                                )
+                            })
+                        });
+                    if sure_str1 {
+                        last = None;
+                        true
+                    } else {
+                        target(i, addr, ops.len()).is_some_and(|exit| {
+                            self.is_choice_decided_if(i + 1, exit, true, &mut look, &mut last)
+                        })
+                    }
                 }
                 Op::Repeat { id, addr } => {
                     let r = usize::try_from(id)
@@ -1739,7 +1820,10 @@ impl Program {
     #[inline]
     fn all_starts(&self, at: usize, left: u32, depth: u32) -> Starts {
         if let Some(op) = self.ops.get(at) {
-            if matches!(op, Op::End) {
+            if matches!(op, Op::End)
+                || (matches!(op, Op::CutToMark { .. })
+                    && matches!(self.ops.get(at + 1), Some(Op::End)))
+            {
                 return Starts::default();
             }
             if let Some(set) = first_bytes(op) {
