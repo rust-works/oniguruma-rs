@@ -509,6 +509,9 @@ impl Known {
             return Err(ONIGERR_MEMORY);
         }
         self.forget();
+        if !per_attempt {
+            self.used = (0, words);
+        }
         let mut ref_groups = 0u64;
         if per_attempt {
             for op in &reg.code()[from..] {
@@ -639,10 +642,8 @@ impl Known {
             return;
         }
         let idx = s * self.span + (i - self.from);
-        let word = idx >> 6;
-        if let Some(w) = self.bits.get_mut(word) {
+        if let Some(w) = self.bits.get_mut(idx >> 6) {
             *w |= 1u64 << (idx & 63);
-            self.used = (self.used.0.min(word), self.used.1.max(word + 1));
         }
     }
 
@@ -804,10 +805,10 @@ impl<'a> Light<'a> {
     pub(super) fn attempt(&mut self, way: OnePass) -> Attempt {
         self.all_groups_set = way.all_groups_set();
         match (self.reg.enc, way.mode()) {
-            (Encoding::Utf8, Mode::NONE) => run::<true, { Mode::NONE }, false, false>,
-            (Encoding::Utf8, Mode::SOME) => run::<true, { Mode::SOME }, false, false>,
-            (Encoding::Ascii, Mode::NONE) => run::<false, { Mode::NONE }, false, false>,
-            (Encoding::Ascii, Mode::SOME) => run::<false, { Mode::SOME }, false, false>,
+            (Encoding::Utf8, Mode::NONE) => run::<true, { Mode::NONE }, false, false, false>,
+            (Encoding::Utf8, Mode::SOME) => run::<true, { Mode::SOME }, false, false, false>,
+            (Encoding::Ascii, Mode::NONE) => run::<false, { Mode::NONE }, false, false, false>,
+            (Encoding::Ascii, Mode::SOME) => run::<false, { Mode::SOME }, false, false, false>,
             _ => self.attempt_with_all(way),
         }
     }
@@ -820,14 +821,14 @@ impl<'a> Light<'a> {
             return None;
         }
         Some(match way.mode() {
-            Mode::NONE => run::<true, { Mode::NONE }, true, false>,
+            Mode::NONE => run::<true, { Mode::NONE }, true, false, false>,
             // which gains nothing
             Mode::SOME => return None,
             _ if self.str.len() > MAX_BACK_POS || u32::try_from(self.reg.ops.len()).is_err() => {
                 return None;
             }
-            _ if way.is_nested() => run::<true, { Mode::ALL }, true, true>,
-            _ => run::<true, { Mode::ALL }, true, false>,
+            _ if way.is_nested() => run::<true, { Mode::ALL }, true, true, false>,
+            _ => run::<true, { Mode::ALL }, true, false, false>,
         })
     }
 
@@ -847,17 +848,17 @@ impl<'a> Light<'a> {
                 self.most = isize::from(way.most());
             }
             match (enc, way.is_nested()) {
-                (Encoding::Utf8, false) => longest::<true, { Mode::ALL }, false>,
-                (Encoding::Utf8, true) => longest::<true, { Mode::ALL }, true>,
-                (_, false) => longest::<false, { Mode::ALL }, false>,
-                (_, true) => longest::<false, { Mode::ALL }, true>,
+                (Encoding::Utf8, false) => longest::<true, { Mode::ALL }, false, false>,
+                (Encoding::Utf8, true) => longest::<true, { Mode::ALL }, true, false>,
+                (_, false) => longest::<false, { Mode::ALL }, false, false>,
+                (_, true) => longest::<false, { Mode::ALL }, true, false>,
             }
         } else {
             match (enc, way.is_nested()) {
-                (Encoding::Utf8, false) => run::<true, { Mode::ALL }, false, false>,
-                (Encoding::Utf8, true) => run::<true, { Mode::ALL }, false, true>,
-                (_, false) => run::<false, { Mode::ALL }, false, false>,
-                (_, true) => run::<false, { Mode::ALL }, false, true>,
+                (Encoding::Utf8, false) => run::<true, { Mode::ALL }, false, false, false>,
+                (Encoding::Utf8, true) => run::<true, { Mode::ALL }, false, true, false>,
+                (_, false) => run::<false, { Mode::ALL }, false, false, false>,
+                (_, true) => run::<false, { Mode::ALL }, false, true, false>,
             }
         }
     }
@@ -868,14 +869,19 @@ impl<'a> Light<'a> {
     #[inline(never)]
     pub(super) fn remember(&mut self, start: usize) -> (isize, Attempt) {
         let is_longest = self.reg.options & ONIG_OPTION_FIND_LONGEST != 0;
-        let attempt = match (self.reg.enc, is_longest) {
-            (Encoding::Utf8, false) => run::<true, { Mode::KNOWN }, false, false>,
-            (Encoding::Ascii, false) => run::<false, { Mode::KNOWN }, false, false>,
-            (Encoding::Utf8, true) => longest::<true, { Mode::KNOWN }, false>,
-            (Encoding::Ascii, true) => longest::<false, { Mode::KNOWN }, false>,
-        };
         let Work { back, known, .. } = &mut *self.work;
-        match known.start(self.reg, self.str, back) {
+        let started = known.start(self.reg, self.str, back);
+        let attempt = match (self.reg.enc, is_longest, known.per_attempt) {
+            (Encoding::Utf8, false, false) => run::<true, { Mode::KNOWN }, false, false, false>,
+            (Encoding::Ascii, false, false) => run::<false, { Mode::KNOWN }, false, false, false>,
+            (Encoding::Utf8, true, false) => longest::<true, { Mode::KNOWN }, false, false>,
+            (Encoding::Ascii, true, false) => longest::<false, { Mode::KNOWN }, false, false>,
+            (Encoding::Utf8, false, true) => run::<true, { Mode::KNOWN }, false, false, true>,
+            (Encoding::Ascii, false, true) => run::<false, { Mode::KNOWN }, false, false, true>,
+            (Encoding::Utf8, true, true) => longest::<true, { Mode::KNOWN }, false, true>,
+            (Encoding::Ascii, true, true) => longest::<false, { Mode::KNOWN }, false, true>,
+        };
+        match started {
             Ok(true) => (attempt(self, start, None), attempt),
             Ok(false) => {
                 self.left_often = true;
@@ -887,12 +893,12 @@ impl<'a> Light<'a> {
 }
 
 /// An attempt of `Mode::ALL` or `Mode::KNOWN` for `ONIG_OPTION_FIND_LONGEST`.
-fn longest<const UTF8: bool, const MODE: u8, const NEST: bool>(
+fn longest<const UTF8: bool, const MODE: u8, const NEST: bool, const PER_ATTEMPT: bool>(
     light: &mut Light<'_>,
     start: usize,
     _: Option<&More<'_>>,
 ) -> isize {
-    let r = run::<UTF8, MODE, false, NEST>(light, start, None);
+    let r = run::<UTF8, MODE, false, NEST, PER_ATTEMPT>(light, start, None);
     if r < 0 {
         return r;
     }
@@ -908,8 +914,15 @@ fn longest<const UTF8: bool, const MODE: u8, const NEST: bool>(
 
 /// `MODE`: `OnePass::mode`. The less there is to come back to, the less there is to set up.
 /// `NEST`: `OnePass::is_nested`. What is only for that makes each operation of all others slower.
+/// `PER_ATTEMPT`: for `Mode::KNOWN`, whether `Known::per_attempt` is true (fixed-group backrefs).
 #[inline(never)]
-fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
+fn run<
+    const UTF8: bool,
+    const MODE: u8,
+    const MORE: bool,
+    const NEST: bool,
+    const PER_ATTEMPT: bool,
+>(
     light: &mut Light<'_>,
     mut start: usize,
     more: Option<&More<'_>>,
@@ -1017,7 +1030,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
         // the strict lower bound on C's retries in this `per_attempt` attempt.
         let mut before = 0;
         let mut prefix_returns = 0u64;
-        let mut groups_synced = MODE != Mode::KNOWN || !known.per_attempt;
+        let mut groups_synced = !PER_ATTEMPT;
         let mut c_retries = 0u64;
 
         macro_rules! other_way {
@@ -1120,14 +1133,19 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     FAILED,
                     ($op_i) as u32,
                     ($pos) as u32,
-                    c_retries.min(u32::MAX as u64) as u32,
+                    if PER_ATTEMPT {
+                        c_retries.min(u32::MAX as u64) as u32
+                    } else {
+                        0
+                    },
                     0
                 );
             };
         }
         macro_rules! check_c_retries {
             () => {
-                if c_retries > retry_limit
+                if PER_ATTEMPT
+                    && c_retries > retry_limit
                     && (search_limited
                         || light.per_attempt_work.saturating_add(others)
                             > retry_limit.min(
@@ -1141,7 +1159,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
         macro_rules! hit_failed {
             ($op_i:expr, $pos:expr) => {{
                 let failed = known.is_failed($op_i, $pos);
-                if failed && known.per_attempt {
+                if PER_ATTEMPT && failed {
                     c_retries = c_retries.saturating_add(known.failed_cost($op_i, $pos));
                     check_c_retries!();
                 }
@@ -1224,7 +1242,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         return LEFT;
                     };
                     if MODE == Mode::KNOWN && i >= known.from {
-                        if !groups_synced {
+                        if PER_ATTEMPT && !groups_synced {
                             groups_synced = true;
                             let allow_reuse = reg.options & ONIG_OPTION_FIND_LONGEST == 0;
                             if !allow_reuse || !known.same_groups(str, mem) {
@@ -2778,7 +2796,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         if e.kind == FAILED {
                             n_failed -= 1;
                             debug_assert!(n_failed <= n_back);
-                            if known.per_attempt {
+                            if PER_ATTEMPT {
                                 let delta = if e.c < u32::MAX {
                                     c_retries.saturating_sub(u64::from(e.c))
                                 } else {
@@ -2805,7 +2823,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                     if prefix_returns > retry_limit {
                         return retry_err();
                     }
-                    if known.per_attempt {
+                    if PER_ATTEMPT {
                         c_retries = c_retries.saturating_add(1);
                         check_c_retries!();
                         if bounds.retry_limit_in_search != 0
@@ -2855,11 +2873,11 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
         };
 
         if MODE == Mode::KNOWN {
-            if known.per_attempt {
+            if PER_ATTEMPT {
                 light.per_attempt_work = light.per_attempt_work.saturating_add(others);
             }
             if bounds.retry_limit_in_search != 0 {
-                let retries = if known.per_attempt {
+                let retries = if PER_ATTEMPT {
                     c_retries.max(others)
                 } else {
                     prefix_returns
