@@ -696,22 +696,33 @@ impl Program {
         // Fast path: leading groups/anchors directly followed by a single-op `first_bytes` test
         // within `MOST_LOOKED_AT` ops avoids the full recursive `starts` walk.
         let mut at = first_non_group;
-        while at < (MOST_LOOKED_AT as usize - 1)
-            && matches!(
-                self.ops.get(at),
+        while at < (MOST_LOOKED_AT as usize - 1) {
+            match self.ops.get(at) {
                 Some(
                     Op::BeginLine
-                        | Op::BeginBuf
-                        | Op::WordBoundary { .. }
-                        | Op::NoWordBoundary { .. }
-                        | Op::WordBegin { .. }
-                        | Op::WordEnd { .. }
-                        | Op::MemStart { .. }
-                        | Op::MemStartPush { .. }
-                )
-            )
-        {
-            at += 1;
+                    | Op::BeginBuf
+                    | Op::WordBoundary { .. }
+                    | Op::NoWordBoundary { .. }
+                    | Op::WordBegin { .. }
+                    | Op::WordEnd { .. }
+                    | Op::MemStart { .. }
+                    | Op::MemStartPush { .. }
+                    | Op::Mark { .. },
+                ) => at += 1,
+                Some(
+                    Op::Repeat { id, .. }
+                    | Op::RepeatOne { id, .. }
+                    | Op::RepeatNg { id, .. }
+                    | Op::RepeatOneNg { id, .. },
+                ) if usize::try_from(*id)
+                    .ok()
+                    .and_then(|id| self.repeat_range.get(id))
+                    .is_some_and(|r| r.lower > 0) =>
+                {
+                    at += 1;
+                }
+                _ => break,
+            }
         }
         if at < MOST_LOOKED_AT as usize {
             if let Some((op, set)) = self
@@ -734,15 +745,63 @@ impl Program {
             }
         }
         if !first.is_known {
+            // Two-phase collection: resolve O(1) follow-ups (`Str2`/`Str` second byte, single
+            // `first_bytes` ops, or `Op::End` -> `second = (ANY, true)`) directly, and defer only
+            // follow-up op indices that need a recursive `starts(to)` walk. If any later branch
+            // forces `second = (ANY, true)` or `first` is unknown, all deferred walks are skipped.
+            let mut tos = [0usize; 16];
+            let mut n_tos = 0usize;
+            let mut second_is_any = false;
             first.is_known = self.starts(0, &mut Look::new(), &mut |x| {
                 first.add_by_lead_byte(x);
-                if !(second.is_any() && second.at_end)
-                    && !self.after_one(x, &mut look, &mut |y| second.add_by_lead_byte(y))
-                {
-                    (second.set, second.at_end) = (ANY, true);
+                if !second_is_any {
+                    match x.at.and_then(|at| self.after_one_step(at)) {
+                        None => second_is_any = true,
+                        Some(Err(d)) => second.add_set(&only(d)),
+                        Some(Ok(to)) => {
+                            let op = &self.ops[to];
+                            if let Some(set) = first_bytes(op) {
+                                second.add_by_lead_byte(&Start {
+                                    set,
+                                    at_end: false,
+                                    op: self.char_op(op),
+                                    has_group: false,
+                                    at: Some(to),
+                                });
+                            } else if !tos[..n_tos].contains(&to) {
+                                if n_tos < tos.len() {
+                                    tos[n_tos] = to;
+                                    n_tos += 1;
+                                } else if !self.starts(to, &mut look, &mut |y| {
+                                    second.add_by_lead_byte(y);
+                                    true
+                                }) {
+                                    second_is_any = true;
+                                }
+                            }
+                        }
+                    }
                 }
-                !(first.is_any() && second.is_any() && second.at_end)
+                !(first.is_any() && (second_is_any || second.is_any() && second.at_end))
             });
+            if first.is_known {
+                if second_is_any {
+                    (second.set, second.at_end) = (ANY, true);
+                } else {
+                    for &to in &tos[..n_tos] {
+                        if second.is_any() && second.at_end {
+                            break;
+                        }
+                        if !self.starts(to, &mut look, &mut |y| {
+                            second.add_by_lead_byte(y);
+                            true
+                        }) {
+                            (second.set, second.at_end) = (ANY, true);
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if !first.is_known || first.is_any() && second.is_any() && second.at_end {
             if !of_line {
@@ -764,72 +823,70 @@ impl Program {
         found
     }
 
-    /// Calls `f` with each start of the ways on from `x`, after an ASCII character there. False if
-    /// not all of them are known.
-    fn after_one<F: FnMut(&Start<'_>)>(&self, x: &Start<'_>, look: &mut Look, f: &mut F) -> bool {
+    /// Returns the follow-up op index after a single ASCII character at `at`, or `None` if
+    /// `after_one` would immediately force `second = (ANY, true)` (or `Some(Err(byte))` for a
+    /// 2+-byte literal whose second byte is known directly).
+    #[inline]
+    fn after_one_step(&self, at: usize) -> Option<Result<usize, u8>> {
         let len = self.ops.len();
-        let (Some(at), Some(op)) = (x.at, x.at.and_then(|at| self.ops.get(at))) else {
-            return false;
-        };
-        let bytes = match op {
-            Op::Str2 { d, .. } => Some(*d),
-            Op::Str { s, .. } => match s.get(1) {
-                Some(&d) => Some(d),
-                None => return false,
-            },
-            _ => None,
-        };
-        if let Some(d) = bytes {
-            f(&Start {
-                set: only(d),
-                at_end: false,
-                op: None,
-                has_group: false,
-                at: None,
-            });
-            return true;
+        let op = self.ops.get(at)?;
+        match op {
+            Op::Str2 { d, .. } => return Some(Err(*d)),
+            Op::Str { s, .. } => return s.get(1).copied().map(Err),
+            _ => {}
         }
         let mut to = match op {
             Op::Str1 { next, .. }
             | Op::CClass { next, .. }
             | Op::CClassNot { next, .. }
             | Op::CClassMix { next, .. }
-            | Op::Word { next } => match next.target(at, len) {
-                Some(to) => to,
-                None => return false,
-            },
+            | Op::Word { next } => next.target(at, len)?,
             Op::AnyCharStar { .. } | Op::AnyCharMlStar { .. } => at,
             _ => at + 1,
         };
-        // the end of a loop that gives nothing back
         if let Some(Op::Pop) = self.ops.get(to) {
             to += 1;
         }
-        // Any path that reaches `Op::End` forces `second = (ANY, true)` in `look_for_first`.
-        match self.ops.get(to) {
-            Some(Op::End) => return false,
-            Some(
-                Op::PushLoop { addr, .. }
-                | Op::PushOrJumpLoop { addr, .. }
-                | Op::PushPopLoop { addr },
-            ) if target(to, *addr, len)
-                .is_some_and(|exit| matches!(self.ops.get(exit), Some(Op::End))) =>
+        match self.ops.get(to)? {
+            Op::End => None,
+            Op::PushLoop { addr, .. }
+            | Op::PushOrJumpLoop { addr, .. }
+            | Op::PushPopLoop { addr }
+                if target(to, *addr, len)
+                    .is_some_and(|exit| matches!(self.ops.get(exit), Some(Op::End))) =>
             {
-                return false;
+                None
             }
-            Some(op) => {
-                if let Some(set) = first_bytes(op) {
-                    f(&Start {
-                        set,
-                        at_end: false,
-                        op: self.char_op(op),
-                        has_group: false,
-                        at: Some(to),
-                    });
-                    return true;
-                }
-            }
+            _ => Some(Ok(to)),
+        }
+    }
+
+    /// Calls `f` with each start of the ways on from `x`, after an ASCII character there. False if
+    /// not all of them are known.
+    fn after_one<F: FnMut(&Start<'_>)>(&self, x: &Start<'_>, look: &mut Look, f: &mut F) -> bool {
+        let to = match x.at.and_then(|at| self.after_one_step(at)) {
             None => return false,
+            Some(Err(d)) => {
+                f(&Start {
+                    set: only(d),
+                    at_end: false,
+                    op: None,
+                    has_group: false,
+                    at: None,
+                });
+                return true;
+            }
+            Some(Ok(to)) => to,
+        };
+        if let Some(set) = first_bytes(&self.ops[to]) {
+            f(&Start {
+                set,
+                at_end: false,
+                op: self.char_op(&self.ops[to]),
+                has_group: false,
+                at: Some(to),
+            });
+            return true;
         }
         self.starts(to, look, &mut |y| {
             f(y);
@@ -2793,5 +2850,52 @@ mod tests {
             from > mem_end_idx,
             "known.from={from} must be strictly after group 1 MemEnd at {mem_end_idx}"
         );
+    }
+
+    #[test]
+    fn two_phase_look_for_first_matches_starts_and_after_one() {
+        const ANY: BitSet = [!0; BITSET_REAL_SIZE];
+        for pat in [
+            r"(?>a+|b*+|(?:cd)++)*e",
+            r"(a|b?)*c",
+            r"(a)?(?(1)b)x",
+            r"(?:xa*?){1,3}$",
+            r"((\w)(\w))+",
+            r"(?<=ab)x(?!y)",
+            r"a?b?c?",
+            r"^(?:a1|b2|c3|d4|e5|f6|g7|h8|i9|j0|k1|l2|m3|n4|o5|p6|q7|r8|s9|t0)z",
+            r"^(?:a(?:x|y)|b(?:x|y)|c(?:x|y)|d(?:x|y)|e(?:x|y)|f(?:x|y)|g(?:x|y)|h(?:x|y)|i(?:x|y)|j(?:x|y)|k(?:x|y)|l(?:x|y)|m(?:x|y)|n(?:x|y)|o(?:x|y)|p(?:x|y)|q(?:x|y)|r(?:x|y))z",
+            r"\A(?:a|b)\z",
+        ] {
+            let re = regex(pat);
+            // Reference single-phase calculation via `starts(0)` + `after_one`.
+            let [mut ref_first, mut ref_second] = [Starts::default(); 2];
+            let mut look = Look::new();
+            ref_first.is_known = re.starts(0, &mut Look::new(), &mut |x| {
+                ref_first.add_by_lead_byte(x);
+                if !(ref_second.is_any() && ref_second.at_end)
+                    && !re.after_one(x, &mut look, &mut |y| ref_second.add_by_lead_byte(y))
+                {
+                    (ref_second.set, ref_second.at_end) = (ANY, true);
+                }
+                !(ref_first.is_any() && ref_second.is_any() && ref_second.at_end)
+            });
+            re.one_pass(LONG);
+            let got = re.first_of_attempts();
+            if !ref_first.is_known || ref_first.is_any() && ref_second.is_any() && ref_second.at_end
+            {
+                if !got.as_ref().is_some_and(|f| f.of_line) {
+                    assert!(got.is_none(), "{pat}");
+                }
+            } else {
+                let got = got.unwrap_or_else(|| panic!("expected First for {pat}"));
+                assert_eq!(got.set(0), ref_first.set, "{pat} first set");
+                assert_eq!(got.at_end[0], ref_first.at_end, "{pat} first at_end");
+                // Second set from two-phase may be tighter or equal (never missing any valid byte).
+                for (w, (&r, g)) in ref_second.set.iter().zip(got.set(1)).enumerate() {
+                    assert_eq!(r & !g, 0, "{pat} second word {w}");
+                }
+            }
+        }
     }
 }
