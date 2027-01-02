@@ -1698,21 +1698,31 @@ fn run<const UTF8: bool>(msa: &mut MatchArg<'_>) -> isize {
                         let n = mem_end_pos!(mem) as isize - pstart as isize;
                         // a copy, as in the two below: a reference to `s` would keep it in memory
                         // rather than in a register, for every operation
-                        let mut swork = s;
-                        if n != 0
-                            && (s as isize + n > right_range as isize
-                                || !string_cmp_ic(
-                                    enc,
-                                    reg.case_fold_flag,
-                                    str,
-                                    pstart,
-                                    &mut swork,
-                                    n,
-                                ))
-                        {
-                            break 'fail;
+                        if n != 0 {
+                            if s as isize + n > right_range as isize {
+                                break 'fail;
+                            }
+                            if n > 0 && s < safe_end && pstart < end {
+                                // SAFETY: `s < safe_end <= str.len()` and `pstart < end == str.len()`.
+                                let (a, b) =
+                                    unsafe { (*str.get_unchecked(pstart), *str.get_unchecked(s)) };
+                                if (a | b) < 0x80 {
+                                    if !a.eq_ignore_ascii_case(&b) {
+                                        break 'fail;
+                                    }
+                                    if n == 1 {
+                                        s += 1;
+                                        pc = pc.wrapping_add(1);
+                                        continue 'vm;
+                                    }
+                                }
+                            }
+                            let mut swork = s;
+                            if !string_cmp_ic(enc, reg.case_fold_flag, str, pstart, &mut swork, n) {
+                                break 'fail;
+                            }
+                            s = swork;
                         }
-                        s = swork;
                         pc = pc.wrapping_add(1);
                         continue 'vm;
                     }
@@ -2482,6 +2492,71 @@ fn run<const UTF8: bool>(msa: &mut MatchArg<'_>) -> isize {
                             pc = rel(pc, *addr);
                         } else {
                             pc = pc.wrapping_add(1);
+                        }
+                        continue 'vm;
+                    }
+
+                    Op::RepeatOneNg {
+                        id,
+                        addr,
+                        lower,
+                        upper,
+                        follow,
+                    } => {
+                        let (lower, upper) = (*lower as usize, *upper as usize);
+                        let exit = rel(pc, *addr);
+                        let body_pc = pc.wrapping_add(1);
+                        debug_assert!(ops.as_ptr_range().contains(&body_pc));
+                        // SAFETY: `verify` checked `i + 1 < len`.
+                        let body = unsafe { &*body_pc };
+                        let used = index!(top) + msa.now.extra;
+                        let headroom = msa
+                            .stack
+                            .cap
+                            .saturating_sub(used.saturating_add(2 + usize::from(follow.room)));
+                        if right_range <= end && headroom >= lower {
+                            let Some((new_s, n, fails, can_exit)) = repeat_one_ng_run(
+                                reg,
+                                body,
+                                follow,
+                                enc,
+                                str,
+                                s,
+                                right_range,
+                                lower,
+                                upper,
+                                headroom,
+                            ) else {
+                                break 'fail;
+                            };
+                            if fails != 0 {
+                                if follow.mem_end != 0 {
+                                    set_end!(follow.mem_end as usize, new_s);
+                                }
+                                backtracks!(fails as u64 * u64::from(follow.fails));
+                            }
+                            if !can_exit {
+                                break 'fail;
+                            }
+                            s = new_s;
+                            if n != 0 {
+                                msa.now.extra += n;
+                                set_lim!();
+                            }
+                            push!(STK_REPEAT_INC, *id as u32, n, 0, 0);
+                            if n < upper {
+                                push_alt!(body_pc.addr(), s);
+                            }
+                            pc = exit;
+                            continue 'vm;
+                        }
+                        // Fallback when `right_range > end` or stack headroom is tight.
+                        push!(STK_REPEAT_INC, *id as u32, 0, 0, 0);
+                        if lower == 0 {
+                            push_alt!(body_pc.addr(), s);
+                            pc = exit;
+                        } else {
+                            pc = body_pc;
                         }
                         continue 'vm;
                     }
@@ -4435,6 +4510,171 @@ pub(super) fn lazy_run<const HAS_MARK: bool>(
         }
     }
     (s, n, false)
+}
+
+/// Whether `follow` can succeed at `p` by its first byte and optional second byte (`Follow::then`).
+#[inline(always)]
+pub(super) fn can_be_at_follow(
+    reg: &Regex,
+    follow: &Follow,
+    str: &[u8],
+    p: usize,
+    right_range: usize,
+) -> bool {
+    can_be_at(follow, second(reg, follow), str, p, right_range)
+}
+
+/// Out-of-line bounded lazy repeat execution for `Op::RepeatOneNg` in `vm::run`.
+/// Returns `None` if mandatory `lower` iterations fail, or `Some((new_s, n, fails, can_exit))`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn repeat_one_ng_run(
+    reg: &Regex,
+    body: &Op,
+    follow: &Follow,
+    enc: Encoding,
+    str: &[u8],
+    s: usize,
+    right_range: usize,
+    lower: usize,
+    upper: usize,
+    headroom: usize,
+) -> Option<(usize, usize, usize, bool)> {
+    let mut cur = s;
+    let mut n = 0usize;
+    if lower != 0 {
+        let most = cur.saturating_add(lower).min(right_range);
+        let e0 = if let Op::Str1 { c, .. } = body {
+            skip_byte(*c, str, cur, most)
+        } else if let Some((set, invert)) = ascii_of(body) {
+            skip_ascii(set, invert, str, cur, most)
+        } else {
+            cur
+        };
+        n = e0 - cur;
+        cur = e0;
+        while n < lower {
+            let next = match body {
+                Op::Str1 { c, .. } => step_byte(str, cur, right_range, *c),
+                _ => step_other(body, enc, str, cur, right_range),
+            };
+            let next = next?;
+            cur = next;
+            n += 1;
+        }
+    }
+    let rem = (upper - n).min(headroom - n);
+    let (new_s, steps, can_exit) = if rem != 0 {
+        lazy_repeat_scan(reg, body, follow, enc, str, cur, right_range, rem)
+    } else {
+        (cur, 0, true)
+    };
+    let fails = steps + usize::from(!can_exit);
+    let total = n + steps;
+    if can_exit
+        && total == upper
+        && follow.mem_end == 0
+        && follow.fails == 1
+        && !can_be_at(follow, second(reg, follow), str, new_s, right_range)
+    {
+        return Some((new_s, total, fails, false));
+    }
+    Some((new_s, total, fails, can_exit))
+}
+
+/// Scans up to `max_steps` characters of `body` in a bounded lazy loop (`Op::RepeatOneNg`),
+/// stopping at the first position where `follow` can succeed, or where `body` fails.
+///
+/// Requires `right_range <= str.len()`.
+///
+/// Returns `(new_s, steps, can_exit)`:
+/// - `steps` (`<= max_steps`) characters were consumed, each after `follow` failed at its start.
+/// - `can_exit == true`: either `follow` can succeed at `new_s`, or `steps == max_steps`.
+/// - `can_exit == false`: `follow` failed at `new_s` AND `body` failed at `new_s` (so `follow`
+///   failed `steps + 1` times in total, and the loop cannot match).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lazy_repeat_scan(
+    reg: &Regex,
+    body: &Op,
+    follow: &Follow,
+    enc: Encoding,
+    str: &[u8],
+    mut s: usize,
+    right_range: usize,
+    max_steps: usize,
+) -> (usize, usize, bool) {
+    let then = second(reg, follow);
+    let ascii = ascii_of(body);
+    let mut steps = 0;
+    loop {
+        if steps == max_steps {
+            return (s, steps, true);
+        }
+        if s >= right_range {
+            return (s, steps, follow.at_end);
+        }
+        if let Some((set, invert)) = ascii {
+            let lim = right_range.min(s.saturating_add(max_steps - steps));
+            while s < lim {
+                let c = str[s];
+                if c >= 0x80 {
+                    break;
+                }
+                if bitset_at(&follow.set, u32::from(c))
+                    && then.is_none_or(|t| can_then(t, str, s + 1, right_range))
+                {
+                    return (s, steps, true);
+                }
+                if (set[usize::from(c >> 5)] ^ invert) & (1 << (c & 0x1f)) == 0 {
+                    return (s, steps, false);
+                }
+                s += 1;
+                steps += 1;
+            }
+            if steps == max_steps {
+                return (s, steps, true);
+            }
+            if s >= right_range {
+                return (s, steps, follow.at_end);
+            }
+        } else if let Op::Str1 { c: d, .. } = *body {
+            let lim = right_range.min(s.saturating_add(max_steps - steps));
+            while s < lim {
+                let c = str[s];
+                if bitset_at(&follow.set, u32::from(c))
+                    && (c >= 0x80 || then.is_none_or(|t| can_then(t, str, s + 1, right_range)))
+                {
+                    return (s, steps, true);
+                }
+                if c != d {
+                    return (s, steps, false);
+                }
+                s += 1;
+                steps += 1;
+            }
+            if steps == max_steps {
+                return (s, steps, true);
+            }
+            if s >= right_range {
+                return (s, steps, follow.at_end);
+            }
+        }
+        if can_follow(follow, str, s, right_range)
+            && then.is_none_or(|_| can_go_on(reg, follow, str, s, right_range))
+        {
+            return (s, steps, true);
+        }
+        let next = match body {
+            Op::Str1 { c: d, .. } => step_byte(str, s, right_range, *d),
+            _ => step_other(body, enc, str, s, right_range),
+        };
+        let Some(next) = next else {
+            return (s, steps, false);
+        };
+        s = next;
+        steps += 1;
+    }
 }
 
 /// How many places a lazy loop may pass at once with `made` of `all` backtracks: with these made as well,

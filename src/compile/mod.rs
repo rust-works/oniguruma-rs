@@ -613,6 +613,13 @@ mod tests {
                 },
                 Op::Repeat { id: 0, addr },
                 Op::RepeatNg { id: 0, addr },
+                Op::RepeatOneNg {
+                    id: 0,
+                    addr,
+                    lower: 0,
+                    upper: 1,
+                    follow: Follow::default(),
+                },
                 Op::StepBackStart {
                     initial: 0,
                     remaining: 0,
@@ -634,6 +641,27 @@ mod tests {
                 },
             ] {
                 assert!(!accepts(core::slice::from_ref(&op)), "{op:?}");
+            }
+        }
+        // invalid bounds on fused bounded repeat ops
+        for (lower, upper) in [(0, 0), (2, 1)] {
+            for op in [
+                Op::RepeatOne {
+                    id: 0,
+                    addr: 1,
+                    lower,
+                    upper,
+                    follow: Follow::default(),
+                },
+                Op::RepeatOneNg {
+                    id: 0,
+                    addr: 1,
+                    lower,
+                    upper,
+                    follow: Follow::default(),
+                },
+            ] {
+                assert!(!accepts(&[op, Op::AnyChar]), "{lower}..={upper}");
             }
         }
         // where it goes on, by which way it does, and the groups that it sets

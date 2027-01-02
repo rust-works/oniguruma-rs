@@ -14,11 +14,11 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use super::vm::{
-    ascii_of, ascii_pair, ascii_word, byte, can_go_on, char_before, chars, few_enough,
-    find_lazy_ascii_stop, goes_on_here, last_char, last_place_apart, lazy_run, only_byte,
-    same_bytes, second, skip_ascii, skip_byte, step, step_byte, step_cclass, step_cclass_not,
-    step_mb, step_mix, step_other, step_word, string_cmp_ic, Ascii, ASCII_ALL, ASCII_NOT_NEWLINE,
-    MAX_NEST_LEVEL,
+    ascii_of, ascii_pair, ascii_word, byte, can_be_at_follow, can_go_on, char_before, chars,
+    few_enough, find_lazy_ascii_stop, goes_on_here, last_char, last_place_apart, lazy_repeat_scan,
+    lazy_run, only_byte, same_bytes, second, skip_ascii, skip_byte, step, step_byte, step_cclass,
+    step_cclass_not, step_mb, step_mix, step_other, step_word, string_cmp_ic, Ascii, ASCII_ALL,
+    ASCII_NOT_NEWLINE, MAX_NEST_LEVEL,
 };
 use super::{fill, lengthen, stack::INVALID, Region};
 use crate::compile::{
@@ -1018,7 +1018,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 }
                                 break 'fail;
                             }
-                            if MODE >= Mode::ALL {
+                            if MODE >= Mode::ALL || (MODE == Mode::NONE && keep != start) {
                                 light.keep = keep.min(s);
                             }
                             break 'run n;
@@ -1089,24 +1089,38 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                         Op::BackrefCheck { ns } if MODE != Mode::NONE => {
                             check!(ns.iter().any(|&n| !mem[n as usize].contains(&INVALID)));
                         }
-                        Op::BackrefNIc { n } if MODE != Mode::NONE => {
+                        Op::BackrefNIc { n } => {
                             let [beg, to] = mem[*n as usize];
                             if beg == INVALID || to == INVALID {
                                 break 'fail;
                             }
                             let n = to as isize - beg as isize;
                             if n != 0 {
+                                if s as isize + n > end as isize {
+                                    break 'fail;
+                                }
+                                if n > 0 && s < end && beg < end {
+                                    let (a, b) = (str[beg], str[s]);
+                                    if (a | b) < 0x80 {
+                                        if !a.eq_ignore_ascii_case(&b) {
+                                            break 'fail;
+                                        }
+                                        if n == 1 {
+                                            s += 1;
+                                            i += 1;
+                                            continue;
+                                        }
+                                    }
+                                }
                                 let mut e = s;
-                                if s as isize + n > end as isize
-                                    || !string_cmp_ic(enc, reg.case_fold_flag, str, beg, &mut e, n)
-                                {
+                                if !string_cmp_ic(enc, reg.case_fold_flag, str, beg, &mut e, n) {
                                     break 'fail;
                                 }
                                 s = e;
                             }
                             i += 1;
                         }
-                        Op::Backref1 | Op::Backref2 | Op::BackrefN { .. } if MODE != Mode::NONE => {
+                        Op::Backref1 | Op::Backref2 | Op::BackrefN { .. } => {
                             let num = match op {
                                 Op::Backref1 => 1,
                                 Op::Backref2 => 2,
@@ -2110,32 +2124,73 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             }
                         }
 
+                        Op::RepeatOneNg {
+                            id,
+                            addr,
+                            lower,
+                            upper,
+                            follow,
+                        } => {
+                            let exit = i.wrapping_add_signed(*addr as isize);
+                            if MODE < Mode::ALL {
+                                // `only_one_pass` only admits `RepeatOneNg` when `lower == upper`
+                                // or the body and exit are disjoint.
+                                let (e, n) = up_to(ops.get(i + 1), *upper as usize, enc, str, s);
+                                if n < *lower as usize {
+                                    break 'fail;
+                                }
+                                s = e;
+                                i = exit;
+                                continue;
+                            }
+                            let Some(body) = ops.get(i + 1) else {
+                                return LEFT;
+                            };
+                            let limit = if MODE == Mode::KNOWN {
+                                usize::MAX
+                            } else {
+                                few_enough(retry_limit.saturating_add(1), others)
+                            };
+                            let (new_s, n, fails, can_exit) = repeat_one_ng_light(
+                                reg,
+                                body,
+                                follow,
+                                enc,
+                                str,
+                                s,
+                                *lower as usize,
+                                *upper as usize,
+                                limit,
+                            );
+                            if fails != 0 {
+                                if follow.mem_end != 0 {
+                                    mem[follow.mem_end as usize][1] = new_s;
+                                }
+                                if MODE != Mode::KNOWN {
+                                    others += fails as u64 * u64::from(follow.fails);
+                                    if others > retry_limit {
+                                        return retry_err();
+                                    }
+                                }
+                            }
+                            if !can_exit {
+                                break 'fail;
+                            }
+                            s = new_s;
+                            if n < *upper as usize {
+                                let id = *id as usize;
+                                back!(COUNT, id as u32, counts[id], 0, n + 1);
+                                counts[id] = n as u32;
+                                other_way!(i + 1);
+                            }
+                            i = exit;
+                        }
                         Op::RepeatNg { id, addr } if MODE >= Mode::ALL => {
                             let id = *id as usize;
                             let range = &reg.repeat_range[id];
-                            if let (Some(body), Some(Op::RepeatIncNg { id: end }), 1..) =
-                                (ops.get(i + 1), ops.get(i + 2), range.lower)
-                            {
-                                if *end as usize == id && ascii_of(body).is_some() {
-                                    // as many as there have to be, without a choice
-                                    let lower = range.lower as usize;
-                                    let (e, n) = up_to(Some(body), lower, enc, str, s);
-                                    back!(COUNT, id as u32, counts[id], 0, n + 1);
-                                    if n < lower {
-                                        break 'fail;
-                                    }
-                                    counts[id] = range.lower as u32;
-                                    s = e;
-                                    if range.lower != range.upper {
-                                        other_way!(i + 1);
-                                    }
-                                    i += 3;
-                                    continue;
-                                }
-                            }
                             back!(COUNT, id as u32, counts[id], 0, 1);
                             counts[id] = 0;
-                            if reg.repeat_range[id].lower == 0 {
+                            if range.lower == 0 {
                                 other_way!(i + 1);
                                 i = i.wrapping_add_signed(*addr as isize);
                             } else {
@@ -2146,11 +2201,63 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             let id = *id as usize;
                             back!(COUNT, id as u32, counts[id], 0, 1);
                             let range = &reg.repeat_range[id];
-                            let n = counts[id] + 1;
+                            let mut n = counts[id] + 1;
                             counts[id] = n;
                             if i64::from(n) == i64::from(range.upper) {
                                 i += 1;
                             } else if i64::from(n) >= i64::from(range.lower) {
+                                if i >= 2 {
+                                    if let Some(Op::RepeatOneNg {
+                                        id: rid,
+                                        upper,
+                                        follow,
+                                        ..
+                                    }) = ops.get(i - 2)
+                                    {
+                                        if *rid as usize == id {
+                                            let upper = *upper as usize;
+                                            let limit = if MODE == Mode::KNOWN {
+                                                usize::MAX
+                                            } else {
+                                                few_enough(retry_limit.saturating_add(1), others)
+                                            };
+                                            let (new_s, total, fails, can_exit) =
+                                                repeat_inc_ng_light(
+                                                    reg,
+                                                    &ops[i - 1],
+                                                    follow,
+                                                    enc,
+                                                    str,
+                                                    s,
+                                                    n as usize,
+                                                    upper,
+                                                    limit,
+                                                );
+                                            if fails != 0 {
+                                                if follow.mem_end != 0 {
+                                                    mem[follow.mem_end as usize][1] = new_s;
+                                                }
+                                                if MODE != Mode::KNOWN {
+                                                    others +=
+                                                        fails as u64 * u64::from(follow.fails);
+                                                    if others > retry_limit {
+                                                        return retry_err();
+                                                    }
+                                                }
+                                            }
+                                            if !can_exit {
+                                                break 'fail;
+                                            }
+                                            s = new_s;
+                                            n = total as u32;
+                                            counts[id] = n;
+                                            if total == upper {
+                                                i += 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
                                 other_way!(range.pcode);
                                 i += 1;
                             } else {
@@ -2168,7 +2275,7 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                     continue;
                                 }
                             } else if let Some(c) = OnePass::fused_lookbehind(ops, i) {
-                                if s == 0 {
+                                if s == 0 || s > end {
                                     break 'fail;
                                 }
                                 let prev = byte(str, s - 1);
@@ -2199,7 +2306,8 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                                 ways.mark(*id as usize);
                                 i += 1;
                             } else {
-                                return LEFT;
+                                marks[*id as usize] = s;
+                                i += 1;
                             }
                         }
                         Op::CutToMark { id, restore_pos } if MODE >= Mode::ALL => {
@@ -2244,6 +2352,19 @@ fn run<const UTF8: bool, const MODE: u8, const MORE: bool, const NEST: bool>(
                             // a failure does not restore it
                             if let Some(e) = back[..n_back].iter().rev().find(|e| e.kind == KEEP) {
                                 keep = e.b as usize;
+                            }
+                            i += 1;
+                        }
+                        Op::SaveVal { .. } if MODE == Mode::NONE => {
+                            keep = s;
+                            i += 1;
+                        }
+                        Op::UpdateVar { .. } if MODE == Mode::NONE => {
+                            i += 1;
+                        }
+                        Op::CutToMark { id, restore_pos } if MODE == Mode::NONE => {
+                            if *restore_pos {
+                                s = marks[*id as usize];
                             }
                             i += 1;
                         }
@@ -3064,6 +3185,60 @@ fn run_on(
             return (s, n, clean);
         }
     }
+}
+
+/// Out-of-line `Op::RepeatOneNg` execution for `Mode::ALL` in `one_pass::run`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn repeat_one_ng_light(
+    reg: &Regex,
+    body: &Op,
+    follow: &Follow,
+    enc: Encoding,
+    str: &[u8],
+    s: usize,
+    lower: usize,
+    upper: usize,
+    limit: usize,
+) -> (usize, usize, usize, bool) {
+    let (e, n_lo) = up_to(Some(body), lower, enc, str, s);
+    if n_lo < lower {
+        return (e, n_lo, 0, false);
+    }
+    if lower == upper {
+        return (e, lower, 0, true);
+    }
+    repeat_inc_ng_light(reg, body, follow, enc, str, e, lower, upper, limit)
+}
+
+/// Out-of-line `Op::RepeatIncNg` lazy scan for `Mode::ALL` in `one_pass::run`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn repeat_inc_ng_light(
+    reg: &Regex,
+    body: &Op,
+    follow: &Follow,
+    enc: Encoding,
+    str: &[u8],
+    s: usize,
+    n: usize,
+    upper: usize,
+    limit: usize,
+) -> (usize, usize, usize, bool) {
+    let end = str.len();
+    let max_steps = (upper - n).min(limit);
+    let (new_s, steps, can_exit) = lazy_repeat_scan(reg, body, follow, enc, str, s, end, max_steps);
+    let fails = steps + usize::from(!can_exit);
+    let total = n + steps;
+    if can_exit
+        && total == upper
+        && follow.mem_end == 0
+        && follow.fails == 1
+        && !can_be_at_follow(reg, follow, str, new_s, end)
+    {
+        return (new_s, total, fails, false);
+    }
+    (new_s, total, fails, can_exit)
 }
 
 /// `body_run`, but `most` times at the most.

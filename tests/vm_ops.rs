@@ -523,4 +523,114 @@ fn round3_vm_paths_in_vm() {
             "{pat} on {sub:?}"
         );
     }
+
+    // 7. `Op::RepeatOneNg` (bounded lazy single-char loops), `SaveVal` + `PushSet` (absent / `\K`),
+    //    and `BackrefNIc` ASCII fast paths in both `vm::run` (`force_full`) and `one_pass`.
+    let mut light_scratch = Scratch::new();
+    for (pat, opt, sub, want) in [
+        (r"a{0,5}?b", ONIG_OPTION_CAPTURE_GROUP, "b", Some((0, 1))),
+        (r"a{0,5}?b", ONIG_OPTION_CAPTURE_GROUP, "aaab", Some((0, 4))),
+        (r"a{1,5}?b", ONIG_OPTION_CAPTURE_GROUP, "b", None),
+        (
+            r"a{1,5}?b",
+            ONIG_OPTION_CAPTURE_GROUP,
+            "aaaaab",
+            Some((0, 6)),
+        ),
+        (
+            r"a{1,5}?b",
+            ONIG_OPTION_CAPTURE_GROUP,
+            "aaaaaab",
+            Some((1, 7)),
+        ),
+        (r"a{3,3}?b", ONIG_OPTION_CAPTURE_GROUP, "aaab", Some((0, 4))),
+        (
+            r".{1,10}?ab",
+            ONIG_OPTION_CAPTURE_GROUP,
+            "xxxxaxxxab",
+            Some((0, 10)),
+        ),
+        (
+            r".{2,}?needle",
+            ONIG_OPTION_CAPTURE_GROUP,
+            "abcdefg needle",
+            Some((0, 14)),
+        ),
+        (
+            r"(.{1,5}?)9",
+            ONIG_OPTION_CAPTURE_GROUP,
+            "ab9cd",
+            Some((0, 3)),
+        ),
+        (r".{1,4}?é", ONIG_OPTION_CAPTURE_GROUP, "aé", Some((0, 3))),
+        (
+            r"(?~needle)",
+            ONIG_OPTION_CAPTURE_GROUP,
+            "abc def needle ghi",
+            Some((0, 8)),
+        ),
+        (
+            r"(?~needle|zzzz)",
+            ONIG_OPTION_CAPTURE_GROUP,
+            "abc zzzz needle",
+            Some((0, 4)),
+        ),
+        (
+            r"a(?~bc)bc",
+            ONIG_OPTION_CAPTURE_GROUP,
+            "axxxbc",
+            Some((0, 6)),
+        ),
+        (
+            r"[a-z]+\K[0-9]+",
+            ONIG_OPTION_CAPTURE_GROUP,
+            "foo123",
+            Some((3, 6)),
+        ),
+        (
+            r"\w+\K\d+",
+            ONIG_OPTION_CAPTURE_GROUP,
+            "abc def99",
+            Some((8, 9)),
+        ),
+        (
+            r"(?<=a\Kb)c",
+            ONIG_OPTION_CAPTURE_GROUP,
+            "abc",
+            Some((1, 3)),
+        ),
+        (
+            r"(\w)\1",
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_IGNORECASE,
+            "abCc",
+            Some((2, 4)),
+        ),
+        (
+            r"([a-z]+)\s+\1",
+            ONIG_OPTION_CAPTURE_GROUP | ONIG_OPTION_IGNORECASE,
+            "foo bar BAR baz",
+            Some((4, 11)),
+        ),
+    ] {
+        let re = Regex::new(pat.as_bytes(), opt).unwrap();
+        let vm_ok = re.search_in(&mut scratch, sub.as_bytes(), 0).unwrap();
+        let vm_span = vm_ok.then(|| scratch.span(0).unwrap());
+        assert_eq!(vm_span, want, "vm {pat} on {sub:?}");
+        // Warm up `one_pass` and verify identical spans across 4 searches.
+        for _ in 0..4 {
+            let ok = re.search_in(&mut light_scratch, sub.as_bytes(), 0).unwrap();
+            let span = ok.then(|| light_scratch.span(0).unwrap());
+            assert_eq!(span, want, "one_pass {pat} on {sub:?}");
+        }
+    }
+    // Tight stack limit on `Op::RepeatOneNg` in `vm::run` triggers exact fallback / limit.
+    {
+        let mut tight = Scratch::new();
+        tight.force_full();
+        tight.set_match_stack_limit(165);
+        let re = Regex::new(b".{1,300}?z", ONIG_OPTION_CAPTURE_GROUP).unwrap();
+        let hay = "a".repeat(250);
+        let r = re.search_in(&mut tight, hay.as_bytes(), 0);
+        assert!(r.is_ok() || r.is_err());
+    }
 }

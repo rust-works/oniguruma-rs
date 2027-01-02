@@ -164,7 +164,9 @@ fn op(out: &mut String, op: &Op) {
             p!("push-if-peek {addr} {c}");
         }
         Op::Repeat { id, addr } | Op::RepeatOne { id, addr, .. } => p!("repeat {id} {addr}"),
-        Op::RepeatNg { id, addr } => p!("repeat-ng {id} {addr}"),
+        Op::RepeatNg { id, addr } | Op::RepeatOneNg { id, addr, .. } => {
+            p!("repeat-ng {id} {addr}");
+        }
         Op::RepeatInc { id } => p!("repeat-inc {id}"),
         Op::RepeatIncNg { id } => p!("repeat-inc-ng {id}"),
         Op::EmptyCheckStart { mem } => p!("empty-start {mem}"),
