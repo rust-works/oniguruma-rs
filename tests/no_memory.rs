@@ -722,4 +722,72 @@ fn limits_bound_memory_and_time_in_known_mode() {
             "Mode::KNOWN took {elapsed:?} with retry_limit_in_search=100000"
         );
     }
+
+    // 3. `Mode::KNOWN` (`per_attempt == true`) with default `retry_limit_in_match = 10_000_000`
+    //    and `retry_limit_in_search = 0` must stay fast (non-quadratic) both when the fixed group
+    //    text repeats (`(a)(?:\1|\1\1)+[bc]`) and when it changes every attempt
+    //    (`(..)(?:.|..)+\1[xy]`), and handle OOM cleanly when allocating `Known::costs`.
+    {
+        let re_same = compile(br"(a)(?:\1|\1\1)+[bc]", 0);
+        let sub_same = vec![b'a'; 16_000];
+        let mut mp = MatchParam::new();
+        for _ in 0..3 {
+            let _ = onig_search_with_param(&re_same, b"aaaaaab", 0, 7, None, 0, &mut mp);
+        }
+        let start = std::time::Instant::now();
+        let res = onig_search_with_param(&re_same, &sub_same, 0, sub_same.len(), None, 0, &mut mp);
+        let elapsed = start.elapsed();
+        assert_eq!(res, Ok(None));
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "per_attempt same-group search took {elapsed:?}"
+        );
+
+        let re_diff = compile(br"(..)(?:.|..)+\1[xy]", 0);
+        let alpha: Vec<u8> = (0x21u8..=0x7d)
+            .filter(|&b| b != b'x' && b != b'y')
+            .collect();
+        let mut sub_diff = Vec::with_capacity(8_001);
+        let mut k = 0usize;
+        while sub_diff.len() + 2 <= 8_000 {
+            sub_diff.push(alpha[(k / alpha.len()) % alpha.len()]);
+            sub_diff.push(alpha[k % alpha.len()]);
+            k += 1;
+        }
+        sub_diff.push(b'x');
+        let mut mp2 = MatchParam::new();
+        for _ in 0..3 {
+            let _ = onig_search_with_param(&re_diff, b"abcdefabx", 0, 9, None, 0, &mut mp2);
+        }
+        let start = std::time::Instant::now();
+        let res = onig_search_with_param(&re_diff, &sub_diff, 0, sub_diff.len(), None, 0, &mut mp2);
+        let elapsed = start.elapsed();
+        assert_eq!(res, Err(ONIGERR_RETRY_LIMIT_IN_MATCH_OVER));
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "per_attempt changing-group search took {elapsed:?}"
+        );
+
+        // OOM while allocating `Known::bits` / `Known::costs` on `per_attempt` search.
+        let oom_sub = b"aaaaaaaaaaaaaaaaaaaaaaaa";
+        let s = Search {
+            reg: &re_same,
+            str: oom_sub,
+            start: 0,
+            range: oom_sub.len(),
+            option: ONIG_OPTION_NONE,
+        };
+        let (errors, _answers) = try_all(
+            br"(a)(?:\1|\1\1)+[bc]",
+            ONIG_OPTION_NONE,
+            &s,
+            [0, 5_000, 0],
+            None,
+            2,
+        );
+        assert!(
+            errors > 0,
+            "expected OOM/limit errors on per_attempt known search"
+        );
+    }
 }

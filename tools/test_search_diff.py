@@ -5,9 +5,11 @@ Ensures real outcome differences (including with --state '#...' annotations, une
 errors, and wrong answers when C hits a limit) are always reported as differences.
 """
 import os
+import tempfile
 import unittest
 from unittest import mock
 
+import bench
 from parse_diff import build
 import search_diff as sd
 
@@ -100,6 +102,35 @@ class CompareResultsTests(unittest.TestCase):
             with mock.patch.object(sd, 'run_parallel', return_value=[fresh]):
                 _, diffs, _, _ = sd.compare_results([line], c_out, rs_out, ['shared'], self.c_exe)
             self.assertEqual(len(diffs), count, fresh)
+
+
+class BenchVerifyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        bench.build()
+        cls.c_exe = os.path.join(bench.OUT, 'bench-c')
+
+    def test_limit_relaxed_verified_and_catches_wrong_answer(self):
+        # Pattern 'a' on 'aba': unlimited C scan returns matches at 0..1 (1+1=2) and 2..3 (1+3=4) -> 6.
+        with tempfile.NamedTemporaryFile('wb', delete=False) as f:
+            f.write(b'aba')
+            path = f.name
+        try:
+            # Matching checksum when C hit -17 -> verified.
+            ok, note = bench.verify_outcome([{(-17_000_000, -17)}, {(6, 0)}], 'a', bench.CG, path, 'w', self.c_exe)
+            self.assertTrue(ok, note)
+            self.assertIn('verified', note)
+
+            # Wrong checksum when C hit -17 -> MUST fail.
+            ok, note = bench.verify_outcome([{(-17_000_000, -17)}, {(999, 0)}], 'a', bench.CG, path, 'w', self.c_exe)
+            self.assertFalse(ok, note)
+            self.assertIn('DIFFERENT vs unlimited C', note)
+
+            # Port hitting a limit where C succeeded -> MUST fail.
+            ok, note = bench.verify_outcome([{(6, 0)}, {(-17_000_000, -17)}], 'a', bench.CG, path, 'w', self.c_exe)
+            self.assertFalse(ok, note)
+        finally:
+            os.unlink(path)
 
 
 if __name__ == '__main__':
