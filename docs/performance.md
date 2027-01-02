@@ -2,7 +2,8 @@
 
 [Home](../README.md) > Performance
 
-Measured on 31 December 2026 at commit `ae7a448`, against the C library at `d2f1a14ced` with the patch in `reference/patches/`, built with `-O3`.
+Measured on 2 January 2027 at commit `98bf69a`, against the C library at `d2f1a14ced` with the patch in `reference/patches/`, built with `-O3`.
+Later commits that change the matcher were not timed here.
 Each figure is the mean over 16 random layouts of the code, because the layout alone can move a case by several percent.
 A case counts as slower only if it is so beyond the noise of the measurement.
 
@@ -10,20 +11,26 @@ Time of the port / time of the C, lower is better:
 
 | What is timed             | Cases | Average, Ryzen 9 7950X | Slower than C | Average, Apple M4 Pro | Slower than C |
 |---------------------------|------:|-----------------------:|--------------:|----------------------:|--------------:|
-| Later searches            |   297 |                   0.36 |             0 |                  0.41 |             0 |
-| First search              |   297 |                   0.36 |             2 |                  0.41 |             0 |
-| Compile only              |   343 |                   0.75 |            37 |                  0.77 |            98 |
-| Compile, then 1 search    |   343 |                   0.72 |            10 |                  0.75 |            63 |
-| Compile, then 2 searches  |   343 |                   0.84 |           103 |                  0.84 |           136 |
-| Compile, then 5 searches  |   343 |                   0.80 |            81 |                  0.80 |           119 |
-| Compile, then 31 searches |   343 |                   0.62 |            25 |                  0.64 |            60 |
+| Later searches            |   294 |                   0.36 |             2 |                  0.42 |             5 |
+| First search              |   294 |                   0.36 |             2 |                  0.42 |             3 |
+| Compile only              |   343 |                   0.59 |            28 |                  0.58 |            54 |
+| Compile, then 1 search    |   343 |                   0.59 |             7 |                  0.59 |            28 |
+| Compile, then 2 searches  |   343 |                   0.63 |            22 |                  0.62 |            51 |
+| Compile, then 5 searches  |   343 |                   0.68 |            80 |                  0.66 |            96 |
+| Compile, then 31 searches |   343 |                   0.52 |            19 |                  0.54 |            46 |
+
+The set of searches has 297 cases. In three of them, such as `(a+)+b` on a long run of `a`, the C stops at a retry limit and the port answers, so they are left out.
+The search figures of the 7950X were noisier than the others: a difference of a few percent in one case there says little.
 
 ## What is still slower than C
 
-- A new pattern that is used for only a few short searches: up to 1.8 times
-- Recursion, such as `\((?:[^()]|\g<0>)*\)`: up to 1.2 times in the test set, about 2 times for long recursion
+- A new pattern that is used for only a few short searches: up to 1.5 times, most often around five searches
+- Some searches: up to 1.05 times on the 7950X (`(x(a)+b??){2}$`), up to 1.12 times on the M4 Pro (`$`, `^(id|name|url|tags)$`, `^` and `\G\w`)
+
+These were not timed again on 2 January and are from older code:
+
+- Long recursion: about 2 times
 - Heavy backtracking that the fast matcher cannot take, and low retry limits: 1.3 to 2.8 times, rarely more
-- Refusing an invalid pattern: up to 1.9 times
 
 Some patterns also need more memory than in C: `(x)*` on 4 MB of text takes 584 MB, where C takes 256 MB.
 
